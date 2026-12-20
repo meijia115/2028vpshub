@@ -1,0 +1,325 @@
+package certs
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/meijia115/2028vpshub/internal/core/audit"
+	"github.com/meijia115/2028vpshub/internal/core/store"
+)
+
+type recordedCall struct {
+	env  []string
+	name string
+	args []string
+}
+
+type fakeRunner struct {
+	calls    []recordedCall
+	onCall   func(call recordedCall) CmdResult
+}
+
+func (f *fakeRunner) Run(_ context.Context, env []string, name string, args ...string) CmdResult {
+	c := recordedCall{
+		env:  append([]string(nil), env...),
+		name: name,
+		args: append([]string(nil), args...),
+	}
+	f.calls = append(f.calls, c)
+	if f.onCall != nil {
+		return f.onCall(c)
+	}
+	return CmdResult{Output: "ok"}
+}
+
+func generateTestCertPEM(t *testing.T, cn string, dnsNames []string, notBefore, notAfter time.Time) (certPEM, keyPEM []byte) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ecdsa key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1001),
+		Subject:      pkix.Name{CommonName: cn},
+		Issuer:       pkix.Name{CommonName: "Let's Encrypt Test"},
+		DNSNames:     dnsNames,
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create test cert: %v", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM
+}
+
+func newTestCertEnv(t *testing.T, installAcme bool) (*Manager, *store.Store, *fakeRunner, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	acmePath := filepath.Join(tmp, "acme.sh")
+	if installAcme {
+		if err := os.WriteFile(acmePath, []byte("#!/bin/sh\necho v3.1.8\n"), 0o755); err != nil {
+			t.Fatalf("write fake acme.sh: %v", err)
+		}
+	}
+	runner := &fakeRunner{}
+	mgr := &Manager{
+		Store:      st,
+		Audit:      audit.New(st),
+		Runner:     runner,
+		AcmeScript: acmePath,
+		WebrootDir: filepath.Join(tmp, "_acme"),
+		CertDir:    filepath.Join(tmp, "ssl"),
+		ReloadCmd:  "echo reload-ok",
+		Now:        func() time.Time { return time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC) },
+	}
+	return mgr, st, runner, tmp
+}
+
+func TestAcmeNotInstalledGuidance(t *testing.T) {
+	mgr, _, _, _ := newTestCertEnv(t, false)
+	snap, err := mgr.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snap.AcmeInstalled {
+		t.Fatalf("expected AcmeInstalled=false when acme.sh missing")
+	}
+	if len(snap.Providers) != 5 {
+		t.Fatalf("expected 5 built-in DNS providers, got %d", len(snap.Providers))
+	}
+	_, err = mgr.Issue(context.Background(), IssueRequest{Domain: "blog.example.com", Method: MethodWebroot})
+	if err == nil || !strings.Contains(err.Error(), "软件商城") {
+		t.Fatalf("expected clear appstore guidance error, got: %v", err)
+	}
+}
+
+func TestWebrootIssueAndInstallECC(t *testing.T) {
+	mgr, _, runner, _ := newTestCertEnv(t, true)
+	now := mgr.Now()
+	certPEM, keyPEM := generateTestCertPEM(t, "blog.example.com", []string{"blog.example.com"}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+
+	runner.onCall = func(c recordedCall) CmdResult {
+		if len(c.args) > 0 && c.args[0] == "--install-cert" {
+			for i := 0; i < len(c.args)-1; i++ {
+				if c.args[i] == "--fullchain-file" {
+					_ = os.WriteFile(c.args[i+1], certPEM, 0o644)
+				}
+				if c.args[i] == "--key-file" {
+					_ = os.WriteFile(c.args[i+1], keyPEM, 0o600)
+				}
+			}
+			return CmdResult{Output: "installed"}
+		}
+		if len(c.args) > 0 && c.args[0] == "--version" {
+			return CmdResult{Output: "v3.1.8\n"}
+		}
+		return CmdResult{Output: "issued"}
+	}
+
+	view, err := mgr.Issue(context.Background(), IssueRequest{
+		Domain:   "blog.example.com",
+		Method:   MethodWebroot,
+		Actor:    "admin",
+		ClientIP: "1.2.3.4",
+	})
+	if err != nil {
+		t.Fatalf("Issue webroot failed: %v", err)
+	}
+	if strings.Contains(view.CertPath, ".acme.sh") || strings.Contains(view.KeyPath, ".acme.sh") {
+		t.Fatalf("cert path must not reference .acme.sh: %s / %s", view.CertPath, view.KeyPath)
+	}
+	if !strings.HasSuffix(view.CertPath, "blog.example.com.fullchain.pem") {
+		t.Fatalf("unexpected cert path: %s", view.CertPath)
+	}
+	if !view.X509.ValidFile || view.X509.DaysRemaining != 60 {
+		t.Fatalf("unexpected x509 parse result: %+v", view.X509)
+	}
+	if view.Status != "valid" {
+		t.Fatalf("expected status=valid, got %s", view.Status)
+	}
+
+	// Verify exact acme.sh command sequence
+	var sawCA, sawIssue, sawInstallECC bool
+	for _, c := range runner.calls {
+		line := strings.Join(c.args, " ")
+		if strings.Contains(line, "--set-default-ca --server letsencrypt") {
+			sawCA = true
+		}
+		if strings.Contains(line, "--issue -d blog.example.com -w "+mgr.WebrootDir+" --keylength ec-256") {
+			sawIssue = true
+		}
+		if strings.Contains(line, "--install-cert -d blog.example.com --ecc") && strings.Contains(line, "--reloadcmd") {
+			sawInstallECC = true
+		}
+	}
+	if !sawCA || !sawIssue || !sawInstallECC {
+		t.Fatalf("missing expected acme.sh args: ca=%v issue=%v installECC=%v", sawCA, sawIssue, sawInstallECC)
+	}
+
+	// Verify audit log recorded
+	logs, err := mgr.Audit.Search(context.Background(), audit.Query{Module: "certs", Limit: 20})
+	if err != nil || logs.Total == 0 {
+		t.Fatalf("expected audit log entry for cert_issue, err=%v count=%d", err, logs.Total)
+	}
+}
+
+func TestDNSWildcardCredentialVaultMaskAndSubdomainReuse(t *testing.T) {
+	mgr, st, runner, _ := newTestCertEnv(t, true)
+	now := mgr.Now()
+	certPEM, keyPEM := generateTestCertPEM(t, "*.example.com", []string{"example.com", "*.example.com"}, now.Add(-time.Hour), now.Add(10*24*time.Hour))
+
+	secretVal := "cf_super_secret_token_987654321"
+	runner.onCall = func(c recordedCall) CmdResult {
+		if len(c.args) > 0 && c.args[0] == "--issue" {
+			// Verify secret passed via env, and print secret in output to ensure redaction
+			foundEnv := false
+			for _, kv := range c.env {
+				if kv == "CF_Token="+secretVal {
+					foundEnv = true
+				}
+			}
+			if !foundEnv {
+				return CmdResult{Output: "missing CF_Token", Err: os.ErrInvalid}
+			}
+			return CmdResult{Output: "issued with token " + secretVal}
+		}
+		if len(c.args) > 0 && c.args[0] == "--install-cert" {
+			for i := 0; i < len(c.args)-1; i++ {
+				if c.args[i] == "--fullchain-file" {
+					_ = os.WriteFile(c.args[i+1], certPEM, 0o644)
+				}
+				if c.args[i] == "--key-file" {
+					_ = os.WriteFile(c.args[i+1], keyPEM, 0o600)
+				}
+			}
+			return CmdResult{Output: "installed"}
+		}
+		return CmdResult{Output: "v3.1.8"}
+	}
+
+	view, err := mgr.Issue(context.Background(), IssueRequest{
+		Domain:             "*.example.com",
+		IncludeRoot:        true,
+		Method:             MethodDNS,
+		DNSProvider:        ProviderCF,
+		DNSSecrets:         map[string]string{"CF_Token": secretVal},
+		SaveDNSCredential:  true,
+		DNSCredentialLabel: "主站 CF",
+		Actor:              "admin",
+	})
+	if err != nil {
+		t.Fatalf("DNS wildcard issue failed: %v", err)
+	}
+	if !strings.HasSuffix(view.CertPath, "_wildcard_.example.com.fullchain.pem") {
+		t.Fatalf("expected wildcard-safe filename, got %s", view.CertPath)
+	}
+	// 10 days left => expiring status
+	if view.Status != "expiring" {
+		t.Fatalf("expected expiring status for 10 days remaining, got %s", view.Status)
+	}
+
+	// Verify log redacts plaintext secret
+	_, logText, err := mgr.GetCertificateLog(context.Background(), view.ID)
+	if err != nil {
+		t.Fatalf("GetCertificateLog: %v", err)
+	}
+	if strings.Contains(logText, secretVal) {
+		t.Fatalf("plaintext secret leaked in certificate log!")
+	}
+
+	// Verify HTTP status API never leaks plaintext secret
+	h := NewHandler(mgr, nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/certs", nil)
+	rr := httptest.NewRecorder()
+	h.HandleStatus(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("HandleStatus code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), secretVal) {
+		t.Fatalf("plaintext secret leaked in /api/certs response!")
+	}
+
+	// Verify subdomain auto-matching returns root credential
+	matched, root, err := mgr.MatchCredentialForDomain(context.Background(), "pan.sub.example.com")
+	if err != nil || matched == nil {
+		t.Fatalf("expected root credential match for pan.sub.example.com, err=%v matched=%v", err, matched)
+	}
+	if root != "example.com" || matched.Provider != ProviderCF {
+		t.Fatalf("unexpected match result: root=%s prov=%s", root, matched.Provider)
+	}
+
+	// Test manual renew uses saved credential
+	renewed, err := mgr.Renew(context.Background(), view.ID, "admin", "1.2.3.4")
+	if err != nil {
+		t.Fatalf("Renew failed: %v", err)
+	}
+	if renewed.LastRenewedAt == "" {
+		t.Fatalf("expected LastRenewedAt populated after renew")
+	}
+
+	// Verify wildcard cert matching helper for sites
+	allCerts, _ := st.ListCertificates(context.Background())
+	if mc, ok := MatchCertForSite("blog.example.com", allCerts); !ok || mc.Domain != "*.example.com" {
+		t.Fatalf("expected wildcard cert match for blog.example.com, got ok=%v mc=%+v", ok, mc)
+	}
+	if mc, ok := MatchCertForSite("example.com", allCerts); !ok || mc.Domain != "*.example.com" {
+		t.Fatalf("expected alt domain root match for example.com, got ok=%v mc=%+v", ok, mc)
+	}
+
+	// Ensure multi-part TLD root extraction works
+	if got := ExtractRootDomain("blog.site.co.uk"); got != "site.co.uk" {
+		t.Fatalf("expected site.co.uk, got %s", got)
+	}
+	// Ensure webroot rejects wildcard
+	if _, err := ValidateCertDomain("*.example.com", false); err == nil {
+		t.Fatalf("expected webroot to reject wildcard domain")
+	}
+
+	// Ensure all 5 provider specs validate required fields
+	for _, p := range DNSProviders {
+		sample := map[string]string{}
+		for _, f := range p.Fields {
+			if f.Required {
+				sample[f.EnvKey] = "val-12345678"
+			}
+		}
+		if _, _, err := ValidateProviderSecrets(p.ID, sample); err != nil {
+			t.Fatalf("provider %s validation failed: %v", p.ID, err)
+		}
+	}
+
+	// Verify JSON encoding of CredentialView does not contain Secrets field
+	b, _ := json.Marshal(matched)
+	if strings.Contains(string(b), secretVal) {
+		t.Fatalf("CredentialView JSON leaked secret")
+	}
+}

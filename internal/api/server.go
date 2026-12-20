@@ -14,8 +14,10 @@ import (
 	"github.com/meijia115/2028vpshub/internal/core/config"
 	"github.com/meijia115/2028vpshub/internal/core/store"
 	"github.com/meijia115/2028vpshub/internal/modules/appstore"
+	"github.com/meijia115/2028vpshub/internal/modules/certs"
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
+	"github.com/meijia115/2028vpshub/internal/modules/sites"
 )
 
 const sessionCookieName = "vpshub_session"
@@ -45,6 +47,10 @@ type Options struct {
 	Firewall *firewall.Handler
 	// AppStore 允许注入定制的软件商城 Handler（为空时自动创建默认实例）。
 	AppStore *appstore.Handler
+	// Certs 允许注入定制的 SSL 证书 Handler（为空时自动创建默认实例）。
+	Certs *certs.Handler
+	// Sites 允许注入定制的网站管理 Handler（为空时自动创建默认实例）。
+	Sites *sites.Handler
 	// FirewallPortSync 在修改面板端口前联动放行新端口；返回 (synced, notice, err)。
 	FirewallPortSync func(ctx context.Context, newPort int) (bool, string, error)
 }
@@ -61,6 +67,8 @@ type Server struct {
 	dashboard        *dashboard.Handler
 	firewall         *firewall.Handler
 	appstore         *appstore.Handler
+	certs            *certs.Handler
+	sites            *sites.Handler
 	firewallPortSync func(ctx context.Context, newPort int) (bool, string, error)
 	mux              *http.ServeMux
 }
@@ -112,6 +120,18 @@ func NewServer(opts Options) (*Server, error) {
 	} else if as.Identity == nil {
 		as.Identity = identityFn
 	}
+	ch := opts.Certs
+	if ch == nil {
+		ch = certs.NewHandler(certs.NewManager(opts.Store, aud), identityFn)
+	} else if ch.Identity == nil {
+		ch.Identity = identityFn
+	}
+	sh := opts.Sites
+	if sh == nil {
+		sh = sites.NewHandler(sites.NewManager(opts.Store, aud), identityFn)
+	} else if sh.Identity == nil {
+		sh.Identity = identityFn
+	}
 
 	s := &Server{
 		store:            opts.Store,
@@ -124,6 +144,8 @@ func NewServer(opts Options) (*Server, error) {
 		dashboard:        dash,
 		firewall:         fw,
 		appstore:         as,
+		certs:            ch,
+		sites:            sh,
 		firewallPortSync: opts.FirewallPortSync,
 		mux:              http.NewServeMux(),
 	}
@@ -179,6 +201,24 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/appstore/apps/{id}/uninstall", s.requireAuth(http.HandlerFunc(s.appstore.HandleUninstall)))
 	s.mux.Handle("POST /api/appstore/apps/{id}/check-upgrade", s.requireAuth(http.HandlerFunc(s.appstore.HandleCheckUpgrade)))
 	s.mux.Handle("POST /api/appstore/apps/{id}/upgrade", s.requireAuth(http.HandlerFunc(s.appstore.HandleUpgrade)))
+
+	// 模块 3：网站管理（Caddy v2.11.9 原生 Proxy Protocol + PHP 8.3 + 安全解压 + 4 大反代模板）
+	s.mux.Handle("GET /api/sites", s.requireAuth(http.HandlerFunc(s.sites.HandleSnapshot)))
+	s.mux.Handle("GET /api/sites/caddyfile", s.requireAuth(http.HandlerFunc(s.sites.HandlePreviewCaddyfile)))
+	s.mux.Handle("POST /api/sites", s.requireAuth(http.HandlerFunc(s.sites.HandleCreate)))
+	s.mux.Handle("PUT /api/sites/{id}", s.requireAuth(http.HandlerFunc(s.sites.HandleUpdate)))
+	s.mux.Handle("DELETE /api/sites/{id}", s.requireAuth(http.HandlerFunc(s.sites.HandleDelete)))
+	s.mux.Handle("POST /api/sites/{id}/upload", s.requireAuth(http.HandlerFunc(s.sites.HandleUploadArchive)))
+
+	// 模块 4：SSL 证书管理（acme.sh + webroot/DNS API + 同根域名凭证库 + x509 到期解析）
+	s.mux.Handle("GET /api/certs", s.requireAuth(http.HandlerFunc(s.certs.HandleStatus)))
+	s.mux.Handle("GET /api/certs/credentials/match", s.requireAuth(http.HandlerFunc(s.certs.HandleMatchCredential)))
+	s.mux.Handle("POST /api/certs/credentials", s.requireAuth(http.HandlerFunc(s.certs.HandleSaveCredential)))
+	s.mux.Handle("DELETE /api/certs/credentials/{id}", s.requireAuth(http.HandlerFunc(s.certs.HandleDeleteCredential)))
+	s.mux.Handle("POST /api/certs/issue", s.requireAuth(http.HandlerFunc(s.certs.HandleIssue)))
+	s.mux.Handle("POST /api/certs/{id}/renew", s.requireAuth(http.HandlerFunc(s.certs.HandleRenew)))
+	s.mux.Handle("GET /api/certs/{id}/log", s.requireAuth(http.HandlerFunc(s.certs.HandleLog)))
+	s.mux.Handle("DELETE /api/certs/{id}", s.requireAuth(http.HandlerFunc(s.certs.HandleDelete)))
 
 	// 模块 10.1：防火墙管理（nftables 独立表 + SSH/面板端口硬锁定）
 	s.mux.Handle("GET /api/firewall/rules", s.requireAuth(http.HandlerFunc(s.firewall.HandleList)))

@@ -979,3 +979,79 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
   white-space: pre-wrap;
   word-break: break-all;
 }
+
+/* M2.2 Certs & Sites */
+.m2-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.m2-status-strip {
+  margin-bottom: 14px;
+}
+.m2-radio-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.m2-radio-row.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.m2-radio-card {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.m2-radio-card input[type="radio"] {
+  width: auto;
+  margin-top: 3px;
+}
+.m2-radio-card.active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+.m2-radio-card.is-disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+.m2-details {
+  margin: 10px 0 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+.m2-details > summary {
+  padding: 9px 12px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--accent);
+  font-weight: 500;
+  user-select: none;
+}
+.m2-details-body {
+  padding: 10px 12px 2px;
+  border-top: 1px solid var(--border);
+}
+.empty-box {
+  padding: 24px 16px;
+  text-align: center;
+  color: var(--text-muted);
+  background: var(--bg-inset);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+}
+@media (max-width: 640px) {
+  .m2-radio-row,
+  .m2-radio-row.cols-3 {
+    grid-template-columns: 1fr;
+  }
+}

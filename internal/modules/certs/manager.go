@@ -1,0 +1,822 @@
+package certs
+
+import (
+	"bytes"
+	"context"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/meijia115/2028vpshub/internal/core/audit"
+	"github.com/meijia115/2028vpshub/internal/core/store"
+)
+
+const (
+	DefaultAcmeScript  = "/root/.acme.sh/acme.sh"
+	DefaultAcmeWebroot = "/var/www/_acme"
+	DefaultCertDir     = "/etc/ssl/vpshub"
+	DefaultKeyLength   = "ec-256"
+	DefaultReloadCmd   = `/bin/sh -c 'chmod 644 /etc/ssl/vpshub/*.fullchain.pem 2>/dev/null || true; if getent group ssl-cert >/dev/null 2>&1; then chgrp ssl-cert /etc/ssl/vpshub/*.key.pem 2>/dev/null || true; fi; chmod 640 /etc/ssl/vpshub/*.key.pem 2>/dev/null || true; systemctl reload caddy 2>/dev/null || true; systemctl is-active --quiet xray && systemctl restart xray 2>/dev/null || true; systemctl is-active --quiet hysteria-server && systemctl restart hysteria-server 2>/dev/null || true'`
+)
+
+// CmdResult 描述一次外部命令执行的输出结果。
+type CmdResult struct {
+	Output string
+	Err    error
+}
+
+// CmdRunner 抽象命令行执行器（便于免 root 单元测试注入模拟实现）。
+type CmdRunner interface {
+	Run(ctx context.Context, env []string, name string, args ...string) CmdResult
+}
+
+type execCmdRunner struct{}
+
+func (execCmdRunner) Run(ctx context.Context, env []string, name string, args ...string) CmdResult {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	return CmdResult{Output: buf.String(), Err: err}
+}
+
+// X509Info 保存通过 Go crypto/x509 真实解析出的证书详情。
+type X509Info struct {
+	Issuer        string   `json:"issuer"`
+	Subject       string   `json:"subject"`
+	DNSNames      []string `json:"dns_names"`
+	NotBefore     string   `json:"not_before"`
+	NotAfter      string   `json:"not_after"`
+	DaysRemaining int      `json:"days_remaining"`
+	KeyAlgorithm  string   `json:"key_algorithm"`
+	ValidFile     bool     `json:"valid_file"`
+	ParseError    string   `json:"parse_error,omitempty"`
+}
+
+// CertView 返回给前端的证书完整视图（包含实时 x509 到期信息与引用计数）。
+type CertView struct {
+	store.CertificateRecord
+	ProviderName string   `json:"provider_name,omitempty"`
+	X509         X509Info `json:"x509"`
+	UsedBySites  int      `json:"used_by_sites"`
+	HasLog       bool     `json:"has_log"`
+}
+
+// MaskedField 是脱敏后的 DNS 凭证字段展示。
+type MaskedField struct {
+	EnvKey      string `json:"env_key"`
+	Label       string `json:"label"`
+	MaskedValue string `json:"masked_value"`
+	Configured  bool   `json:"configured"`
+}
+
+// CredentialView 返回给前端的脱敏 DNS 凭证视图（绝不含明文密钥）。
+type CredentialView struct {
+	ID           int64         `json:"id"`
+	RootDomain   string        `json:"root_domain"`
+	Provider     string        `json:"provider"`
+	ProviderName string        `json:"provider_name"`
+	Label        string        `json:"label"`
+	Fields       []MaskedField `json:"fields"`
+	CreatedAt    string        `json:"created_at"`
+	UpdatedAt    string        `json:"updated_at"`
+}
+
+// StatusSnapshot 返回 SSL 证书页初始化所需的状态快照。
+type StatusSnapshot struct {
+	AcmeInstalled bool              `json:"acme_installed"`
+	AcmePath      string            `json:"acme_path"`
+	AcmeVersion   string            `json:"acme_version,omitempty"`
+	WebrootDir    string            `json:"webroot_dir"`
+	CertDir       string            `json:"cert_dir"`
+	Providers     []DNSProviderSpec `json:"providers"`
+	Credentials   []CredentialView  `json:"credentials"`
+	Certificates  []CertView        `json:"certificates"`
+}
+
+// IssueRequest 描述一次证书签发请求。
+type IssueRequest struct {
+	Domain             string            `json:"domain"`
+	IncludeRoot        bool              `json:"include_root"`
+	Method             string            `json:"method"` // webroot | dns
+	DNSProvider        string            `json:"dns_provider"`
+	DNSCredentialID    int64             `json:"dns_credential_id"`
+	DNSSecrets         map[string]string `json:"dns_secrets"`
+	SaveDNSCredential  bool              `json:"save_dns_credential"`
+	DNSCredentialLabel string            `json:"dns_credential_label"`
+	Actor              string            `json:"-"`
+	ClientIP           string            `json:"-"`
+}
+
+// Manager 封装模块 4 证书管理全部核心业务逻辑。
+type Manager struct {
+	Store      *store.Store
+	Audit      *audit.Logger
+	Runner     CmdRunner
+	AcmeScript string
+	WebrootDir string
+	CertDir    string
+	ReloadCmd  string
+	Now        func() time.Time
+}
+
+// NewManager 创建默认证书管理器实例。
+func NewManager(st *store.Store, aud *audit.Logger) *Manager {
+	if aud == nil && st != nil {
+		aud = audit.New(st)
+	}
+	return &Manager{
+		Store:      st,
+		Audit:      aud,
+		Runner:     execCmdRunner{},
+		AcmeScript: DefaultAcmeScript,
+		WebrootDir: DefaultAcmeWebroot,
+		CertDir:    DefaultCertDir,
+		ReloadCmd:  DefaultReloadCmd,
+		Now:        time.Now,
+	}
+}
+
+func (m *Manager) now() time.Time {
+	if m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
+}
+
+func (m *Manager) runner() CmdRunner {
+	if m.Runner != nil {
+		return m.Runner
+	}
+	return execCmdRunner{}
+}
+
+func (m *Manager) acmeScript() string {
+	if strings.TrimSpace(m.AcmeScript) != "" {
+		return m.AcmeScript
+	}
+	return DefaultAcmeScript
+}
+
+func (m *Manager) webrootDir() string {
+	if strings.TrimSpace(m.WebrootDir) != "" {
+		return m.WebrootDir
+	}
+	return DefaultAcmeWebroot
+}
+
+func (m *Manager) certDir() string {
+	if strings.TrimSpace(m.CertDir) != "" {
+		return m.CertDir
+	}
+	return DefaultCertDir
+}
+
+func (m *Manager) reloadCmd() string {
+	if strings.TrimSpace(m.ReloadCmd) != "" {
+		return m.ReloadCmd
+	}
+	return DefaultReloadCmd
+}
+
+// CertPathsForDomain 返回独立目录 /etc/ssl/vpshub/ 下的目标证书与私钥路径。
+func (m *Manager) CertPathsForDomain(domain string) (certPath, keyPath string) {
+	safe := SafeCertBaseName(domain)
+	dir := m.certDir()
+	return filepath.Join(dir, safe+".fullchain.pem"), filepath.Join(dir, safe+".key.pem")
+}
+
+// IsAcmeInstalled 检查 acme.sh 是否已安装。
+func (m *Manager) IsAcmeInstalled() (bool, string) {
+	p := m.acmeScript()
+	info, err := os.Stat(p)
+	if err != nil || info.IsDir() {
+		return false, ""
+	}
+	// 读取版本（不阻断主流程）
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res := m.runner().Run(ctx, nil, p, "--version")
+	ver := ""
+	if res.Err == nil {
+		for _, line := range strings.Split(res.Output, "\n") {
+			t := strings.TrimSpace(line)
+			if strings.HasPrefix(t, "v") || (len(t) > 0 && t[0] >= '0' && t[0] <= '9') {
+				ver = t
+				break
+			}
+		}
+	}
+	return true, ver
+}
+
+// Snapshot 返回模块 4 完整界面状态快照。
+func (m *Manager) Snapshot(ctx context.Context) (StatusSnapshot, error) {
+	installed, ver := m.IsAcmeInstalled()
+	creds, err := m.ListCredentials(ctx)
+	if err != nil {
+		return StatusSnapshot{}, err
+	}
+	certs, err := m.ListCertificates(ctx)
+	if err != nil {
+		return StatusSnapshot{}, err
+	}
+	return StatusSnapshot{
+		AcmeInstalled: installed,
+		AcmePath:      m.acmeScript(),
+		AcmeVersion:   ver,
+		WebrootDir:    m.webrootDir(),
+		CertDir:       m.certDir(),
+		Providers:     DNSProviders,
+		Credentials:   creds,
+		Certificates:  certs,
+	}, nil
+}
+
+// ListCredentials 返回脱敏后的 DNS 凭证列表。
+func (m *Manager) ListCredentials(ctx context.Context) ([]CredentialView, error) {
+	items, err := m.Store.ListDNSCredentials(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]CredentialView, 0, len(items))
+	for _, item := range items {
+		out = append(out, toCredentialView(item))
+	}
+	return out, nil
+}
+
+func toCredentialView(c store.DNSCredential) CredentialView {
+	spec, ok := FindProvider(c.Provider)
+	provName := c.Provider
+	var fields []MaskedField
+	if ok {
+		provName = spec.Name
+		for _, f := range spec.Fields {
+			val := strings.TrimSpace(c.Secrets[f.EnvKey])
+			masked := MaskSecret(val)
+			if !f.Secret && val != "" {
+				masked = MaskSecret(val)
+			}
+			fields = append(fields, MaskedField{
+				EnvKey:      f.EnvKey,
+				Label:       f.Label,
+				MaskedValue: masked,
+				Configured:  val != "",
+			})
+		}
+	} else {
+		keys := make([]string, 0, len(c.Secrets))
+		for k := range c.Secrets {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := strings.TrimSpace(c.Secrets[k])
+			fields = append(fields, MaskedField{
+				EnvKey:      k,
+				Label:       k,
+				MaskedValue: MaskSecret(v),
+				Configured:  v != "",
+			})
+		}
+	}
+	return CredentialView{
+		ID:           c.ID,
+		RootDomain:   c.RootDomain,
+		Provider:     c.Provider,
+		ProviderName: provName,
+		Label:        c.Label,
+		Fields:       fields,
+		CreatedAt:    c.CreatedAt,
+		UpdatedAt:    c.UpdatedAt,
+	}
+}
+
+// SaveCredential 保存或更新根域名 DNS API 凭证。
+func (m *Manager) SaveCredential(ctx context.Context, rootDomain, provider, label string, secrets map[string]string, actor, clientIP string) (CredentialView, error) {
+	normRoot, err := ValidateCertDomain(rootDomain, false)
+	if err != nil {
+		return CredentialView{}, fmt.Errorf("根域名格式不正确：%w", err)
+	}
+	normRoot = ExtractRootDomain(normRoot)
+
+	// 若同根域名已有记录且某密钥字段留空，则保留原有密钥，避免编辑备注时误清。
+	merged := map[string]string{}
+	if existing, err := m.Store.GetDNSCredentialByRoot(ctx, normRoot); err == nil && existing.Provider == provider {
+		for k, v := range existing.Secrets {
+			merged[k] = v
+		}
+	}
+	for k, v := range secrets {
+		if strings.TrimSpace(v) != "" {
+			merged[k] = strings.TrimSpace(v)
+		}
+	}
+
+	spec, cleaned, err := ValidateProviderSecrets(provider, merged)
+	if err != nil {
+		return CredentialView{}, err
+	}
+	saved, err := m.Store.UpsertDNSCredential(ctx, store.DNSCredential{
+		RootDomain: normRoot,
+		Provider:   spec.ID,
+		Label:      strings.TrimSpace(label),
+		Secrets:    cleaned,
+	})
+	if err != nil {
+		return CredentialView{}, err
+	}
+	m.audit(ctx, actor, clientIP, "dns_credential_save", fmt.Sprintf("保存根域名 %s 的 %s DNS 凭证", normRoot, spec.Name))
+	return toCredentialView(saved), nil
+}
+
+// DeleteCredential 删除指定 DNS API 凭证。
+func (m *Manager) DeleteCredential(ctx context.Context, id int64, actor, clientIP string) error {
+	cred, err := m.Store.GetDNSCredential(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := m.Store.DeleteDNSCredential(ctx, id); err != nil {
+		return err
+	}
+	m.audit(ctx, actor, clientIP, "dns_credential_delete", fmt.Sprintf("删除根域名 %s（%s）DNS 凭证", cred.RootDomain, cred.Provider))
+	return nil
+}
+
+// MatchCredentialForDomain 根据任意子域名或泛域名自动匹配同根域名已保存的凭证（脱敏返回）。
+func (m *Manager) MatchCredentialForDomain(ctx context.Context, domain string) (*CredentialView, string, error) {
+	norm, err := ValidateCertDomain(domain, true)
+	if err != nil {
+		return nil, "", err
+	}
+	root := ExtractRootDomain(norm)
+	cred, err := m.Store.GetDNSCredentialByRoot(ctx, root)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, root, nil
+	}
+	if err != nil {
+		return nil, root, err
+	}
+	view := toCredentialView(cred)
+	return &view, root, nil
+}
+
+// ListCertificates 返回带真实 x509 到期解析结果与站点引用计数的证书列表。
+func (m *Manager) ListCertificates(ctx context.Context) ([]CertView, error) {
+	recs, err := m.Store.ListCertificates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]CertView, 0, len(recs))
+	now := m.now()
+	for _, r := range recs {
+		info := ParseCertFile(r.CertPath, now)
+		if info.ValidFile {
+			switch {
+			case info.DaysRemaining < 0:
+				r.Status = "expired"
+			case info.DaysRemaining <= 15:
+				r.Status = "expiring"
+			default:
+				r.Status = "valid"
+			}
+		} else if r.Status != "error" {
+			r.Status = "missing"
+		}
+		used, _ := m.Store.CountSitesUsingCert(ctx, r.Domain)
+		provName := ""
+		if r.DNSProvider != "" {
+			if spec, ok := FindProvider(r.DNSProvider); ok {
+				provName = spec.Name
+			} else {
+				provName = r.DNSProvider
+			}
+		}
+		out = append(out, CertView{
+			CertificateRecord: r,
+			ProviderName:      provName,
+			X509:              info,
+			UsedBySites:       used,
+			HasLog:            strings.TrimSpace(r.LastLog) != "",
+		})
+	}
+	return out, nil
+}
+
+// GetCertificateLog 返回单张证书最近一次签发/续签完整日志。
+func (m *Manager) GetCertificateLog(ctx context.Context, id int64) (string, string, error) {
+	rec, err := m.Store.GetCertificate(ctx, id)
+	if err != nil {
+		return "", "", err
+	}
+	return rec.Domain, rec.LastLog, nil
+}
+
+// Issue 使用 acme.sh 申请 ec-256 证书，并以 --ecc 安装至 /etc/ssl/vpshub/。
+func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error) {
+	installed, _ := m.IsAcmeInstalled()
+	if !installed {
+		return CertView{}, errors.New("尚未安装 acme.sh，请先前往「软件商城」一键安装后再申请证书")
+	}
+
+	method := strings.ToLower(strings.TrimSpace(req.Method))
+	if method != MethodWebroot && method != MethodDNS {
+		return CertView{}, fmt.Errorf("不支持的验证方式：%q（仅支持 webroot 或 dns）", req.Method)
+	}
+	domain, err := ValidateCertDomain(req.Domain, method == MethodDNS)
+	if err != nil {
+		return CertView{}, err
+	}
+	rootDomain := ExtractRootDomain(domain)
+
+	var (
+		altDomains   []string
+		issueDomains = []string{domain}
+		env          []string
+		dnsProvider  string
+		credID       int64
+	)
+
+	if method == MethodDNS && strings.HasPrefix(domain, "*.") && req.IncludeRoot {
+		bare := strings.TrimPrefix(domain, "*.")
+		issueDomains = []string{bare, domain}
+		altDomains = []string{bare}
+	}
+
+	if err := os.MkdirAll(m.certDir(), 0o755); err != nil {
+		return CertView{}, fmt.Errorf("创建证书目录 %s 失败: %w", m.certDir(), err)
+	}
+	if method == MethodWebroot {
+		if err := os.MkdirAll(m.webrootDir(), 0o755); err != nil {
+			return CertView{}, fmt.Errorf("创建 webroot 验证目录 %s 失败: %w", m.webrootDir(), err)
+		}
+	} else {
+		var secrets map[string]string
+		if req.DNSCredentialID > 0 {
+			cred, err := m.Store.GetDNSCredential(ctx, req.DNSCredentialID)
+			if err != nil {
+				return CertView{}, fmt.Errorf("所选 DNS 凭证不存在: %w", err)
+			}
+			dnsProvider = cred.Provider
+			secrets = cred.Secrets
+			credID = cred.ID
+		} else {
+			spec, cleaned, err := ValidateProviderSecrets(req.DNSProvider, req.DNSSecrets)
+			if err != nil {
+				return CertView{}, err
+			}
+			dnsProvider = spec.ID
+			secrets = cleaned
+			if req.SaveDNSCredential {
+				saved, err := m.Store.UpsertDNSCredential(ctx, store.DNSCredential{
+					RootDomain: rootDomain,
+					Provider:   spec.ID,
+					Label:      strings.TrimSpace(req.DNSCredentialLabel),
+					Secrets:    cleaned,
+				})
+				if err != nil {
+					return CertView{}, fmt.Errorf("保存 DNS 凭证失败: %w", err)
+				}
+				credID = saved.ID
+			}
+		}
+		for k, v := range secrets {
+			env = append(env, k+"="+v)
+		}
+	}
+
+	var logBuf strings.Builder
+	// 1. 强制将 acme.sh 默认 CA 切换为 Let's Encrypt（避免 ZeroSSL 需要额外邮箱注册）。
+	logBuf.WriteString("[步骤 1/3] 初始化默认 CA 为 Let's Encrypt\n")
+	caRes := m.runner().Run(ctx, nil, m.acmeScript(), "--set-default-ca", "--server", "letsencrypt")
+	logBuf.WriteString(caRes.Output + "\n")
+	if caRes.Err != nil {
+		return CertView{}, fmt.Errorf("设置 acme.sh 默认 CA 为 Let's Encrypt 失败: %v（输出：%s）", caRes.Err, tailString(caRes.Output, 300))
+	}
+
+	// 2. 执行证书签发（强制 ec-256）。
+	issueArgs := []string{"--issue"}
+	if method == MethodWebroot {
+		for _, d := range issueDomains {
+			issueArgs = append(issueArgs, "-d", d)
+		}
+		issueArgs = append(issueArgs, "-w", m.webrootDir(), "--keylength", DefaultKeyLength)
+		logBuf.WriteString(fmt.Sprintf("[步骤 2/3] webroot 模式签发证书：%s（目录：%s）\n", strings.Join(issueDomains, ", "), m.webrootDir()))
+	} else {
+		issueArgs = append(issueArgs, "--dns", dnsProvider)
+		for _, d := range issueDomains {
+			issueArgs = append(issueArgs, "-d", d)
+		}
+		issueArgs = append(issueArgs, "--keylength", DefaultKeyLength)
+		logBuf.WriteString(fmt.Sprintf("[步骤 2/3] DNS API（%s）模式签发证书：%s\n", dnsProvider, strings.Join(issueDomains, ", ")))
+	}
+
+	certPath, keyPath := m.CertPathsForDomain(domain)
+	issueRes := m.runner().Run(ctx, env, m.acmeScript(), issueArgs...)
+	logBuf.WriteString(redactSecrets(issueRes.Output, env) + "\n")
+	if issueRes.Err != nil {
+		_, _ = m.Store.UpsertCertificate(ctx, store.CertificateRecord{
+			Domain:          domain,
+			AltDomains:      altDomains,
+			RootDomain:      rootDomain,
+			Method:          method,
+			DNSProvider:     dnsProvider,
+			DNSCredentialID: credID,
+			KeyType:         DefaultKeyLength,
+			CertPath:        certPath,
+			KeyPath:         keyPath,
+			Status:          "error",
+			LastLog:         logBuf.String(),
+		})
+		m.audit(ctx, req.Actor, req.ClientIP, "cert_issue_failed", fmt.Sprintf("签发证书 %s（%s）失败", domain, method))
+		return CertView{}, fmt.Errorf("证书签发失败：%s", tailString(redactSecrets(issueRes.Output, env), 400))
+	}
+
+	// 3. 强制带 --ecc 安装到独立证书目录 /etc/ssl/vpshub/（绝不引用 ~/.acme.sh/）。
+	installPrimary := issueDomains[0]
+	installArgs := []string{
+		"--install-cert",
+		"-d", installPrimary,
+		"--ecc",
+		"--key-file", keyPath,
+		"--fullchain-file", certPath,
+		"--reloadcmd", m.reloadCmd(),
+	}
+	logBuf.WriteString(fmt.Sprintf("[步骤 3/3] 安装 ECC 证书至 %s 与 %s\n", certPath, keyPath))
+	instRes := m.runner().Run(ctx, nil, m.acmeScript(), installArgs...)
+	logBuf.WriteString(instRes.Output + "\n")
+	if instRes.Err != nil {
+		_, _ = m.Store.UpsertCertificate(ctx, store.CertificateRecord{
+			Domain:          domain,
+			AltDomains:      altDomains,
+			RootDomain:      rootDomain,
+			Method:          method,
+			DNSProvider:     dnsProvider,
+			DNSCredentialID: credID,
+			KeyType:         DefaultKeyLength,
+			CertPath:        certPath,
+			KeyPath:         keyPath,
+			Status:          "error",
+			LastLog:         logBuf.String(),
+		})
+		m.audit(ctx, req.Actor, req.ClientIP, "cert_install_failed", fmt.Sprintf("安装证书 %s 到独立目录失败", domain))
+		return CertView{}, fmt.Errorf("证书安装落盘失败：%s", tailString(instRes.Output, 400))
+	}
+
+	// 确保权限适合 caddy / xray / hysteria 读取（非 root 环境下允许忽略 chgrp）。
+	_ = os.Chmod(certPath, 0o644)
+	_ = os.Chmod(keyPath, 0o640)
+
+	nowStr := m.now().UTC().Format(time.RFC3339)
+	info := ParseCertFile(certPath, m.now())
+	status := "valid"
+	if info.ValidFile {
+		if info.DaysRemaining < 0 {
+			status = "expired"
+		} else if info.DaysRemaining <= 15 {
+			status = "expiring"
+		}
+	}
+
+	saved, err := m.Store.UpsertCertificate(ctx, store.CertificateRecord{
+		Domain:          domain,
+		AltDomains:      altDomains,
+		RootDomain:      rootDomain,
+		Method:          method,
+		DNSProvider:     dnsProvider,
+		DNSCredentialID: credID,
+		KeyType:         DefaultKeyLength,
+		CertPath:        certPath,
+		KeyPath:         keyPath,
+		Status:          status,
+		LastLog:         logBuf.String(),
+		LastIssuedAt:    nowStr,
+		LastRenewedAt:   nowStr,
+	})
+	if err != nil {
+		return CertView{}, err
+	}
+	m.audit(ctx, req.Actor, req.ClientIP, "cert_issue", fmt.Sprintf("成功签发并安装证书 %s（方式：%s，路径：%s）", domain, method, certPath))
+	used, _ := m.Store.CountSitesUsingCert(ctx, saved.Domain)
+	provName := ""
+	if saved.DNSProvider != "" {
+		if sp, ok := FindProvider(saved.DNSProvider); ok {
+			provName = sp.Name
+		}
+	}
+	return CertView{
+		CertificateRecord: saved,
+		ProviderName:      provName,
+		X509:              info,
+		UsedBySites:       used,
+		HasLog:            true,
+	}, nil
+}
+
+// Renew 手动强制续签指定证书并重新解析到期时间。
+func (m *Manager) Renew(ctx context.Context, id int64, actor, clientIP string) (CertView, error) {
+	installed, _ := m.IsAcmeInstalled()
+	if !installed {
+		return CertView{}, errors.New("尚未安装 acme.sh，请先前往「软件商城」安装")
+	}
+	rec, err := m.Store.GetCertificate(ctx, id)
+	if err != nil {
+		return CertView{}, err
+	}
+
+	var env []string
+	if rec.Method == MethodDNS && rec.DNSCredentialID > 0 {
+		if cred, err := m.Store.GetDNSCredential(ctx, rec.DNSCredentialID); err == nil {
+			for k, v := range cred.Secrets {
+				env = append(env, k+"="+v)
+			}
+		}
+	}
+
+	targetDomain := rec.Domain
+	if len(rec.AltDomains) > 0 && strings.HasPrefix(rec.Domain, "*.") {
+		targetDomain = rec.AltDomains[0]
+	}
+
+	var logBuf strings.Builder
+	logBuf.WriteString(fmt.Sprintf("[手动续签] %s — %s\n", m.now().UTC().Format(time.RFC3339), targetDomain))
+	res := m.runner().Run(ctx, env, m.acmeScript(), "--renew", "-d", targetDomain, "--ecc", "--force")
+	logBuf.WriteString(redactSecrets(res.Output, env) + "\n")
+	if res.Err != nil {
+		_ = m.Store.UpdateCertificateLog(ctx, rec.ID, "error", logBuf.String(), "")
+		m.audit(ctx, actor, clientIP, "cert_renew_failed", fmt.Sprintf("手动续签证书 %s 失败", rec.Domain))
+		return CertView{}, fmt.Errorf("证书续签失败：%s", tailString(redactSecrets(res.Output, env), 400))
+	}
+
+	// 续签后再次执行 --install-cert --ecc 保证落盘路径与重载命令一致。
+	instRes := m.runner().Run(ctx, nil, m.acmeScript(),
+		"--install-cert", "-d", targetDomain, "--ecc",
+		"--key-file", rec.KeyPath,
+		"--fullchain-file", rec.CertPath,
+		"--reloadcmd", m.reloadCmd(),
+	)
+	logBuf.WriteString(instRes.Output + "\n")
+	if instRes.Err != nil {
+		_ = m.Store.UpdateCertificateLog(ctx, rec.ID, "error", logBuf.String(), "")
+		return CertView{}, fmt.Errorf("续签后安装证书失败：%s", tailString(instRes.Output, 400))
+	}
+
+	nowStr := m.now().UTC().Format(time.RFC3339)
+	info := ParseCertFile(rec.CertPath, m.now())
+	status := "valid"
+	if info.ValidFile {
+		if info.DaysRemaining < 0 {
+			status = "expired"
+		} else if info.DaysRemaining <= 15 {
+			status = "expiring"
+		}
+	}
+	_ = m.Store.UpdateCertificateLog(ctx, rec.ID, status, logBuf.String(), nowStr)
+	m.audit(ctx, actor, clientIP, "cert_renew", fmt.Sprintf("手动续签证书 %s 成功", rec.Domain))
+
+	updated, err := m.Store.GetCertificate(ctx, id)
+	if err != nil {
+		return CertView{}, err
+	}
+	used, _ := m.Store.CountSitesUsingCert(ctx, updated.Domain)
+	provName := ""
+	if updated.DNSProvider != "" {
+		if sp, ok := FindProvider(updated.DNSProvider); ok {
+			provName = sp.Name
+		}
+	}
+	return CertView{
+		CertificateRecord: updated,
+		ProviderName:      provName,
+		X509:              info,
+		UsedBySites:       used,
+		HasLog:            true,
+	}, nil
+}
+
+// DeleteCertificate 删除证书记录（若正被站点引用则拦截，防止网站挂掉）。
+func (m *Manager) DeleteCertificate(ctx context.Context, id int64, deleteFiles bool, actor, clientIP string) error {
+	rec, err := m.Store.GetCertificate(ctx, id)
+	if err != nil {
+		return err
+	}
+	used, err := m.Store.CountSitesUsingCert(ctx, rec.Domain)
+	if err != nil {
+		return err
+	}
+	if used > 0 {
+		return fmt.Errorf("证书 %s 仍被 %d 个站点使用，请先在「网站管理」更换或删除相关站点", rec.Domain, used)
+	}
+	if err := m.Store.DeleteCertificate(ctx, id); err != nil {
+		return err
+	}
+	if deleteFiles {
+		_ = os.Remove(rec.CertPath)
+		_ = os.Remove(rec.KeyPath)
+	}
+	m.audit(ctx, actor, clientIP, "cert_delete", fmt.Sprintf("删除证书记录 %s（delete_files=%v）", rec.Domain, deleteFiles))
+	return nil
+}
+
+// ParseCertFile 使用 Go crypto/x509 真实解析 PEM 证书文件并计算剩余有效天数。
+func ParseCertFile(certPath string, now time.Time) X509Info {
+	if strings.TrimSpace(certPath) == "" {
+		return X509Info{ParseError: "证书路径为空"}
+	}
+	raw, err := os.ReadFile(certPath)
+	if err != nil {
+		return X509Info{ParseError: err.Error()}
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		return X509Info{ParseError: "证书文件不是有效的 PEM 格式"}
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return X509Info{ParseError: err.Error()}
+	}
+	rem := cert.NotAfter.Sub(now)
+	days := int(rem.Hours() / 24)
+	if rem < 0 && days == 0 {
+		days = -1
+	}
+	issuer := cert.Issuer.CommonName
+	if issuer == "" && len(cert.Issuer.Organization) > 0 {
+		issuer = cert.Issuer.Organization[0]
+	}
+	names := make([]string, len(cert.DNSNames))
+	copy(names, cert.DNSNames)
+	return X509Info{
+		Issuer:        issuer,
+		Subject:       cert.Subject.CommonName,
+		DNSNames:      names,
+		NotBefore:     cert.NotBefore.UTC().Format(time.RFC3339),
+		NotAfter:      cert.NotAfter.UTC().Format(time.RFC3339),
+		DaysRemaining: days,
+		KeyAlgorithm:  cert.PublicKeyAlgorithm.String(),
+		ValidFile:     true,
+	}
+}
+
+// MatchCertForSite 从已有证书中查找可覆盖目标域名的精确证书或泛域名证书（精确优先）。
+func MatchCertForSite(siteDomain string, certs []store.CertificateRecord) (store.CertificateRecord, bool) {
+	target := strings.ToLower(strings.TrimSpace(siteDomain))
+	// 1. 精确匹配主域名
+	for _, c := range certs {
+		if strings.EqualFold(c.Domain, target) {
+			return c, true
+		}
+		for _, alt := range c.AltDomains {
+			if strings.EqualFold(alt, target) {
+				return c, true
+			}
+		}
+	}
+	// 2. 匹配同级泛域名 *.example.com
+	if idx := strings.IndexByte(target, '.'); idx > 0 {
+		wildcard := "*" + target[idx:]
+		for _, c := range certs {
+			if strings.EqualFold(c.Domain, wildcard) {
+				return c, true
+			}
+		}
+	}
+	return store.CertificateRecord{}, false
+}
+
+func (m *Manager) audit(ctx context.Context, actor, clientIP, action, detail string) {
+	if m.Audit != nil {
+		_ = m.Audit.Log(ctx, actor, clientIP, "certs", action, detail)
+	}
+}
+
+func redactSecrets(text string, env []string) string {
+	out := text
+	for _, kv := range env {
+		parts := strings.SplitN(kv, "=", 2)
+		if len(parts) == 2 && len(parts[1]) >= 4 {
+			out = strings.ReplaceAll(out, parts[1], "[已脱敏]")
+		}
+	}
+	return out
+}
+
+func tailString(s string, max int) string {
+	t := strings.TrimSpace(s)
+	if len(t) <= max {
+		return t
+	}
+	return "..." + t[len(t)-max:]
+}

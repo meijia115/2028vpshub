@@ -1,0 +1,613 @@
+import { apiDelete, apiGet, apiPost } from "../api.js";
+import { closeModal, confirmDialog, copyText, esc, formatTime, openModal, toast } from "../ui.js";
+
+function statusBadge(cert) {
+  const x = cert.x509 || {};
+  if (cert.status === "valid") {
+    return `<span class="badge ok"><i class="dot"></i>有效 · 剩 ${esc(x.days_remaining)} 天</span>`;
+  }
+  if (cert.status === "expiring") {
+    return `<span class="badge warn"><i class="dot"></i>即将到期 · 剩 ${esc(x.days_remaining)} 天</span>`;
+  }
+  if (cert.status === "expired") {
+    return `<span class="badge danger"><i class="dot"></i>已过期</span>`;
+  }
+  if (cert.status === "error") {
+    return `<span class="badge danger"><i class="dot"></i>操作失败</span>`;
+  }
+  return `<span class="badge warn"><i class="dot"></i>文件缺失</span>`;
+}
+
+export function renderCertsPage(container, { navigate } = {}) {
+  let disposed = false;
+  let snap = null;
+  let issueMethod = "webroot";
+  let matchedCred = null;
+  let matchedRoot = "";
+
+  container.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1>SSL 证书管理</h1>
+        <p class="page-desc">由 acme.sh 统一申请、安装到独立目录（/etc/ssl/vpshub/）并自动续签，Caddy 绝不参与证书申请。默认采用 Let's Encrypt 与 ec-256 椭圆曲线证书。</p>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="btn btn-sm" id="cert-refresh">↻ 刷新状态</button>
+        <button type="button" class="btn btn-sm btn-primary" id="cert-open-issue">+ 申请新证书</button>
+      </div>
+    </div>
+
+    <div id="cert-acme-banner"></div>
+    <div id="cert-list-root">
+      <div class="card"><span class="td-muted">正在加载证书与 DNS 凭证信息...</span></div>
+    </div>
+    <div id="cert-cred-root" style="margin-top:16px"></div>
+    <div id="cert-drawer-root"></div>
+  `;
+
+  document.getElementById("cert-refresh")?.addEventListener("click", () => loadData(true));
+  document.getElementById("cert-open-issue")?.addEventListener("click", () => openIssueModal());
+
+  async function loadData(showToast = false) {
+    try {
+      const res = await apiGet("/api/certs");
+      if (disposed) return;
+      snap = res.data || {};
+      renderAll();
+      if (showToast) toast("已刷新证书状态（真实解析 x509 到期时间）", "ok", 2200);
+    } catch (err) {
+      if (disposed) return;
+      document.getElementById("cert-list-root").innerHTML = `<div class="alert danger">加载 SSL 证书失败：${esc(err.message)}</div>`;
+    }
+  }
+
+  function renderAll() {
+    if (!snap) return;
+    const banner = document.getElementById("cert-acme-banner");
+    const issueBtn = document.getElementById("cert-open-issue");
+    if (!snap.acme_installed) {
+      if (issueBtn) issueBtn.disabled = true;
+      banner.innerHTML = `
+        <div class="alert warn m2-banner">
+          <div>
+            <strong>尚未安装 acme.sh 证书工具</strong>
+            <div class="field-hint" style="margin-top:4px">为保持低内存占用，acme.sh 已放入「软件商城」按需安装。装好后将自动切换默认 CA 为 Let's Encrypt，配合 Caddy 80 端口验证目录零停机续签。</div>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" id="cert-goto-store">前往软件商城安装</button>
+        </div>
+      `;
+      document.getElementById("cert-goto-store")?.addEventListener("click", () => {
+        if (typeof navigate === "function") navigate("appstore");
+      });
+    } else {
+      if (issueBtn) issueBtn.disabled = false;
+      banner.innerHTML = `
+        <div class="card m2-status-strip">
+          <div class="kv-grid">
+            <div>
+              <div class="kv-k">acme.sh 状态</div>
+              <div class="kv-v"><span class="badge ok"><i class="dot"></i>已就绪 ${esc(snap.acme_version || "")}</span></div>
+            </div>
+            <div>
+              <div class="kv-k">80 端口验证目录（webroot）</div>
+              <div class="kv-v mono">${esc(snap.webroot_dir || "/var/www/_acme")}</div>
+            </div>
+            <div>
+              <div class="kv-k">独立证书落盘目录</div>
+              <div class="kv-v mono">${esc(snap.cert_dir || "/etc/ssl/vpshub")}</div>
+            </div>
+            <div>
+              <div class="kv-k">托管证书 / 根域名凭证</div>
+              <div class="kv-v">${(snap.certificates || []).length} 张 / ${(snap.credentials || []).length} 组</div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    renderCertTable();
+    renderCredTable();
+  }
+
+  function renderCertTable() {
+    const root = document.getElementById("cert-list-root");
+    const certs = snap.certificates || [];
+    if (!certs.length) {
+      root.innerHTML = `
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>已托管证书</h2>
+              <p>所有证书均使用 ec-256 申请并强制带 --ecc 安装到独立目录，避免引用 ~/.acme.sh/。</p>
+            </div>
+          </div>
+          <div class="empty-box">还没有任何 SSL 证书。点击右上角「+ 申请新证书」即可为你的域名快速签发。</div>
+        </div>
+      `;
+      return;
+    }
+
+    root.innerHTML = `
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>已托管证书</h2>
+            <p>到期时间与剩余天数由面板直接读取 PEM 文件并通过 Go x509 实时解析，绝非静态假数据。</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>域名</th>
+                <th>验证方式</th>
+                <th>状态 / 剩余天数</th>
+                <th>到期时间</th>
+                <th>引用站点</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${certs
+                .map((c) => {
+                  const x = c.x509 || {};
+                  const methodText = c.method === "dns" ? `DNS API（${c.provider_name || c.dns_provider}）` : "80 webroot";
+                  const alts = (c.alt_domains || []).length ? `<div class="td-muted" style="font-size:11.5px">附加：${esc(c.alt_domains.join(", "))}</div>` : "";
+                  const pathInfo = `<div class="td-muted mono" style="font-size:11px;margin-top:2px">${esc(c.cert_path)}</div>`;
+                  return `
+                    <tr>
+                      <td>
+                        <strong>${esc(c.domain)}</strong>
+                        ${alts}
+                        ${pathInfo}
+                      </td>
+                      <td>
+                        <span class="badge">${esc(methodText)}</span>
+                        <div class="td-muted" style="font-size:11.5px;margin-top:2px">${esc(c.key_type || "ec-256")} · ${esc(x.issuer || "Let's Encrypt")}</div>
+                      </td>
+                      <td>${statusBadge(c)}</td>
+                      <td class="td-muted" style="white-space:nowrap">${x.not_after ? esc(formatTime(x.not_after)) : "-"}</td>
+                      <td>${c.used_by_sites > 0 ? `<span class="badge accent">${c.used_by_sites} 个站点</span>` : `<span class="td-muted">未使用</span>`}</td>
+                      <td>
+                        <div class="btn-group">
+                          <button type="button" class="btn btn-sm" data-cert-renew="${c.id}" ${snap.acme_installed ? "" : "disabled"}>立即续签</button>
+                          <button type="button" class="btn btn-sm" data-cert-log="${c.id}">日志</button>
+                          <button type="button" class="btn btn-sm btn-danger" data-cert-del="${c.id}">删除</button>
+                        </div>
+                      </td>
+                    </tr>
+                  `;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    root.querySelectorAll("[data-cert-renew]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.certRenew;
+        const ok = await confirmDialog({
+          title: "手动强制续签证书",
+          message: "系统将调用 acme.sh --renew --ecc --force 续签该证书并重新安装到 /etc/ssl/vpshub/，成功后自动重载 Caddy。是否继续？",
+          confirmLabel: "开始续签",
+        });
+        if (!ok) return;
+        btn.disabled = true;
+        try {
+          await apiPost(`/api/certs/${id}/renew`, {});
+          toast("证书续签并安装成功，已触发服务重载", "ok");
+          await loadData(false);
+        } catch (err) {
+          toast(`续签失败：${err.message}`, "danger", 5500);
+          btn.disabled = false;
+        }
+      });
+    });
+
+    root.querySelectorAll("[data-cert-log]").forEach((btn) => {
+      btn.addEventListener("click", () => openLogDrawer(btn.dataset.certLog));
+    });
+
+    root.querySelectorAll("[data-cert-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.certDel;
+        const ok = await confirmDialog({
+          title: "删除 SSL 证书记录",
+          message: "若该证书正被网站使用，系统会自动拦截防止网站报错。确定删除该证书记录及独立目录下的 PEM 文件吗？",
+          confirmLabel: "确认删除",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await apiDelete(`/api/certs/${id}?delete_files=true`);
+          toast("已删除证书记录", "ok");
+          await loadData(false);
+        } catch (err) {
+          toast(`删除失败：${err.message}`, "danger", 5000);
+        }
+      });
+    });
+  }
+
+  function renderCredTable() {
+    const root = document.getElementById("cert-cred-root");
+    const creds = snap.credentials || [];
+    root.innerHTML = `
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>DNS API 凭证库（按根域名归档）</h2>
+            <p>同一根域名（如 example.com）下的任意子域名（blog、pan、td、panel）签发证书时可自动下拉复用；列表严格脱敏，绝不显示明文密钥。</p>
+          </div>
+          <button type="button" class="btn btn-sm btn-accent" id="cred-add-btn">+ 新增/更新凭证</button>
+        </div>
+        ${
+          creds.length === 0
+            ? `<div class="empty-box">暂未保存 DNS API 凭证。仅在使用 DNS API 或泛域名签发时需要配置。</div>`
+            : `<div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>根域名</th>
+                      <th>DNS 服务商</th>
+                      <th>脱敏密钥预览</th>
+                      <th>备注</th>
+                      <th>更新时间</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${creds
+                      .map((c) => {
+                        const fieldText = (c.fields || [])
+                          .filter((f) => f.configured)
+                          .map((f) => `${esc(f.env_key)}: ${esc(f.masked_value)}`)
+                          .join(" · ");
+                        return `
+                          <tr>
+                            <td><strong>${esc(c.root_domain)}</strong></td>
+                            <td><span class="badge accent">${esc(c.provider_name)}</span></td>
+                            <td class="mono" style="font-size:12px">${fieldText || "-"}</td>
+                            <td class="td-muted">${esc(c.label || "-")}</td>
+                            <td class="td-muted">${esc(formatTime(c.updated_at))}</td>
+                            <td>
+                              <div class="btn-group">
+                                <button type="button" class="btn btn-sm" data-cred-edit="${c.id}">更新</button>
+                                <button type="button" class="btn btn-sm btn-danger" data-cred-del="${c.id}">删除</button>
+                              </div>
+                            </td>
+                          </tr>
+                        `;
+                      })
+                      .join("")}
+                  </tbody>
+                </table>
+              </div>`
+        }
+      </div>
+    `;
+
+    document.getElementById("cred-add-btn")?.addEventListener("click", () => openCredentialModal(null));
+    root.querySelectorAll("[data-cred-edit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const c = (snap.credentials || []).find((x) => String(x.id) === String(btn.dataset.credEdit));
+        if (c) openCredentialModal(c);
+      });
+    });
+    root.querySelectorAll("[data-cred-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.credDel;
+        const ok = await confirmDialog({
+          title: "删除 DNS API 凭证",
+          message: "删除后，使用该凭证的泛域名证书下次手动续签时需要重新提供 API 密钥。确定删除吗？",
+          confirmLabel: "删除凭证",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await apiDelete(`/api/certs/credentials/${id}`);
+          toast("已删除 DNS API 凭证", "ok");
+          await loadData(false);
+        } catch (err) {
+          toast(`删除失败：${err.message}`, "danger");
+        }
+      });
+    });
+  }
+
+  function providerFieldsHTML(providerId, prefix = "cf-") {
+    const prov = (snap.providers || []).find((p) => p.id === providerId);
+    if (!prov) return "";
+    return `
+      <div class="field-hint" style="margin-bottom:8px">${esc(prov.tip)}</div>
+      ${prov.fields
+        .map(
+          (f) => `
+        <div class="field">
+          <label for="${prefix}${esc(f.env_key)}">${esc(f.label)} ${f.required ? `<span style="color:var(--danger)">*</span>` : ""}</label>
+          <input id="${prefix}${esc(f.env_key)}" data-env-key="${esc(f.env_key)}" type="${f.secret ? "password" : "text"}" autocomplete="off" placeholder="${esc(f.placeholder)}" />
+          <div class="field-hint">${esc(f.hint)}</div>
+        </div>`
+        )
+        .join("")}
+    `;
+  }
+
+  function openCredentialModal(existing) {
+    const providers = snap.providers || [];
+    const defaultProv = existing ? existing.provider : (providers[0]?.id || "dns_cf");
+    const box = openModal({
+      title: existing ? `更新 DNS API 凭证（${existing.root_domain}）` : "新增根域名 DNS API 凭证",
+      bodyHTML: `
+        <div class="field">
+          <label for="cm-root">根域名</label>
+          <input id="cm-root" type="text" placeholder="例如 example.com" value="${esc(existing ? existing.root_domain : "")}" ${existing ? "readonly" : ""} />
+          <div class="field-hint">只需填写根域名（不带前缀和 *.），该域名下所有子域名均可自动复用。</div>
+        </div>
+        <div class="field">
+          <label for="cm-prov">DNS 服务商</label>
+          <select id="cm-prov">
+            ${providers.map((p) => `<option value="${esc(p.id)}" ${p.id === defaultProv ? "selected" : ""}>${esc(p.name)}（${esc(p.id)}）</option>`).join("")}
+          </select>
+        </div>
+        <div id="cm-fields">${providerFieldsHTML(defaultProv, "cm-f-")}</div>
+        ${existing ? `<div class="field-hint" style="margin-bottom:8px">提示：编辑时留空的密钥字段将保留原值不变。</div>` : ""}
+        <div class="field">
+          <label for="cm-label">备注名称（选填）</label>
+          <input id="cm-label" type="text" placeholder="例如：主站 Cloudflare" value="${esc(existing ? existing.label : "")}" />
+        </div>
+      `,
+      footerButtons: [
+        { label: "取消", onClick: (close) => close() },
+        {
+          label: "保存凭证",
+          className: "btn-primary",
+          onClick: async (close) => {
+            const rootDomain = box.querySelector("#cm-root").value.trim();
+            const provider = box.querySelector("#cm-prov").value;
+            const label = box.querySelector("#cm-label").value.trim();
+            const secrets = {};
+            box.querySelectorAll("#cm-fields [data-env-key]").forEach((inp) => {
+              if (inp.value.trim()) secrets[inp.dataset.envKey] = inp.value.trim();
+            });
+            try {
+              await apiPost("/api/certs/credentials", { root_domain: rootDomain, provider, label, secrets });
+              toast("DNS API 凭证已加密归档保存", "ok");
+              close();
+              await loadData(false);
+            } catch (err) {
+              toast(`保存失败：${err.message}`, "danger", 5000);
+            }
+          },
+        },
+      ],
+    });
+
+    box.querySelector("#cm-prov")?.addEventListener("change", (e) => {
+      box.querySelector("#cm-fields").innerHTML = providerFieldsHTML(e.target.value, "cm-f-");
+    });
+  }
+
+  function openIssueModal() {
+    matchedCred = null;
+    matchedRoot = "";
+    issueMethod = "webroot";
+    const providers = snap.providers || [];
+    const creds = snap.credentials || [];
+    let debounceTimer = null;
+
+    const box = openModal({
+      title: "申请新的 SSL 证书（Let's Encrypt · ec-256）",
+      closeOnBackdrop: false,
+      bodyHTML: `
+        <div class="field">
+          <label for="im-domain">申请域名</label>
+          <input id="im-domain" type="text" placeholder="单域名如 blog.example.com；泛域名如 *.example.com（仅限 DNS API）" />
+          <div class="field-hint" id="im-match-hint">输入域名后会自动检查是否存在可复用的同根域名 DNS 凭证。</div>
+        </div>
+
+        <div class="field">
+          <label>验证方式</label>
+          <div class="m2-radio-row">
+            <label class="m2-radio-card active" data-method="webroot">
+              <input type="radio" name="im-method" value="webroot" checked />
+              <div>
+                <strong>80 端口 HTTP 验证（推荐单域名）</strong>
+                <div class="field-hint">写入 /var/www/_acme，不抢 80 端口、零停机续签</div>
+              </div>
+            </label>
+            <label class="m2-radio-card" data-method="dns">
+              <input type="radio" name="im-method" value="dns" />
+              <div>
+                <strong>DNS API 验证（支持泛域名）</strong>
+                <div class="field-hint">支持 *.example.com，无需开放 80 端口连通性</div>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div id="im-dns-section" class="hidden">
+          <label class="as-checkbox-row hidden" id="im-inc-root-wrap" style="margin-bottom:10px">
+            <input type="checkbox" id="im-inc-root" checked />
+            <span>同时包含根域名（例如签发 <code class="mono">*.example.com</code> 时一并覆盖 <code class="mono">example.com</code>）</span>
+          </label>
+
+          <div class="field">
+            <label for="im-cred-select">选择 DNS API 凭证来源</label>
+            <select id="im-cred-select">
+              <option value="new">临时填写 / 新增 DNS API 凭证</option>
+              ${creds.map((c) => `<option value="${c.id}">复用：${esc(c.root_domain)}（${esc(c.provider_name)}${c.label ? " · " + esc(c.label) : ""}）</option>`).join("")}
+            </select>
+          </div>
+
+          <div id="im-new-cred-box">
+            <div class="field">
+              <label for="im-prov">DNS 服务商</label>
+              <select id="im-prov">
+                ${providers.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}（${esc(p.id)}）</option>`).join("")}
+              </select>
+            </div>
+            <div id="im-prov-fields">${providerFieldsHTML(providers[0]?.id || "dns_cf", "im-f-")}</div>
+            <label class="as-checkbox-row" style="margin-bottom:8px">
+              <input type="checkbox" id="im-save-cred" checked />
+              <span>按根域名保存到「DNS API 凭证库」，方便以后同根域名下的子域名直接下拉复用</span>
+            </label>
+            <div class="field">
+              <label for="im-cred-label">凭证备注（选填）</label>
+              <input id="im-cred-label" type="text" placeholder="例如：主域 Cloudflare" />
+            </div>
+          </div>
+        </div>
+
+        <div class="alert info" style="margin-top:8px">
+          签发后自动执行 <code class="mono">--install-cert --ecc</code> 将证书落盘到 <code class="mono">/etc/ssl/vpshub/</code> 并配置续签后自动平滑重载 Caddy。
+        </div>
+      `,
+      footerButtons: [
+        { label: "取消", onClick: (close) => close() },
+        {
+          label: "立即申请并安装",
+          className: "btn-primary",
+          onClick: async (close) => {
+            const domain = box.querySelector("#im-domain").value.trim();
+            if (!domain) {
+              toast("请输入要申请的域名", "warn");
+              return;
+            }
+            const payload = {
+              domain,
+              method: issueMethod,
+              include_root: Boolean(box.querySelector("#im-inc-root")?.checked),
+            };
+            if (issueMethod === "dns") {
+              const sel = box.querySelector("#im-cred-select").value;
+              if (sel !== "new") {
+                payload.dns_credential_id = Number(sel);
+              } else {
+                payload.dns_provider = box.querySelector("#im-prov").value;
+                payload.dns_secrets = {};
+                box.querySelectorAll("#im-prov-fields [data-env-key]").forEach((inp) => {
+                  if (inp.value.trim()) payload.dns_secrets[inp.dataset.envKey] = inp.value.trim();
+                });
+                payload.save_dns_credential = Boolean(box.querySelector("#im-save-cred")?.checked);
+                payload.dns_credential_label = box.querySelector("#im-cred-label")?.value.trim() || "";
+              }
+            }
+            const submitBtn = document.querySelector("#modal-root .btn-primary");
+            if (submitBtn) {
+              submitBtn.disabled = true;
+              submitBtn.textContent = "正在签发中...";
+            }
+            try {
+              await apiPost("/api/certs/issue", payload);
+              toast(`证书 ${domain} 签发并安装成功！`, "ok", 4500);
+              close();
+              await loadData(false);
+            } catch (err) {
+              toast(`签发失败：${err.message}`, "danger", 6000);
+              if (submitBtn) {
+                submitBtn.disabled = false;
+                submitBtn.textContent = "立即申请并安装";
+              }
+            }
+          },
+        },
+      ],
+    });
+
+    const syncMethodUI = () => {
+      const dnsSec = box.querySelector("#im-dns-section");
+      dnsSec.classList.toggle("hidden", issueMethod !== "dns");
+      box.querySelectorAll(".m2-radio-card").forEach((card) => {
+        const active = card.dataset.method === issueMethod;
+        card.classList.toggle("active", active);
+        const r = card.querySelector("input[type=radio]");
+        if (r) r.checked = active;
+      });
+    };
+
+    box.querySelectorAll(".m2-radio-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        issueMethod = card.dataset.method;
+        syncMethodUI();
+      });
+    });
+
+    box.querySelector("#im-cred-select")?.addEventListener("change", (e) => {
+      box.querySelector("#im-new-cred-box")?.classList.toggle("hidden", e.target.value !== "new");
+    });
+
+    box.querySelector("#im-prov")?.addEventListener("change", (e) => {
+      box.querySelector("#im-prov-fields").innerHTML = providerFieldsHTML(e.target.value, "im-f-");
+    });
+
+    box.querySelector("#im-domain")?.addEventListener("input", (e) => {
+      const val = e.target.value.trim();
+      const incWrap = box.querySelector("#im-inc-root-wrap");
+      incWrap?.classList.toggle("hidden", !val.startsWith("*."));
+      if (val.startsWith("*.") && issueMethod !== "dns") {
+        issueMethod = "dns";
+        syncMethodUI();
+      }
+      window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(async () => {
+        if (!val || !val.includes(".")) return;
+        try {
+          const res = await apiGet(`/api/certs/credentials/match?domain=${encodeURIComponent(val)}`);
+          if (!box.isConnected) return;
+          const hintEl = box.querySelector("#im-match-hint");
+          if (res.credential) {
+            matchedCred = res.credential;
+            matchedRoot = res.root_domain;
+            hintEl.innerHTML = `<span style="color:var(--ok)">已自动识别到根域名 <strong>${esc(matchedRoot)}</strong> 的 ${esc(matchedCred.provider_name)} 凭证，切换到 DNS API 模式即可直接复用。</span>`;
+            const sel = box.querySelector("#im-cred-select");
+            if (sel && [...sel.options].some((o) => String(o.value) === String(matchedCred.id))) {
+              sel.value = String(matchedCred.id);
+              box.querySelector("#im-new-cred-box")?.classList.add("hidden");
+            }
+          } else {
+            matchedCred = null;
+            hintEl.textContent = `未找到根域名 ${res.root_domain} 的已存 DNS 凭证；单域名推荐直接使用 80 端口 webroot 模式。`;
+          }
+        } catch {
+          // ignore invalid partial input
+        }
+      }, 320);
+    });
+  }
+
+  async function openLogDrawer(id) {
+    const drawerRoot = document.getElementById("cert-drawer-root");
+    drawerRoot.innerHTML = `
+      <div class="as-drawer-backdrop" id="cert-dr-bg"></div>
+      <div class="as-drawer">
+        <div class="as-drawer-head">
+          <h3>证书签发 / 续签日志</h3>
+          <div class="btn-group">
+            <button type="button" class="btn btn-sm" id="cert-dr-copy">复制日志</button>
+            <button type="button" class="btn btn-sm" id="cert-dr-close">关闭</button>
+          </div>
+        </div>
+        <pre class="as-log-pre" id="cert-dr-pre">正在读取日志...</pre>
+      </div>
+    `;
+    const close = () => { drawerRoot.innerHTML = ""; };
+    document.getElementById("cert-dr-bg")?.addEventListener("click", close);
+    document.getElementById("cert-dr-close")?.addEventListener("click", close);
+    try {
+      const res = await apiGet(`/api/certs/${id}/log`);
+      const text = res.log || "（暂无日志记录）";
+      const pre = document.getElementById("cert-dr-pre");
+      if (pre) pre.textContent = text;
+      document.getElementById("cert-dr-copy")?.addEventListener("click", () => copyText(text, "已复制证书日志"));
+    } catch (err) {
+      const pre = document.getElementById("cert-dr-pre");
+      if (pre) pre.textContent = `读取日志失败：${err.message}`;
+    }
+  }
+
+  loadData(false);
+  return () => { disposed = true; };
+}

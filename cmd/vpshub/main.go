@@ -25,8 +25,10 @@ import (
 	"github.com/meijia115/2028vpshub/internal/core/store"
 	"github.com/meijia115/2028vpshub/internal/core/verify"
 	"github.com/meijia115/2028vpshub/internal/modules/appstore"
+	"github.com/meijia115/2028vpshub/internal/modules/certs"
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
+	"github.com/meijia115/2028vpshub/internal/modules/sites"
 )
 
 // Version 与 Commit 由 M0 .github/workflows/release-panel.yml 通过 -ldflags 注入。
@@ -142,6 +144,8 @@ func cmdServe(args []string) error {
 	dl.HTTPClient = &http.Client{Timeout: 5 * time.Minute}
 	appSvc := appstore.NewService(st, aud, dl)
 	appHandler := appstore.NewHandler(appSvc, nil)
+	certHandler := certs.NewHandler(certs.NewManager(st, aud), nil)
+	siteHandler := sites.NewHandler(sites.NewManager(st, aud), nil)
 	apiSrv, err := api.NewServer(api.Options{
 		Store:     st,
 		Audit:     aud,
@@ -151,6 +155,8 @@ func cmdServe(args []string) error {
 		Dashboard: dashHandler,
 		Firewall:  fwHandler,
 		AppStore:  appHandler,
+		Certs:     certHandler,
+		Sites:     siteHandler,
 		FirewallPortSync: func(ctx context.Context, newPort int) (bool, string, error) {
 			if !fwSvc.CheckNFTAvailable() {
 				return false, "当前系统未安装 nftables，未执行防火墙规则联动（请在真机确认新端口已放行）", nil
