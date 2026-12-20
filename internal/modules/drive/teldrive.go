@@ -23,6 +23,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/core/audit"
 	"github.com/meijia115/2028vpshub/internal/core/store"
 	"github.com/meijia115/2028vpshub/internal/core/sysops"
+	"github.com/meijia115/2028vpshub/internal/core/verify"
 	"github.com/meijia115/2028vpshub/internal/modules/appstore"
 	"github.com/meijia115/2028vpshub/internal/modules/sites"
 )
@@ -201,22 +202,25 @@ type DBTestResult struct {
 	Message      string `json:"message"`
 }
 
-// StatusSnapshot 为前端四步向导提供 M4.1 全量初始化状态。
+// StatusSnapshot 为前端四步向导提供 M4.1 + M4.2 全量初始化状态。
 type StatusSnapshot struct {
 	Host         appstore.HostFacts        `json:"host"`
 	Teldrive     TeldriveView              `json:"teldrive"`
 	Rclone       RcloneView                `json:"rclone"`
 	WebDAV       WebDAVView                `json:"webdav"`
+	OpenList     OpenListView              `json:"openlist"`
+	Aria2        Aria2View                 `json:"aria2"`
 	Certificates []store.CertificateRecord `json:"certificates"`
 	BoundSites   []store.SiteRecord        `json:"bound_sites"`
 }
 
-// Manager 封装 M4.1（Teldrive 2.0.17 + 专版 Rclone v1.76.1 + 透明 WebDAV 桥接）核心能力。
+// Manager 封装 M4.1（Teldrive 2.0.17 + 专版 Rclone v1.76.1 + 透明 WebDAV 桥接）与 M4.2（OpenList v4.2.10 + Aria2 1.37.0）核心能力。
 type Manager struct {
 	Store              *store.Store
 	Audit              *audit.Logger
 	AppStore           *appstore.Service
 	Sites              *sites.Manager
+	Downloader         *verify.Downloader
 	TeldriveBin        string
 	TeldriveConfigPath string
 	TeldriveUnitPath   string
@@ -226,9 +230,21 @@ type Manager struct {
 	WebDAVEnvPath      string
 	WebDAVUnitPath     string
 	WebDAVUnit         string
+	OpenListBin        string
+	OpenListConfigPath string
+	OpenListUnitPath   string
+	OpenListUnit       string
+	OpenListAPIURL     string
+	Aria2Bin           string
+	Aria2ConfigPath    string
+	Aria2SessionPath   string
+	Aria2UnitPath      string
+	Aria2Unit          string
+	Aria2RPCURL        string
 	PGLocalBin         string
 	PGUnit             string
 	HostProbe          appstore.HostProbe
+	DiskFreeFn         func(path string) (freeBytes, totalBytes uint64, err error)
 	SysRunner          sysops.Runner
 	SQLRunner          func(ctx context.Context, sqlText string) ([]byte, error)
 	DBTestFn           func(ctx context.Context, dsn, schema string) DBTestResult
@@ -517,11 +533,16 @@ func (m *Manager) Snapshot(ctx context.Context) (StatusSnapshot, error) {
 		PGPrecheck:             pgPre,
 	}
 
+	olCfg := m.loadOpenListConfig(ctx)
+	arCfg := m.loadAria2Config(ctx)
+
 	return StatusSnapshot{
 		Host:         facts,
 		Teldrive:     tdView,
 		Rclone:       m.buildRcloneView(facts, rcCfg),
 		WebDAV:       m.buildWebDAVView(ctx, wdCfg),
+		OpenList:     m.buildOpenListView(ctx, olCfg, wdCfg),
+		Aria2:        m.buildAria2View(ctx, arCfg),
 		Certificates: certsList,
 		BoundSites:   boundSites,
 	}, nil

@@ -19,7 +19,7 @@ const NAV_ENABLED = [
   { id: "certs", label: "SSL 证书", desc: "acme.sh 自动续签", icon: "cert" },
   { id: "proxy", label: "代理服务", desc: "Xray / Hysteria 2", icon: "bolt" },
   { id: "routing", label: "分流与防超额", desc: "dae / 月流量保护", icon: "route" },
-  { id: "drive", label: "网盘与离线下载", desc: "Teldrive/Rclone 向导", icon: "drive" },
+  { id: "drive", label: "网盘与离线下载", desc: "四步网盘与离线下载", icon: "drive" },
   { id: "firewall", label: "防火墙管理", desc: "端口防锁死", icon: "shield" },
   { id: "notify", label: "邮件通知", desc: "SMTP 与告警", icon: "mail" },
   { id: "settings", label: "面板管理与安全", desc: "账密/2FA/日志", icon: "lock" },
@@ -150,7 +150,7 @@ function renderShell() {
           <div class="brand-logo">VH</div>
           <div class="brand-meta">
             <div class="brand-title">VPS Hub</div>
-            <div class="brand-ver">${esc(state.version)} · M4.1</div>
+            <div class="brand-ver">${esc(state.version)} · M4.2</div>
           </div>
         </div>
 

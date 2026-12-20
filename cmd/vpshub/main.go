@@ -151,7 +151,9 @@ func cmdServe(args []string) error {
 	certHandler := certs.NewHandler(certs.NewManager(st, aud), nil)
 	siteMgr := sites.NewManager(st, aud)
 	siteHandler := sites.NewHandler(siteMgr, nil)
-	driveHandler := drive.NewHandler(drive.NewManager(st, aud, appSvc, siteMgr), nil)
+	driveMgr := drive.NewManager(st, aud, appSvc, siteMgr)
+	driveMgr.Downloader = dl
+	driveHandler := drive.NewHandler(driveMgr, nil)
 	proxyMgr := proxy.NewManager(st, aud)
 	proxyHandler := proxy.NewHandler(proxyMgr, nil)
 	hyMgr := proxy.NewHysteriaManager(st, aud)

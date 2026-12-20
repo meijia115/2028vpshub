@@ -32,8 +32,11 @@ export function renderDrivePage(container, { navigate } = {}) {
   let activeStep = "teldrive";
   let lastDbTest = null;
   let lastRcTest = null;
+  let lastAria2Test = null;
   let revealCache = null; // 仅二次确认查看后暂存在内存，刷新即清
+  let aria2SecretCache = null; // 仅二次确认查看后暂存在内存，刷新即清
   let showWebdavPass = false;
+  let showOlDavPass = false;
 
   try {
     const saved = window.sessionStorage.getItem("vpshub_drive_step") || "";
@@ -48,7 +51,7 @@ export function renderDrivePage(container, { navigate } = {}) {
     <div class="page-header">
       <div>
         <h1>网盘与离线下载向导</h1>
-        <p class="page-desc">四步打通 Telegram 无限网盘底座：第 1 步 Teldrive 2.0.17 与第 2 步 专版 Rclone v1.76.1 + 透明 WebDAV 桥接已开放；第 3–4 步将于 M4.2 开放。</p>
+        <p class="page-desc">四步打通 Telegram 无限网盘与离线下载闭环：Teldrive 2.0.17 → 专版 Rclone v1.76.1 + WebDAV → OpenList v4.2.10 → Aria2 1.37.0。</p>
       </div>
       <div class="header-actions">
         <button type="button" class="btn btn-sm" id="drv-refresh">↻ 刷新状态</button>
@@ -62,11 +65,11 @@ export function renderDrivePage(container, { navigate } = {}) {
       <button type="button" class="px-tab ${activeStep === "rclone" ? "active" : ""}" role="tab" data-drv-step="rclone">
         <span class="drv-step-num">2</span> 专版 Rclone 与 WebDAV
       </button>
-      <button type="button" class="px-tab drv-tab-pending ${activeStep === "openlist" ? "active" : ""}" role="tab" data-drv-step="openlist">
-        <span class="drv-step-num">3</span> OpenList 聚合 <span class="badge warn" style="margin-left:4px">M4.2</span>
+      <button type="button" class="px-tab ${activeStep === "openlist" ? "active" : ""}" role="tab" data-drv-step="openlist">
+        <span class="drv-step-num">3</span> OpenList 聚合
       </button>
-      <button type="button" class="px-tab drv-tab-pending ${activeStep === "aria2" ? "active" : ""}" role="tab" data-drv-step="aria2">
-        <span class="drv-step-num">4</span> Aria2 离线下载 <span class="badge warn" style="margin-left:4px">M4.2</span>
+      <button type="button" class="px-tab ${activeStep === "aria2" ? "active" : ""}" role="tab" data-drv-step="aria2">
+        <span class="drv-step-num">4</span> Aria2 离线下载
       </button>
     </div>
 
@@ -123,33 +126,14 @@ export function renderDrivePage(container, { navigate } = {}) {
     } else if (activeStep === "rclone") {
       renderRcloneStep(root);
     } else if (activeStep === "openlist") {
-      renderPendingStep(root, "第三步：OpenList 统一聚合入口（v4.2.10 musl 静态版）", "待 M4.2 阶段开放。届时将提供一键安装/绑定域名、首次网页自助初始化引导，以及透明化的 WebDAV 存储挂载对照表单（直接对接本向导第 2 步的 127.0.0.1:5245 桥接地址）。");
+      renderOpenListStep(root);
     } else {
-      renderPendingStep(root, "第四步：Aria2 离线下载与硬盘防爆闭环（1.37.0 静态版）", "待 M4.2 阶段开放。届时将支持预建 aria2.session、生成随机 RPC 密钥、1C1G 低内存参数、剩余磁盘安全阈值保护以及按首选源一键更新 BT Tracker。");
+      renderAria2Step(root);
     }
   }
 
-  function renderPendingStep(root, title, desc) {
-    root.innerHTML = `
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">${esc(title)}</h2>
-            <p class="card-sub">${esc(desc)}</p>
-          </div>
-          <span class="badge warn">待 M4.2 开放</span>
-        </div>
-        <div class="alert info">
-          为确保每一步都经过真机测试且零假按钮，本步骤功能将在下一个里程碑（<strong>M4.2</strong>）开放。你现在可以先完成 <strong>第 1 步 Teldrive 2.0</strong> 与 <strong>第 2 步 专版 Rclone 与 WebDAV</strong>。
-        </div>
-        <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn btn-sm" id="drv-back-step2">返回第 2 步</button>
-          <button type="button" class="btn btn-sm" id="drv-goto-store">去软件商城查看已安装组件</button>
-        </div>
-      </div>
-    `;
-    document.getElementById("drv-back-step2")?.addEventListener("click", () => setStep("rclone"));
-    document.getElementById("drv-goto-store")?.addEventListener("click", () => navigate && navigate("appstore"));
+  function sourceLabel(src) {
+    return src === "github" ? "GitHub 源" : "Alwaysdata 主源";
   }
 
   function renderTeldriveStep(root) {
@@ -749,7 +733,8 @@ export function renderDrivePage(container, { navigate } = {}) {
           <button type="button" class="btn btn-primary" id="wd-save-start">核对无误，保存并启动桥接</button>
           <button type="button" class="btn btn-sm" id="wd-svc-restart">重启</button>
           <button type="button" class="btn btn-sm" id="wd-svc-stop">停止</button>
-          <button type="button" class="btn btn-sm" id="wd-copy-summary">复制接入摘要（供 M4.2 OpenList）</button>
+          <button type="button" class="btn btn-sm" id="wd-copy-summary">复制接入摘要（供第 3 步 OpenList）</button>
+          <button type="button" class="btn btn-sm" id="wd-next-step" style="margin-left:auto">下一步：配置 OpenList →</button>
         </div>
       </div>
     `;
@@ -851,6 +836,593 @@ export function renderDrivePage(container, { navigate } = {}) {
       const pass = document.getElementById("wd-pass")?.value.trim() || wd.password || "";
       copyText(`WebDAV 地址: http://${addr}\n用户名: ${user}\n密码: ${pass}`, "已复制 WebDAV 接入摘要");
     });
+    document.getElementById("wd-next-step")?.addEventListener("click", () => setStep("openlist"));
+  }
+
+  function renderOpenListStep(root) {
+    const ol = snap.openlist || {};
+    const mp = ol.mount_preview || {};
+    const certs = snap.certificates || [];
+
+    root.innerHTML = `
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">第三步：配置 OpenList（v4.2.10 musl 静态版）</h2>
+            <p class="card-sub">统一聚合网盘网页入口，默认锁定本机 <span class="mono">127.0.0.1:5244</span>（不暴露公网裸端口，无需去终端翻找初始密码）。</p>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <span class="badge ${ol.installed ? "ok" : "warn"}">${ol.installed ? "已安装" : "未安装"}</span>
+            <span class="badge ${ol.service_active ? "ok" : "muted"}">${ol.service_active ? "运行中" : esc(ol.service_status || "未运行")}</span>
+            <span class="badge ${ol.locked_local ? "ok" : "warn"}">${ol.locked_local ? "已锁定本机回环" : "未锁定本机监听"}</span>
+            ${ol.config_perm ? `<span class="badge ${ol.config_perm === "0600" ? "ok" : "warn"}">权限 ${esc(ol.config_perm)}</span>` : ""}
+          </div>
+        </div>
+
+        ${!ol.installed ? `
+          <div class="alert warn" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+            <span>尚未检测到 OpenList（优先检测 <span class="mono">${esc(ol.binary_path || "/opt/openlist/openlist")}</span>），请先前往软件商城安装 <strong>OpenList v4.2.10（musl 静态版）</strong>。</span>
+            <button type="button" class="btn btn-sm btn-primary" id="ol-goto-store">前往软件商城安装</button>
+          </div>
+        ` : `
+          <div class="alert ${ol.locked_local ? "info" : "warn"}" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+            <span>当前监听：<span class="mono">${esc(ol.listen_address || "127.0.0.1:5244")}</span> ｜ 配置文件：<span class="mono">${esc(ol.config_path || "/opt/openlist/data/config.json")}</span></span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn btn-sm btn-accent" id="ol-lock-cfg">锁定 127.0.0.1:5244</button>
+              <button type="button" class="btn btn-sm" id="ol-svc-start">启动</button>
+              <button type="button" class="btn btn-sm" id="ol-svc-restart">重启</button>
+              <button type="button" class="btn btn-sm" id="ol-svc-stop">停止</button>
+            </div>
+          </div>
+        `}
+
+        <div class="alert danger" style="margin-bottom:12px">
+          <strong>重要提醒（切勿误存）：</strong>${esc(ol.temp_dir_warning || "OpenList 的 data/temp 目录每次重启都会被自动清空，严禁存放永久文件！")}
+        </div>
+
+        <div class="drv-subbox">
+          <h3 style="margin:0 0 8px;font-size:14.5px">1. 一键绑定域名并首次打开网页自助初始化</h3>
+          <p class="field-hint" style="margin-bottom:10px">
+            复用网站管理 <strong>OpenList 反代模板</strong>（默认 <span class="mono">flush_interval -1</span> 支持大文件流式传输）。<strong>安全顺序：</strong>先绑定域名，再首次打开域名网页自助设置管理员用户名和密码（防止裸端口被他人抢先初始化）。
+          </p>
+          <div class="grid-3">
+            <div class="field">
+              <label for="ol-bind-domain">绑定域名</label>
+              <input type="text" id="ol-bind-domain" placeholder="pan.example.com" value="${esc(ol.bound_domain || "")}">
+            </div>
+            <div class="field">
+              <label for="ol-bind-cert">关联 SSL 证书（留空自动匹配）</label>
+              <select id="ol-bind-cert">
+                <option value="">自动匹配证书</option>
+                ${certs.map((c) => `<option value="${esc(c.domain)}">${esc(c.domain)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="field" style="display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn btn-primary" id="ol-bind-btn">一键绑定域名</button>
+              ${ol.bound_domain ? `<a class="btn btn-sm" href="https://${esc(ol.bound_domain)}" target="_blank" rel="noopener noreferrer">打开网页初始化 ↗</a>` : ""}
+            </div>
+          </div>
+          ${ol.bound_domain ? `<div class="field-hint" style="margin-top:6px">当前已绑定域名：<span class="mono">https://${esc(ol.bound_domain)}</span></div>` : ""}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">2. 透明化 WebDAV 挂载对照表单（对接第 2 步 Teldrive 2.0）</h2>
+            <p class="card-sub">因为 OpenList v4.2.10 内置旧版 teldrive 驱动与 Teldrive 2.0.17 鉴权不兼容且无原生 rclone 驱动，通过第 2 步本机 WebDAV（<span class="mono">127.0.0.1:5245</span>）对接最稳妥、不掉线。</p>
+          </div>
+          ${ol.last_mount_path ? `<span class="badge ok">已挂载 ${esc(ol.last_mount_path)}</span>` : `<span class="badge muted">待挂载</span>`}
+        </div>
+
+        <div class="alert info" style="margin-bottom:12px">
+          <strong>防踩坑已自动开启：</strong>本机 WebDAV 挂载默认勾选 <strong>Web 代理（<span class="mono">web_proxy: true</span>）</strong> 与 <strong>本地代理（<span class="mono">webdav_policy: native_proxy</span>）</strong>。否则浏览器点击下载文件时会被 302 跳转到 <span class="mono">127.0.0.1:5245</span> 导致打不开！
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="ol-mount-driver">驱动类型（<span class="mono">driver</span>）</label>
+            <input type="text" id="ol-mount-driver" class="mono" value="WebDAV" readonly>
+          </div>
+          <div class="field">
+            <label for="ol-mount-path">挂载路径（<span class="mono">mount_path</span>）</label>
+            <div style="display:flex;gap:6px">
+              <input type="text" id="ol-mount-path" class="mono" value="${esc(mp.mount_path || "/Teldrive")}">
+              <button type="button" class="btn btn-sm" data-ol-copy="ol-mount-path" data-ol-label="挂载路径">复制</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="ol-mount-addr">WebDAV 地址（<span class="mono">addition.address</span>）</label>
+            <div style="display:flex;gap:6px">
+              <input type="text" id="ol-mount-addr" class="mono" value="${esc(mp.address || "http://127.0.0.1:5245")}">
+              <button type="button" class="btn btn-sm" data-ol-copy="ol-mount-addr" data-ol-label="WebDAV 地址">复制</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="ol-mount-vendor">厂商（<span class="mono">addition.vendor</span>）</label>
+            <input type="text" id="ol-mount-vendor" class="mono" value="other" readonly>
+          </div>
+          <div class="field">
+            <label for="ol-mount-user">WebDAV 用户名（自动带入第 2 步）</label>
+            <div style="display:flex;gap:6px">
+              <input type="text" id="ol-mount-user" class="mono" value="${esc(mp.username || "")}">
+              <button type="button" class="btn btn-sm" data-ol-copy="ol-mount-user" data-ol-label="WebDAV 用户名">复制</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="ol-mount-pass">WebDAV 密码（自动带入第 2 步）</label>
+            <div style="display:flex;gap:6px">
+              <input type="${showOlDavPass ? "text" : "password"}" id="ol-mount-pass" class="mono" value="${esc(mp.password || "")}">
+              <button type="button" class="btn btn-sm" id="ol-toggle-dav-pass">${showOlDavPass ? "隐藏" : "查看"}</button>
+              <button type="button" class="btn btn-sm" data-ol-copy="ol-mount-pass" data-ol-label="WebDAV 密码">复制</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="ol-mount-root">根文件夹路径（<span class="mono">root_folder_path</span>）</label>
+            <div style="display:flex;gap:6px">
+              <input type="text" id="ol-mount-root" class="mono" value="${esc(mp.root_folder_path || "/")}">
+              <button type="button" class="btn btn-sm" data-ol-copy="ol-mount-root" data-ol-label="根文件夹路径">复制</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="ol-mount-policy">WebDAV 策略（<span class="mono">webdav_policy</span>）</label>
+            <select id="ol-mount-policy">
+              <option value="native_proxy" selected>native_proxy（本地代理，推荐）</option>
+              <option value="use_proxy_url">use_proxy_url（代理地址）</option>
+              <option value="302_redirect">302_redirect（仅公网 WebDAV 可用，勿选）</option>
+            </select>
+            <div class="field-hint">${esc(mp.webdav_policy_explain || "")}</div>
+          </div>
+          <div class="field">
+            <label for="ol-mount-remark">备注说明（<span class="mono">remark</span>）</label>
+            <input type="text" id="ol-mount-remark" value="${esc(mp.remark || "Teldrive 2.0 (Rclone WebDAV)")}">
+          </div>
+          <div class="field" style="display:flex;flex-direction:column;justify-content:center;gap:6px">
+            <label><input type="checkbox" id="ol-mount-web-proxy" checked> 开启 Web 代理（<span class="mono">web_proxy: true</span>，必开）</label>
+            <div class="field-hint">${esc(mp.web_proxy_explain || "")}</div>
+          </div>
+        </div>
+
+        <div class="drv-subbox" style="margin-top:12px">
+          <h3 style="margin:0 0 8px;font-size:14px">一键提交挂载到 OpenList（管理员账密仅本次内存使用，绝不保存）</h3>
+          <div class="grid-3">
+            <div class="field">
+              <label for="ol-admin-user">OpenList 管理员用户名</label>
+              <input type="text" id="ol-admin-user" autocomplete="off" placeholder="你在网页端设置的用户名">
+            </div>
+            <div class="field">
+              <label for="ol-admin-pass">OpenList 管理员密码</label>
+              <input type="password" id="ol-admin-pass" autocomplete="off" placeholder="仅本次调用 API，绝不落盘">
+            </div>
+            <div class="field" style="display:flex;align-items:flex-end">
+              <label style="font-size:13px"><input type="checkbox" id="ol-mount-overwrite"> 覆盖更新同名挂载路径</label>
+            </div>
+          </div>
+          <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button type="button" class="btn btn-primary" id="ol-mount-btn">确认无误，一键挂载到 OpenList</button>
+            <button type="button" class="btn btn-sm" id="ol-copy-all">复制全部挂载参数</button>
+            <button type="button" class="btn btn-sm" id="ol-prev-step">← 返回第 2 步</button>
+            <button type="button" class="btn btn-sm" id="ol-next-step" style="margin-left:auto">下一步：Aria2 离线下载 →</button>
+          </div>
+          <div id="ol-mount-out" class="field-hint" style="margin-top:8px"></div>
+        </div>
+      </div>
+    `;
+
+    document.getElementById("ol-goto-store")?.addEventListener("click", () => navigate && navigate("appstore"));
+    document.getElementById("ol-prev-step")?.addEventListener("click", () => setStep("rclone"));
+    document.getElementById("ol-next-step")?.addEventListener("click", () => setStep("aria2"));
+
+    document.getElementById("ol-lock-cfg")?.addEventListener("click", async () => {
+      try {
+        const res = await apiPost("/api/drive/openlist/lock-config", {});
+        toast(res.message || "已锁定本机监听 127.0.0.1:5244", "ok");
+        await loadStatus(false);
+      } catch (err) {
+        toast(err.message, "danger", 5000);
+      }
+    });
+
+    for (const act of ["start", "restart", "stop"]) {
+      document.getElementById(`ol-svc-${act}`)?.addEventListener("click", async () => {
+        try {
+          await apiPost("/api/drive/openlist/service", { action: act });
+          toast(`已对 openlist.service 执行 ${act}`, "ok");
+          loadStatus(false);
+        } catch (err) {
+          toast(err.message, "danger");
+        }
+      });
+    }
+
+    document.getElementById("ol-bind-btn")?.addEventListener("click", async () => {
+      const domain = document.getElementById("ol-bind-domain")?.value.trim() || "";
+      let certDomain = document.getElementById("ol-bind-cert")?.value || "";
+      if (!domain) {
+        toast("请填写要绑定的域名（如 pan.example.com）", "warn");
+        return;
+      }
+      if (!certDomain) certDomain = matchCertDomain(domain, certs);
+      try {
+        const res = await apiPost("/api/drive/openlist/bind-domain", { domain, cert_domain: certDomain });
+        toast(res.message || "OpenList 域名绑定成功", "ok", 5000);
+        if (res.xray_hint) toast(res.xray_hint, "info", 6000);
+        await loadStatus(false);
+      } catch (err) {
+        toast(err.message, "danger", 5500);
+      }
+    });
+
+    document.getElementById("ol-toggle-dav-pass")?.addEventListener("click", () => {
+      showOlDavPass = !showOlDavPass;
+      const inp = document.getElementById("ol-mount-pass");
+      const btn = document.getElementById("ol-toggle-dav-pass");
+      if (inp) inp.type = showOlDavPass ? "text" : "password";
+      if (btn) btn.textContent = showOlDavPass ? "隐藏" : "查看";
+    });
+
+    container.querySelectorAll("[data-ol-copy]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.olCopy;
+        const label = btn.dataset.olLabel || "参数";
+        const val = document.getElementById(id)?.value ?? "";
+        copyText(val, `已复制${label}`);
+      });
+    });
+
+    document.getElementById("ol-copy-all")?.addEventListener("click", () => {
+      const lines = [
+        `驱动: WebDAV`,
+        `挂载路径: ${document.getElementById("ol-mount-path")?.value.trim() || "/Teldrive"}`,
+        `Web 代理: ${document.getElementById("ol-mount-web-proxy")?.checked ? "开启 (true)" : "关闭 (false)"}`,
+        `WebDAV 策略: ${document.getElementById("ol-mount-policy")?.value || "native_proxy"}`,
+        `厂商: other`,
+        `地址: ${document.getElementById("ol-mount-addr")?.value.trim() || "http://127.0.0.1:5245"}`,
+        `用户名: ${document.getElementById("ol-mount-user")?.value.trim() || ""}`,
+        `密码: ${document.getElementById("ol-mount-pass")?.value || ""}`,
+        `根文件夹路径: ${document.getElementById("ol-mount-root")?.value.trim() || "/"}`,
+      ];
+      copyText(lines.join("\n"), "已复制全部 OpenList WebDAV 挂载参数");
+    });
+
+    document.getElementById("ol-mount-btn")?.addEventListener("click", async () => {
+      const payload = {
+        admin_username: document.getElementById("ol-admin-user")?.value.trim() || "",
+        admin_password: document.getElementById("ol-admin-pass")?.value || "",
+        mount_path: document.getElementById("ol-mount-path")?.value.trim() || "/Teldrive",
+        remark: document.getElementById("ol-mount-remark")?.value.trim() || "",
+        address: document.getElementById("ol-mount-addr")?.value.trim() || "",
+        username: document.getElementById("ol-mount-user")?.value.trim() || "",
+        password: document.getElementById("ol-mount-pass")?.value || "",
+        root_folder_path: document.getElementById("ol-mount-root")?.value.trim() || "/",
+        web_proxy: Boolean(document.getElementById("ol-mount-web-proxy")?.checked),
+        webdav_policy: document.getElementById("ol-mount-policy")?.value || "native_proxy",
+        overwrite: Boolean(document.getElementById("ol-mount-overwrite")?.checked),
+      };
+      const btn = document.getElementById("ol-mount-btn");
+      const out = document.getElementById("ol-mount-out");
+      btn.disabled = true;
+      try {
+        const res = await apiPost("/api/drive/openlist/mount-webdav", payload);
+        if (out) out.innerHTML = `<span style="color:var(--ok, #3fb950)">✓ ${esc(res.message || "挂载成功")}</span>`;
+        toast(res.message || "WebDAV 挂载成功", "ok", 5000);
+        // 清空内存中的管理员密码输入
+        const pwInp = document.getElementById("ol-admin-pass");
+        if (pwInp) pwInp.value = "";
+        await loadStatus(false);
+      } catch (err) {
+        if (out) out.innerHTML = `<span style="color:var(--danger, #f85149)">✗ ${esc(err.message)}</span>`;
+        toast(err.message, "danger", 5500);
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function renderAria2Step(root) {
+    const ar = snap.aria2 || {};
+    const disk = ar.disk || {};
+    const diskLow = Boolean(disk.disk_low);
+
+    root.innerHTML = `
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">第四步：Aria2 离线下载联动与硬盘防爆闭环（1.37.0 静态版）</h2>
+            <p class="card-sub">自动预建 <span class="mono">aria2.session</span> 与下载缓存目录，锁定本机 RPC（<span class="mono">rpc-listen-all=false</span>）与低配机防卡盘参数（<span class="mono">disk-cache=16M / file-allocation=none / seed-time=0</span>）。</p>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <span class="badge ${ar.installed ? "ok" : "warn"}">${ar.installed ? "已安装" : "未安装"}</span>
+            <span class="badge ${ar.service_active ? "ok" : "muted"}">${ar.service_active ? "运行中" : esc(ar.service_status || "未运行")}</span>
+            <span class="badge ${ar.session_exists ? "ok" : "warn"}">${ar.session_exists ? "session 就绪" : "待建 session"}</span>
+            ${ar.config_perm ? `<span class="badge ${ar.config_perm === "0600" ? "ok" : "warn"}">权限 ${esc(ar.config_perm)}</span>` : ""}
+          </div>
+        </div>
+
+        ${!ar.installed ? `
+          <div class="alert warn" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+            <span>尚未检测到 <span class="mono">${esc(ar.binary_path || "/usr/local/bin/aria2c")}</span>，请先前往软件商城安装 <strong>Aria2（静态版 1.37.0）</strong>。</span>
+            <button type="button" class="btn btn-sm btn-primary" id="ar-goto-store">前往软件商城安装</button>
+          </div>
+        ` : `
+          <div class="alert info" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+            <span>RPC 地址：<span class="mono">${esc(ar.rpc_uri || "http://127.0.0.1:6800/jsonrpc")}</span> ｜ 配置文件：<span class="mono">${esc(ar.config_path || "/etc/aria2/aria2.conf")}</span></span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn btn-sm" id="ar-svc-start">启动</button>
+              <button type="button" class="btn btn-sm" id="ar-svc-restart">重启</button>
+              <button type="button" class="btn btn-sm" id="ar-svc-stop">停止</button>
+            </div>
+          </div>
+        `}
+
+        <div class="alert ${diskLow ? "danger" : "ok"}" style="margin-bottom:14px">
+          <strong>硬盘防爆预检：</strong>${esc(disk.message || "正在读取分区空间...")}
+          ${diskLow ? `<div style="margin-top:4px;font-size:12.5px">面板已拦截「同步到 OpenList」离线下载操作；「测试 RPC 连通性」仍允许用于排障。请清理缓存或调大空间后再继续。</div>` : ""}
+        </div>
+
+        <h3 style="margin:6px 0 10px;font-size:14.5px">1. 低配机基础配置（修改密钥/目录绝不丢失已保存的 BT Tracker）</h3>
+        <div class="grid-2">
+          <div class="field">
+            <label for="ar-dl-dir">离线下载缓存目录（<span class="mono">dir</span>）</label>
+            <input type="text" id="ar-dl-dir" class="mono" value="${esc(ar.download_dir || "/opt/openlist/data/temp/aria2")}">
+            <div class="field-hint">切勿将永久文件存入 <span class="mono">data/temp</span>（OpenList 重启会清空）。</div>
+          </div>
+          <div class="field">
+            <label for="ar-min-free-gb">硬盘防爆安全阈值（GB）</label>
+            <input type="number" id="ar-min-free-gb" min="1" max="100" value="${esc(String(ar.min_free_gb || 3))}">
+            <div class="field-hint">默认 3 GB；可用空间低于此值时标红告警并拦截同步离线下载。</div>
+          </div>
+          <div class="field">
+            <label for="ar-rpc-port">本机 RPC 端口（<span class="mono">rpc-listen-port</span>）</label>
+            <input type="number" id="ar-rpc-port" min="1" max="65535" value="${esc(String(ar.rpc_port || 6800))}">
+          </div>
+          <div class="field">
+            <label for="ar-rpc-secret">RPC 密钥（<span class="mono">rpc-secret</span>）</label>
+            <input type="password" id="ar-rpc-secret" class="mono" placeholder="${ar.has_rpc_secret ? esc("已保存：" + ar.masked_rpc_secret + "（留空保持不变）") : "留空则自动生成 28 位强随机密钥"}" value="">
+            <label style="font-size:12.5px;margin-top:4px;display:inline-flex;gap:6px;align-items:center">
+              <input type="checkbox" id="ar-regen-secret"> 重新生成随机强密钥（同时保留 BT Tracker）
+            </label>
+          </div>
+        </div>
+
+        <details class="drv-details" style="margin-top:8px">
+          <summary>展开查看/微调低内存参数（默认已针对 1C1G 优化）</summary>
+          <div class="grid-2" style="margin-top:10px">
+            <div class="field">
+              <label for="ar-disk-cache">磁盘缓存（<span class="mono">disk-cache</span>）</label>
+              <select id="ar-disk-cache">
+                ${["8M", "16M", "32M", "64M"].map((v) => `<option value="${v}" ${(ar.disk_cache || "16M") === v ? "selected" : ""}>${v}${(v === "16M") ? "（低配推荐）" : ""}</option>`).join("")}
+              </select>
+            </div>
+            <div class="field">
+              <label for="ar-max-conc">最大并发任务数（<span class="mono">max-concurrent-downloads</span>）</label>
+              <select id="ar-max-conc">
+                ${[1, 2, 3, 4].map((v) => `<option value="${v}" ${(Number(ar.max_concurrent_downloads) || 2) === v ? "selected" : ""}>${v}${(v === 2) ? "（推荐）" : ""}</option>`).join("")}
+              </select>
+            </div>
+          </div>
+          <div class="field-hint">已硬锁定安全参数：<span class="mono">rpc-listen-all=false</span>、<span class="mono">rpc-allow-origin-all=false</span>、<span class="mono">file-allocation=none</span>、<span class="mono">seed-ratio=0.1</span>、<span class="mono">seed-time=0</span>（防无限做种挂起）。</div>
+        </details>
+
+        <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button type="button" class="btn btn-primary" id="ar-save-btn">保存并应用 Aria2 配置（0600）</button>
+          <button type="button" class="btn btn-sm" id="ar-test-rpc-btn">测试 Aria2 RPC 连通性</button>
+        </div>
+        <div id="ar-rpc-out" class="field-hint" style="margin-top:8px"></div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">2. 同步到 OpenList 离线下载（设置 → 其他 → 离线下载 Aria2）</h2>
+            <p class="card-sub">切勿与 OpenList 前台右下角的“浏览器端 Aria2”设置混淆。</p>
+          </div>
+          ${ar.openlist_synced_at ? `<span class="badge ok">已同步</span>` : `<span class="badge muted">待同步</span>`}
+        </div>
+
+        <div class="alert info" style="margin-bottom:12px">
+          ${esc(ar.relay_policy_tip || "离线文件成功上传 Teldrive 后自动清理本地缓存；上传失败保留本地文件待手动重试。")}
+        </div>
+
+        <div style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <span class="mono" style="font-size:13px">URI: ${esc(ar.rpc_uri || "http://127.0.0.1:6800/jsonrpc")}</span>
+          <button type="button" class="btn btn-sm" id="ar-copy-uri">复制 URI</button>
+          <button type="button" class="btn btn-sm" id="ar-reveal-secret">查看并复制 RPC 密钥</button>
+        </div>
+        ${aria2SecretCache ? `
+          <div class="drv-subbox" style="margin-bottom:12px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="mono" style="font-size:12.5px;word-break:break-all">rpc-secret: ${esc(aria2SecretCache.rpc_secret)}</span>
+              <button type="button" class="btn btn-sm" id="ar-copy-secret-now">复制密钥</button>
+            </div>
+          </div>
+        ` : ""}
+
+        <div class="grid-3">
+          <div class="field">
+            <label for="ar-ol-user">OpenList 管理员用户名</label>
+            <input type="text" id="ar-ol-user" autocomplete="off" placeholder="网页端设置的用户名">
+          </div>
+          <div class="field">
+            <label for="ar-ol-pass">OpenList 管理员密码</label>
+            <input type="password" id="ar-ol-pass" autocomplete="off" placeholder="仅本次调用 API，绝不落盘">
+          </div>
+          <div class="field" style="display:flex;align-items:flex-end">
+            <button type="button" class="btn btn-primary btn-block" id="ar-sync-ol-btn" ${diskLow ? "disabled title='磁盘空间低于安全阈值，已拦截'" : ""}>${diskLow ? "空间不足已拦截" : "一键同步到 OpenList"}</button>
+          </div>
+        </div>
+        ${ar.openlist_synced_at ? `<div class="field-hint" style="margin-top:6px">上次同步时间：<span class="mono">${esc(ar.openlist_synced_at)}</span></div>` : ""}
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">3. 一键更新 BT Tracker（校验 SHA-256 + 绝不静默切源 + 自动回滚）</h2>
+            <p class="card-sub">按全局首选下载源拉取 <span class="mono">aria2-trackers.md</span> 与 <span class="mono">lists-sha256.txt</span>，失败会弹窗征求同意后才临时切源重试。</p>
+          </div>
+          <span class="badge ${ar.tracker_count > 0 ? "ok" : "muted"}">当前 ${esc(String(ar.tracker_count || 0))} 条</span>
+        </div>
+
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+          <button type="button" class="btn btn-primary" id="ar-update-trackers-btn">立即更新 BT Tracker</button>
+          ${ar.tracker_source ? `<span class="field-hint">上次源：<span class="mono">${esc(ar.tracker_source)}</span> ｜ 更新于：<span class="mono">${esc(ar.tracker_updated_at || "")}</span> ｜ SHA-256: <span class="mono">${esc((ar.tracker_sha256 || "").slice(0, 12))}...</span></span>` : `<span class="field-hint">尚未拉取过 Tracker 列表</span>`}
+        </div>
+
+        ${ar.tracker_preview ? `
+          <div class="drv-subbox">
+            <pre class="mono" style="margin:0;font-size:12px;white-space:pre-wrap;word-break:break-all">${esc(ar.tracker_preview)}</pre>
+          </div>
+        ` : ""}
+
+        <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn btn-sm" id="ar-prev-step">← 返回第 3 步</button>
+        </div>
+      </div>
+    `;
+
+    if (lastAria2Test) showAria2TestOut(lastAria2Test);
+
+    document.getElementById("ar-goto-store")?.addEventListener("click", () => navigate && navigate("appstore"));
+    document.getElementById("ar-prev-step")?.addEventListener("click", () => setStep("openlist"));
+
+    for (const act of ["start", "restart", "stop"]) {
+      document.getElementById(`ar-svc-${act}`)?.addEventListener("click", async () => {
+        try {
+          await apiPost("/api/drive/aria2/service", { action: act });
+          toast(`已对 aria2.service 执行 ${act}`, "ok");
+          loadStatus(false);
+        } catch (err) {
+          toast(err.message, "danger");
+        }
+      });
+    }
+
+    document.getElementById("ar-save-btn")?.addEventListener("click", async () => {
+      const payload = {
+        download_dir: document.getElementById("ar-dl-dir")?.value.trim() || "/opt/openlist/data/temp/aria2",
+        min_free_gb: Number(document.getElementById("ar-min-free-gb")?.value) || 3,
+        rpc_port: Number(document.getElementById("ar-rpc-port")?.value) || 6800,
+        rpc_secret: document.getElementById("ar-rpc-secret")?.value.trim() || "",
+        regenerate_secret: Boolean(document.getElementById("ar-regen-secret")?.checked),
+        disk_cache: document.getElementById("ar-disk-cache")?.value || "16M",
+        max_concurrent_downloads: Number(document.getElementById("ar-max-conc")?.value) || 2,
+        start_service: true,
+      };
+      const btn = document.getElementById("ar-save-btn");
+      btn.disabled = true;
+      try {
+        const res = await apiPost("/api/drive/aria2/save", payload);
+        aria2SecretCache = null;
+        toast(res.message || "Aria2 配置已保存", "ok", 4500);
+        await loadStatus(false);
+      } catch (err) {
+        toast(err.message, "danger", 5500);
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById("ar-test-rpc-btn")?.addEventListener("click", async () => {
+      const out = document.getElementById("ar-rpc-out");
+      if (out) out.innerHTML = `<span class="td-muted">正在调用 aria2.getVersion...</span>`;
+      try {
+        const res = await apiPost("/api/drive/aria2/test-rpc", {});
+        lastAria2Test = res.result || { ok: res.ok, message: res.ok ? "连通正常" : "检测失败" };
+        showAria2TestOut(lastAria2Test);
+      } catch (err) {
+        lastAria2Test = { ok: false, message: err.message };
+        showAria2TestOut(lastAria2Test);
+      }
+    });
+
+    document.getElementById("ar-copy-uri")?.addEventListener("click", () => {
+      copyText(ar.rpc_uri || "http://127.0.0.1:6800/jsonrpc", "已复制 Aria2 RPC URI");
+    });
+
+    document.getElementById("ar-reveal-secret")?.addEventListener("click", async () => {
+      const ok = await confirmDialog({
+        title: "查看 Aria2 RPC 密钥",
+        message: "确认临时显示本机 Aria2 RPC 密钥吗？仅用于核对或手动复制到 OpenList 后台。",
+        confirmLabel: "确认显示",
+      });
+      if (!ok) return;
+      try {
+        const res = await apiPost("/api/drive/aria2/reveal-secret", { confirm: true });
+        aria2SecretCache = res.secret || null;
+        renderStep();
+      } catch (err) {
+        toast(err.message, "danger");
+      }
+    });
+
+    document.getElementById("ar-copy-secret-now")?.addEventListener("click", () => {
+      if (aria2SecretCache?.rpc_secret) copyText(aria2SecretCache.rpc_secret, "已复制 Aria2 RPC 密钥");
+    });
+
+    document.getElementById("ar-sync-ol-btn")?.addEventListener("click", async () => {
+      const payload = {
+        admin_username: document.getElementById("ar-ol-user")?.value.trim() || "",
+        admin_password: document.getElementById("ar-ol-pass")?.value || "",
+      };
+      const btn = document.getElementById("ar-sync-ol-btn");
+      btn.disabled = true;
+      try {
+        const res = await apiPost("/api/drive/aria2/sync-openlist", payload);
+        toast(res.message || "已同步至 OpenList", "ok", 5000);
+        const pwInp = document.getElementById("ar-ol-pass");
+        if (pwInp) pwInp.value = "";
+        await loadStatus(false);
+      } catch (err) {
+        toast(err.message, "danger", 5500);
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById("ar-update-trackers-btn")?.addEventListener("click", () => updateAria2Trackers(""));
+  }
+
+  async function updateAria2Trackers(sourceOverride) {
+    const btn = document.getElementById("ar-update-trackers-btn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "正在拉取校验...";
+    }
+    try {
+      const payload = sourceOverride ? { source: sourceOverride } : {};
+      const res = await apiPost("/api/drive/aria2/update-trackers", payload);
+      toast(res.message || "BT Tracker 更新成功", "ok", 5000);
+      await loadStatus(false);
+    } catch (err) {
+      const d = err.data || {};
+      if (d.code === "SOURCE_UNREACHABLE" && d.suggested_fallback) {
+        const fallback = d.suggested_fallback;
+        const confirmed = await confirmDialog({
+          title: "首选下载源请求失败",
+          message: `从【${sourceLabel(d.failed_source)}】拉取失败：${err.message}\n\n面板不会静默切源。是否临时改用【${sourceLabel(fallback)}】重试本次 Tracker 更新？（不会修改全局首选源设置）`,
+          confirmLabel: `临时改用 ${sourceLabel(fallback)} 重试`,
+        });
+        if (confirmed && !disposed) {
+          await updateAria2Trackers(fallback);
+          return;
+        }
+      } else {
+        toast(`更新 BT Tracker 失败：${err.message}`, "danger", 5500);
+      }
+      if (btn && !disposed) {
+        btn.disabled = false;
+        btn.textContent = "立即更新 BT Tracker";
+      }
+    }
+  }
+
+  function showAria2TestOut(res) {
+    const out = document.getElementById("ar-rpc-out");
+    if (!out || !res) return;
+    let html = res.ok
+      ? `<span style="color:var(--ok, #3fb950)">✓ ${esc(res.message || "RPC 连通正常")}</span>`
+      : `<span style="color:var(--danger, #f85149)">✗ ${esc(res.message || "检测失败")}</span>`;
+    if (res.disk_low && res.disk_warning) {
+      html += `<div style="color:var(--danger, #f85149);margin-top:4px;font-weight:600">⚠ ${esc(res.disk_warning)}</div>`;
+    }
+    out.innerHTML = html;
   }
 
   function showRcTestOut(res) {

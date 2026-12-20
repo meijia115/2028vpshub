@@ -289,6 +289,228 @@ func (h *Handler) HandleWebDAVService(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// HandleOpenListLockConfig 原子锁定 OpenList data/config.json 仅监听 127.0.0.1:5244。
+func (h *Handler) HandleOpenListLockConfig(w http.ResponseWriter, r *http.Request) {
+	actor, ip := h.id(r)
+	view, err := h.Manager.LockOpenListConfig(r.Context(), actor, ip)
+	if err != nil {
+		writeDriveErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"openlist": view,
+		"message":  "OpenList 已锁定监听 127.0.0.1:5244（0600，保留其他已有字段）",
+	})
+}
+
+// HandleOpenListService 控制 openlist.service 启停/重启。
+func (h *Handler) HandleOpenListService(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action string `json:"action"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求参数格式不正确")
+		return
+	}
+	actor, ip := h.id(r)
+	st, err := h.Manager.ControlOpenList(r.Context(), req.Action, actor, ip)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"status": st,
+	})
+}
+
+// HandleBindOpenListDomain 复用网站管理 openlist 反代模板一键绑定域名。
+func (h *Handler) HandleBindOpenListDomain(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Domain     string `json:"domain"`
+		CertDomain string `json:"cert_domain"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
+		return
+	}
+	actor, ip := h.id(r)
+	site, xrayHint, err := h.Manager.BindOpenListDomain(r.Context(), req.Domain, req.CertDomain, actor, ip)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"site":      site,
+		"xray_hint": xrayHint,
+		"message":   "已使用 OpenList 反代模板绑定域名 " + site.Domain + "，请打开网页自助设置管理员账密",
+	})
+}
+
+// HandleMountOpenListWebDAV 登录 OpenList API 并创建/更新 WebDAV 挂载。
+func (h *Handler) HandleMountOpenListWebDAV(w http.ResponseWriter, r *http.Request) {
+	var req MountWebDAVRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
+		return
+	}
+	req.Actor, req.ClientIP = h.id(r)
+	res, err := h.Manager.MountOpenListWebDAV(r.Context(), req)
+	if err != nil {
+		writeDriveErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"result":  res,
+		"message": res.Message,
+	})
+}
+
+// HandleSaveAria2 保存低配 Aria2 配置并预建会话与缓存目录（保留 bt-tracker）。
+func (h *Handler) HandleSaveAria2(w http.ResponseWriter, r *http.Request) {
+	var req SaveAria2Request
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
+		return
+	}
+	req.Actor, req.ClientIP = h.id(r)
+	view, err := h.Manager.SaveAria2(r.Context(), req)
+	if err != nil {
+		writeDriveErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"aria2":   view,
+		"message": "Aria2 1.37.0 低配配置已原子保存（0600，已保留 bt-tracker）",
+	})
+}
+
+// HandleAria2Service 控制 aria2.service 启停/重启。
+func (h *Handler) HandleAria2Service(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action string `json:"action"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求参数格式不正确")
+		return
+	}
+	actor, ip := h.id(r)
+	st, err := h.Manager.ControlAria2(r.Context(), req.Action, actor, ip)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"status": st,
+	})
+}
+
+// HandleAria2RevealSecret 返回 Aria2 RPC URI 与密钥供手动复制到 OpenList。
+func (h *Handler) HandleAria2RevealSecret(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Confirm bool `json:"confirm"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil || !req.Confirm {
+		writeErr(w, http.StatusBadRequest, "请先确认查看 Aria2 RPC 密钥")
+		return
+	}
+	actor, ip := h.id(r)
+	res, err := h.Manager.RevealAria2Secret(r.Context(), actor, ip)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"secret": res,
+	})
+}
+
+// HandleAria2TestRPC 执行 aria2.getVersion 健康检测（低空间附带警告不拦截）。
+func (h *Handler) HandleAria2TestRPC(w http.ResponseWriter, r *http.Request) {
+	res := h.Manager.TestAria2RPC(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     res.OK,
+		"result": res,
+	})
+}
+
+// HandleAria2SyncOpenList 同步 Aria2 RPC 参数到 OpenList（低空间硬拦截返回 DISK_LOW）。
+func (h *Handler) HandleAria2SyncOpenList(w http.ResponseWriter, r *http.Request) {
+	var req SyncAria2OpenListRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
+		return
+	}
+	req.Actor, req.ClientIP = h.id(r)
+	view, err := h.Manager.SyncAria2ToOpenList(r.Context(), req)
+	if err != nil {
+		writeDriveErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"aria2":   view,
+		"message": "已将 Aria2 RPC 地址与密钥同步至 OpenList 后台「设置 → 其他 → 离线下载 Aria2」",
+	})
+}
+
+// HandleAria2UpdateTrackers 按首选源更新 BT Tracker（绝不静默切源）。
+func (h *Handler) HandleAria2UpdateTrackers(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Source string `json:"source"`
+	}
+	if r.ContentLength > 0 {
+		if err := decodeJSON(w, r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
+			return
+		}
+	}
+	actor, ip := h.id(r)
+	view, err := h.Manager.UpdateAria2Trackers(r.Context(), req.Source, actor, ip)
+	if err != nil {
+		writeDriveErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"aria2":   view,
+		"message": "已校验 SHA-256 并更新 Aria2 BT Tracker 清单",
+	})
+}
+
+func writeDriveErr(w http.ResponseWriter, err error) {
+	var de *DriveError
+	if errors.As(err, &de) {
+		status := de.HTTPStatus
+		if status <= 0 {
+			status = http.StatusBadRequest
+		}
+		payload := map[string]any{
+			"ok":    false,
+			"code":  de.Code,
+			"error": de.Message,
+		}
+		if de.FailedSource != "" {
+			payload["failed_source"] = de.FailedSource
+		}
+		if de.SuggestedFallback != "" {
+			payload["suggested_fallback"] = de.SuggestedFallback
+		}
+		if de.RolledBack {
+			payload["rolled_back"] = true
+		}
+		writeJSON(w, status, payload)
+		return
+	}
+	writeErr(w, http.StatusBadRequest, err.Error())
+}
+
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	dec := json.NewDecoder(r.Body)

@@ -303,7 +303,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/routing/traffic/sample", s.requireAuth(http.HandlerFunc(s.routing.HandleTrafficSample)))
 	s.mux.Handle("POST /api/routing/traffic/release", s.requireAuth(http.HandlerFunc(s.routing.HandleTrafficRelease)))
 
-	// 模块 7.1（M4.1）：网盘与离线下载向导（第 1 步 Teldrive 2.0.17 + 第 2 步 专版 Rclone v1.76.1 与透明 WebDAV）
+	// 模块 7.1（M4.1 + M4.2）：网盘与离线下载向导（Teldrive 2.0.17 + 专版 Rclone v1.76.1 + OpenList v4.2.10 + Aria2 1.37.0）
 	s.mux.Handle("GET /api/drive/status", s.requireAuth(http.HandlerFunc(s.drive.HandleStatus)))
 	s.mux.Handle("POST /api/drive/teldrive/test-db", s.requireAuth(http.HandlerFunc(s.drive.HandleTestDB)))
 	s.mux.Handle("POST /api/drive/teldrive/install-pg", s.requireAuth(http.HandlerFunc(s.drive.HandleInstallPG)))
@@ -316,6 +316,16 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/drive/rclone/test", s.requireAuth(http.HandlerFunc(s.drive.HandleTestRclone)))
 	s.mux.Handle("POST /api/drive/webdav/save", s.requireAuth(http.HandlerFunc(s.drive.HandleSaveWebDAV)))
 	s.mux.Handle("POST /api/drive/webdav/service", s.requireAuth(http.HandlerFunc(s.drive.HandleWebDAVService)))
+	s.mux.Handle("POST /api/drive/openlist/lock-config", s.requireAuth(http.HandlerFunc(s.drive.HandleOpenListLockConfig)))
+	s.mux.Handle("POST /api/drive/openlist/service", s.requireAuth(http.HandlerFunc(s.drive.HandleOpenListService)))
+	s.mux.Handle("POST /api/drive/openlist/bind-domain", s.requireAuth(http.HandlerFunc(s.drive.HandleBindOpenListDomain)))
+	s.mux.Handle("POST /api/drive/openlist/mount-webdav", s.requireAuth(http.HandlerFunc(s.drive.HandleMountOpenListWebDAV)))
+	s.mux.Handle("POST /api/drive/aria2/save", s.requireAuth(http.HandlerFunc(s.drive.HandleSaveAria2)))
+	s.mux.Handle("POST /api/drive/aria2/service", s.requireAuth(http.HandlerFunc(s.drive.HandleAria2Service)))
+	s.mux.Handle("POST /api/drive/aria2/reveal-secret", s.requireAuth(http.HandlerFunc(s.drive.HandleAria2RevealSecret)))
+	s.mux.Handle("POST /api/drive/aria2/test-rpc", s.requireAuth(http.HandlerFunc(s.drive.HandleAria2TestRPC)))
+	s.mux.Handle("POST /api/drive/aria2/sync-openlist", s.requireAuth(http.HandlerFunc(s.drive.HandleAria2SyncOpenList)))
+	s.mux.Handle("POST /api/drive/aria2/update-trackers", s.requireAuth(http.HandlerFunc(s.drive.HandleAria2UpdateTrackers)))
 
 	// 模块 10.1：防火墙管理（nftables 独立表 + SSH/面板端口硬锁定）
 	s.mux.Handle("GET /api/firewall/rules", s.requireAuth(http.HandlerFunc(s.firewall.HandleList)))

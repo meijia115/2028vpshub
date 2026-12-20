@@ -2,14 +2,23 @@ package drive
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/meijia115/2028vpshub/internal/core/audit"
 	"github.com/meijia115/2028vpshub/internal/core/store"
+	"github.com/meijia115/2028vpshub/internal/core/verify"
 	"github.com/meijia115/2028vpshub/internal/modules/appstore"
 	"github.com/meijia115/2028vpshub/internal/modules/sites"
 )
@@ -400,5 +409,393 @@ func TestTranslatePGErrorAndInitLocalPG(t *testing.T) {
 	}
 	if !strings.Contains(gotSQL, "CREATE SCHEMA IF NOT EXISTS \"teldrive\"") {
 		t.Fatalf("unexpected sql:\n%s", gotSQL)
+	}
+}
+
+func TestOpenListLockConfigAndBinFallback(t *testing.T) {
+	dir := t.TempDir()
+	st := newTestStore(t)
+	olBin := makeFakeBin(t, dir, "openlist")
+	olConf := filepath.Join(dir, "data", "config.json")
+	_ = os.MkdirAll(filepath.Dir(olConf), 0o755)
+	initial := `{"jwt_secret":"keep-me-secret","site_title":"MyPan","scheme":{"address":"0.0.0.0","http_port":5244,"https_port":443,"force_https":true},"temp_dir":"data/temp"}`
+	if err := os.WriteFile(olConf, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(st, audit.New(st), nil, nil)
+	mgr.OpenListBin = olBin
+	mgr.OpenListConfigPath = olConf
+	mgr.SysRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return []byte("LoadState=loaded\nActiveState=active\nSubState=running\n"), nil
+	}
+	var restarted string
+	mgr.ReloadUnitFn = func(ctx context.Context, unit, action string) error {
+		restarted = unit + ":" + action
+		return nil
+	}
+
+	view, err := mgr.LockOpenListConfig(context.Background(), "admin", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("lock config failed: %v", err)
+	}
+	if !view.LockedLocal || view.ListenAddress != "127.0.0.1:5244" || view.ConfigPerm != "0600" {
+		t.Fatalf("unexpected openlist view: %+v", view)
+	}
+	if restarted != "openlist.service:restart" {
+		t.Fatalf("expected restart, got %q", restarted)
+	}
+
+	raw, _ := os.ReadFile(olConf)
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal locked config: %v", err)
+	}
+	if doc["jwt_secret"] != "keep-me-secret" || doc["site_title"] != "MyPan" || doc["temp_dir"] != "data/temp" {
+		t.Fatalf("existing keys were lost: %v", doc)
+	}
+	scheme := doc["scheme"].(map[string]any)
+	if scheme["address"] != "127.0.0.1" || int(scheme["http_port"].(float64)) != 5244 || int(scheme["https_port"].(float64)) != -1 || scheme["force_https"] != false {
+		t.Fatalf("scheme not locked properly: %v", scheme)
+	}
+}
+
+func TestOpenListBindDomainAndMountWebDAVAPI(t *testing.T) {
+	dir := t.TempDir()
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	// 准备站点证书与模拟 OpenList v4 HTTP API
+	certFile := filepath.Join(dir, "pan.example.com.fullchain.pem")
+	keyFile := filepath.Join(dir, "pan.example.com.key.pem")
+	_ = os.WriteFile(certFile, []byte("cert"), 0o644)
+	_ = os.WriteFile(keyFile, []byte("key"), 0o600)
+	_, _ = st.UpsertCertificate(ctx, store.CertificateRecord{
+		Domain: "pan.example.com", RootDomain: "example.com", Method: "webroot", KeyType: "ec-256",
+		CertPath: certFile, KeyPath: keyFile, Status: "valid",
+	})
+	siteMgr := sites.NewManager(st, audit.New(st))
+	siteMgr.WebRootBase = filepath.Join(dir, "www")
+	siteMgr.CaddyfilePath = filepath.Join(dir, "Caddyfile")
+	siteMgr.XrayConfigPath = filepath.Join(dir, "xray.json")
+	siteMgr.ValidateFn = func(tmpPath string) error { return nil }
+	siteMgr.ReloadFn = func() error { return nil }
+
+	var gotCreate map[string]any
+	var gotUpdate map[string]any
+	var gotSettings []map[string]string
+	var existing bool
+	var apiErrMode bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/auth/login":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["username"] != "oladmin" || body["password"] != "TopSecret99!" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 401, "message": "password is incorrect"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "message": "success", "data": map[string]any{"token": "jwt-ol-token-123"}})
+		case "/api/admin/storage/list":
+			if r.Header.Get("Authorization") != "jwt-ol-token-123" {
+				t.Errorf("expected raw JWT Authorization header, got %q", r.Header.Get("Authorization"))
+			}
+			content := []map[string]any{}
+			if existing {
+				content = append(content, map[string]any{"id": 7, "mount_path": "/Teldrive", "driver": "WebDAV"})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"content": content}})
+		case "/api/admin/storage/create":
+			if r.Header.Get("Authorization") != "jwt-ol-token-123" {
+				t.Errorf("missing raw JWT token on create")
+			}
+			_ = json.NewDecoder(r.Body).Decode(&gotCreate)
+			existing = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "message": "success"})
+		case "/api/admin/storage/update":
+			_ = json.NewDecoder(r.Body).Decode(&gotUpdate)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "message": "success"})
+		case "/api/admin/setting/save":
+			if apiErrMode {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 500, "message": "db locked"})
+				return
+			}
+			_ = json.NewDecoder(r.Body).Decode(&gotSettings)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "message": "success"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(st, audit.New(st), nil, siteMgr)
+	mgr.OpenListAPIURL = srv.URL
+	mgr.OpenListConfigPath = filepath.Join(dir, "openlist", "config.json")
+	mgr.Aria2ConfigPath = filepath.Join(dir, "aria2.conf")
+	mgr.Aria2SessionPath = filepath.Join(dir, "aria2.session")
+	mgr.DiskFreeFn = func(path string) (uint64, uint64, error) {
+		return 10 * 1024 * 1024 * 1024, 20 * 1024 * 1024 * 1024, nil
+	}
+
+	site, _, err := mgr.BindOpenListDomain(ctx, "pan.example.com", "pan.example.com", "admin", "127.0.0.1")
+	if err != nil || site.ProxyTemplate != sites.ProxyTemplateOpenList {
+		t.Fatalf("bind openlist domain failed: site=%+v err=%v", site, err)
+	}
+
+	// 1. 首次创建挂载（默认 web_proxy=true, webdav_policy=native_proxy, addition 为 JSON 字符串）
+	res, err := mgr.MountOpenListWebDAV(ctx, MountWebDAVRequest{
+		AdminUsername: "oladmin",
+		AdminPassword: "TopSecret99!",
+		MountPath:     "/Teldrive",
+		Address:       "http://127.0.0.1:5245",
+		Username:      "openlist_dav",
+		Password:      "DavPass123456",
+		Actor:         "admin",
+	})
+	if err != nil || res.Action != "created" || !res.WebProxy || res.WebDAVPolicy != "native_proxy" {
+		t.Fatalf("unexpected mount result: res=%+v err=%v", res, err)
+	}
+	if gotCreate["web_proxy"] != true || gotCreate["webdav_policy"] != "native_proxy" || gotCreate["driver"] != "WebDAV" {
+		t.Fatalf("unexpected create payload: %v", gotCreate)
+	}
+	addStr, ok := gotCreate["addition"].(string)
+	if !ok {
+		t.Fatalf("addition must be JSON-encoded string, got %T", gotCreate["addition"])
+	}
+	var addMap map[string]any
+	if err := json.Unmarshal([]byte(addStr), &addMap); err != nil {
+		t.Fatalf("addition invalid json: %v", err)
+	}
+	if addMap["vendor"] != "other" || addMap["address"] != "http://127.0.0.1:5245" || addMap["root_folder_path"] != "/" {
+		t.Fatalf("unexpected addition map: %v", addMap)
+	}
+
+	// 2. 重复路径未勾选覆盖 -> 拦截
+	if _, err := mgr.MountOpenListWebDAV(ctx, MountWebDAVRequest{
+		AdminUsername: "oladmin", AdminPassword: "TopSecret99!", MountPath: "/Teldrive",
+	}); err == nil {
+		t.Fatal("expected duplicate mount path rejected without overwrite")
+	}
+
+	// 3. 勾选覆盖 -> 走 update 且携带 id=7
+	res2, err := mgr.MountOpenListWebDAV(ctx, MountWebDAVRequest{
+		AdminUsername: "oladmin", AdminPassword: "TopSecret99!", MountPath: "/Teldrive", Overwrite: true,
+	})
+	if err != nil || res2.Action != "updated" || int(gotUpdate["id"].(float64)) != 7 {
+		t.Fatalf("unexpected overwrite result: res=%+v update=%v err=%v", res2, gotUpdate, err)
+	}
+
+	// 4. 确认管理员密码未落盘
+	savedRaw, _, _ := st.GetSetting(ctx, SettingOpenListConfig)
+	if strings.Contains(savedRaw, "TopSecret99!") || strings.Contains(savedRaw, "jwt-ol-token") {
+		t.Fatalf("admin password/token must NOT be persisted: %s", savedRaw)
+	}
+
+	// 5. Aria2 同步到 OpenList（验证 JSON 数组格式与 code != 200 错误提示）
+	_, err = mgr.SaveAria2(ctx, SaveAria2Request{
+		RPCPort: 6800, RPCSecret: "AriaSecret123456", DownloadDir: filepath.Join(dir, "dl"), MinFreeGB: 3,
+	})
+	if err != nil {
+		t.Fatalf("save aria2: %v", err)
+	}
+	if _, err := mgr.SyncAria2ToOpenList(ctx, SyncAria2OpenListRequest{
+		AdminUsername: "oladmin", AdminPassword: "TopSecret99!",
+	}); err != nil {
+		t.Fatalf("sync aria2 to openlist failed: %v", err)
+	}
+	if len(gotSettings) != 2 || gotSettings[0]["key"] != "aria2_uri" || gotSettings[1]["key"] != "aria2_secret" || gotSettings[1]["value"] != "AriaSecret123456" {
+		t.Fatalf("unexpected setting/save array payload: %+v", gotSettings)
+	}
+	apiErrMode = true
+	if _, err := mgr.SyncAria2ToOpenList(ctx, SyncAria2OpenListRequest{
+		AdminUsername: "oladmin", AdminPassword: "TopSecret99!",
+	}); err == nil || !strings.Contains(err.Error(), "db locked") {
+		t.Fatalf("expected clear error when code != 200, got %v", err)
+	}
+}
+
+func TestAria2PreservesTrackersAndDiskLowGuard(t *testing.T) {
+	dir := t.TempDir()
+	st := newTestStore(t)
+	ctx := context.Background()
+	arConf := filepath.Join(dir, "aria2.conf")
+	arSess := filepath.Join(dir, "aria2.session")
+	dlDir1 := filepath.Join(dir, "dl1")
+	dlDir2 := filepath.Join(dir, "dl2")
+
+	// 预置带有 bt-tracker 的旧配置文件
+	seed := "enable-rpc=true\nrpc-listen-all=false\nrpc-listen-port=6800\nrpc-secret=KeepMeSecret99\nbt-tracker=udp://a.example:1337/announce,https://b.example:443/announce\n"
+	_ = os.WriteFile(arConf, []byte(seed), 0o600)
+
+	// 模拟 Aria2 JSON-RPC 服务
+	rpcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		params := req["params"].([]any)
+		w.Header().Set("Content-Type", "application/json")
+		if params[0] != "token:KeepMeSecret99" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 1, "message": "Unauthorized"}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"version": "1.37.0", "enabledFeatures": []string{"BitTorrent", "HTTPS"}}})
+	}))
+	defer rpcSrv.Close()
+
+	mgr := NewManager(st, audit.New(st), nil, nil)
+	mgr.Aria2ConfigPath = arConf
+	mgr.Aria2SessionPath = arSess
+	mgr.Aria2RPCURL = rpcSrv.URL
+	// 模拟低空间 1.2 GB < 3 GB 阈值
+	mgr.DiskFreeFn = func(path string) (uint64, uint64, error) {
+		return 1200 * 1024 * 1024, 10 * 1024 * 1024 * 1024, nil
+	}
+
+	// 保存新目录且留空密钥 -> 必须保留原密钥与原 bt-tracker，并自动预建 session 与目录
+	view, err := mgr.SaveAria2(ctx, SaveAria2Request{
+		DownloadDir: dlDir1, MinFreeGB: 3, Actor: "admin",
+	})
+	if err != nil {
+		t.Fatalf("save aria2 failed: %v", err)
+	}
+	if !view.Disk.DiskLow || !view.SessionExists || view.TrackerCount != 2 || view.ConfigPerm != "0600" {
+		t.Fatalf("unexpected aria2 view: %+v", view)
+	}
+	raw, _ := os.ReadFile(arConf)
+	s := string(raw)
+	for _, want := range []string{"rpc-secret=KeepMeSecret99", "file-allocation=none", "disk-cache=16M", "seed-time=0", "bt-tracker=udp://a.example:1337/announce,https://b.example:443/announce"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("missing %q in aria2.conf:\n%s", want, s)
+		}
+	}
+
+	// 重新生成随机密钥 + 切换目录 -> 仍必须保留原 bt-tracker
+	view2, err := mgr.SaveAria2(ctx, SaveAria2Request{
+		RegenerateSecret: true, DownloadDir: dlDir2, MinFreeGB: 3,
+	})
+	if err != nil || view2.TrackerCount != 2 {
+		t.Fatalf("regenerate secret must preserve trackers: view=%+v err=%v", view2, err)
+	}
+	raw2, _ := os.ReadFile(arConf)
+	if strings.Contains(string(raw2), "KeepMeSecret99") || !strings.Contains(string(raw2), "udp://a.example:1337/announce") {
+		t.Fatalf("expected new secret and preserved trackers:\n%s", string(raw2))
+	}
+
+	// 磁盘低于阈值：sync-openlist 必须硬拦截返回 DISK_LOW
+	_, err = mgr.SyncAria2ToOpenList(ctx, SyncAria2OpenListRequest{AdminUsername: "a", AdminPassword: "b"})
+	var de *DriveError
+	if !errors.As(err, &de) || de.Code != ErrCodeDiskLow {
+		t.Fatalf("expected DISK_LOW error, got %v", err)
+	}
+
+	// 恢复原密钥以验证 test-rpc：低空间仍允许执行，但附带低空间警告
+	_, _ = mgr.SaveAria2(ctx, SaveAria2Request{RPCSecret: "KeepMeSecret99"})
+	rpcRes := mgr.TestAria2RPC(ctx)
+	if !rpcRes.OK || rpcRes.Version != "1.37.0" || !rpcRes.DiskLow || rpcRes.DiskWarning == "" {
+		t.Fatalf("expected test-rpc OK with low-disk warning, got %+v", rpcRes)
+	}
+}
+
+func TestAria2UpdateTrackersNoSilentSwitchAndRollback(t *testing.T) {
+	dir := t.TempDir()
+	st := newTestStore(t)
+	ctx := context.Background()
+	arBin := makeFakeBin(t, dir, "aria2c")
+	arConf := filepath.Join(dir, "aria2.conf")
+	arSess := filepath.Join(dir, "aria2.session")
+
+	md := strings.Join([]string{
+		"# trackers",
+		"<!-- TRACKERS:START -->",
+		"```text",
+		"udp://t1.example.com:1337/announce",
+		"https://t2.example.com:443/announce",
+		"udp://t1.example.com:1337/announce", // 重复
+		"ftp://invalid.example.com/announce", // 非法协议
+		"http://bad tracker with space/announce",
+		"```",
+		"<!-- TRACKERS:END -->",
+	}, "\n")
+	sum := sha256.Sum256([]byte(md))
+	shaTxt := hex.EncodeToString(sum[:]) + "  aria2-trackers.md\n"
+
+	var ghHits atomic.Int32
+	alwaysFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer alwaysFail.Close()
+
+	ghOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ghHits.Add(1)
+		switch r.URL.Path {
+		case "/raw/main/lists/lists-sha256.txt":
+			_, _ = w.Write([]byte(shaTxt))
+		case "/raw/main/lists/aria2-trackers.md":
+			_, _ = w.Write([]byte(md))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghOK.Close()
+
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	dl := verify.NewDownloader(pub)
+	dl.AlwaysdataBaseURL = alwaysFail.URL
+	dl.GitHubBaseURL = ghOK.URL
+
+	mgr := NewManager(st, audit.New(st), nil, nil)
+	mgr.Downloader = dl
+	mgr.Aria2Bin = arBin
+	mgr.Aria2ConfigPath = arConf
+	mgr.Aria2SessionPath = arSess
+	mgr.Aria2UnitPath = filepath.Join(dir, "aria2.service")
+	mgr.SysRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return []byte("LoadState=loaded\nActiveState=active\nSubState=running\n"), nil
+	}
+	mgr.ReloadUnitFn = func(ctx context.Context, unit, action string) error { return nil }
+
+	// 预置初始配置
+	_, err := mgr.SaveAria2(ctx, SaveAria2Request{
+		RPCSecret: "InitSecret123456", DownloadDir: filepath.Join(dir, "dl"), MinFreeGB: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 首选源 alwaysdata 失败 -> 必须返回 SOURCE_UNREACHABLE，且 GitHub 请求严格为 0
+	_, err = mgr.UpdateAria2Trackers(ctx, "", "admin", "127.0.0.1")
+	var de *DriveError
+	if !errors.As(err, &de) || de.Code != ErrCodeSourceUnreachable || de.SuggestedFallback != "github" {
+		t.Fatalf("expected SOURCE_UNREACHABLE suggesting github, got %v", err)
+	}
+	if ghHits.Load() != 0 {
+		t.Fatalf("must NOT silently hit github mirror, hits=%d", ghHits.Load())
+	}
+
+	// 2. 用户明确确认临时切源 github -> 校验 SHA-256、去重过滤并成功写入
+	view, err := mgr.UpdateAria2Trackers(ctx, "github", "admin", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("explicit github update failed: %v", err)
+	}
+	if view.TrackerCount != 2 || view.TrackerSource != "github" || view.TrackerSHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("unexpected tracker update view: %+v", view)
+	}
+	afterGood, _ := os.ReadFile(arConf)
+	if !strings.Contains(string(afterGood), "udp://t1.example.com:1337/announce,https://t2.example.com:443/announce") {
+		t.Fatalf("unexpected aria2.conf trackers:\n%s", string(afterGood))
+	}
+
+	// 3. 模拟重启失败 -> 自动回滚旧 aria2.conf
+	mgr.ReloadUnitFn = func(ctx context.Context, unit, action string) error {
+		return errors.New("systemd restart boom")
+	}
+	_, err = mgr.UpdateAria2Trackers(ctx, "github", "admin", "127.0.0.1")
+	if !errors.As(err, &de) || !de.RolledBack {
+		t.Fatalf("expected rollback error, got %v", err)
+	}
+	afterRollback, _ := os.ReadFile(arConf)
+	if string(afterRollback) != string(afterGood) {
+		t.Fatal("aria2.conf was not rolled back cleanly")
 	}
 }
