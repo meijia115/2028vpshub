@@ -578,6 +578,15 @@ func (m *HysteriaManager) SaveSimple(ctx context.Context, req HysteriaSimpleRequ
 			Type:       "bbr",
 			BBRProfile: "standard",
 		},
+		Outbounds: []any{
+			map[string]any{
+				"name": "direct",
+				"type": "direct",
+				"direct": map[string]any{
+					"mode": 46,
+				},
+			},
+		},
 	}
 
 	return m.applyConfig(ctx, cfg, applyMetaInput{

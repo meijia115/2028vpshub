@@ -30,22 +30,68 @@ export function renderProxyPage(container, { navigate } = {}) {
   let draftSecrets = null; // 仅点击“生成新密钥”后暂存在前端，保存才落盘
   let reloadRefreshTimer = null;
   let cleanupHysteria = null;
+  let activeTab = "xray";
+  try {
+    const hashTab = window.location.hash.includes("tab=hysteria") ? "hysteria" : window.location.hash.includes("tab=xray") ? "xray" : "";
+    const savedTab = window.sessionStorage.getItem("vpshub_proxy_tab") || "";
+    if (hashTab === "hysteria" || (!hashTab && savedTab === "hysteria")) {
+      activeTab = "hysteria";
+    }
+  } catch {
+    // ignore storage error
+  }
 
   container.innerHTML = `
     <div class="page-header">
       <div>
         <h1>代理服务</h1>
-        <p class="page-desc">Xray v26.11.9（独占 443 端口，默认小白一键强抗审查 + 专业化双模式）。每次保存先执行 <span class="mono">xray run -test</span> 校验，成功后延迟 1.5 秒平滑重启防断连。</p>
+        <p class="page-desc">双协议并行管理：Xray v26.11.9（443/TCP）与 Hysteria 2（默认 443/UDP），协议互不冲突。</p>
       </div>
       <div class="header-actions">
         <button type="button" class="btn btn-sm" id="px-refresh">↻ 刷新状态</button>
       </div>
     </div>
 
-    <div id="px-root">
-      <div class="card"><span class="td-muted">正在加载 Xray 运行状态与本机公开站点...</span></div>
+    <div class="px-tabs" role="tablist" aria-label="代理协议切换">
+      <button type="button" class="px-tab ${activeTab === "xray" ? "active" : ""}" role="tab" data-px-tab="xray" aria-selected="${activeTab === "xray"}">Xray (REALITY · 443/TCP)</button>
+      <button type="button" class="px-tab ${activeTab === "hysteria" ? "active" : ""}" role="tab" data-px-tab="hysteria" aria-selected="${activeTab === "hysteria"}">Hysteria 2 (HTTP/3 · 443/UDP)</button>
+    </div>
+
+    <div id="px-tab-xray" class="${activeTab === "xray" ? "" : "hidden"}">
+      <div id="px-root">
+        <div class="card"><span class="td-muted">正在加载 Xray 运行状态与本机公开站点...</span></div>
+      </div>
+    </div>
+
+    <div id="px-tab-hysteria" class="${activeTab === "hysteria" ? "" : "hidden"}">
+      <div id="px-hysteria-slot"></div>
     </div>
   `;
+
+  function setTab(tab) {
+    activeTab = tab === "hysteria" ? "hysteria" : "xray";
+    try {
+      window.sessionStorage.setItem("vpshub_proxy_tab", activeTab);
+    } catch {
+      // ignore storage error
+    }
+    container.querySelectorAll("[data-px-tab]").forEach((btn) => {
+      const isAct = btn.dataset.pxTab === activeTab;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-selected", String(isAct));
+    });
+    document.getElementById("px-tab-xray")?.classList.toggle("hidden", activeTab !== "xray");
+    document.getElementById("px-tab-hysteria")?.classList.toggle("hidden", activeTab !== "hysteria");
+  }
+
+  container.querySelectorAll("[data-px-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => setTab(btn.dataset.pxTab));
+  });
+
+  const hySlotInit = document.getElementById("px-hysteria-slot");
+  if (hySlotInit) {
+    cleanupHysteria = mountHysteriaSection(hySlotInit, { navigate });
+  }
 
   document.getElementById("px-refresh")?.addEventListener("click", () => loadStatus(true));
 
@@ -429,19 +475,9 @@ export function renderProxyPage(container, { navigate } = {}) {
           </div>
         </div>
       </details>
-
-      <div id="px-hysteria-slot"></div>
     `;
 
     bindEvents();
-    if (typeof cleanupHysteria === "function") {
-      cleanupHysteria();
-      cleanupHysteria = null;
-    }
-    const hySlot = document.getElementById("px-hysteria-slot");
-    if (hySlot) {
-      cleanupHysteria = mountHysteriaSection(hySlot, { navigate });
-    }
   }
 
   function renderClientRow(c, idx) {

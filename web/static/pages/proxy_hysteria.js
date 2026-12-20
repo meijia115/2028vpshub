@@ -94,7 +94,7 @@ export function mountHysteriaSection(container, { navigate } = {}) {
     const certs = snap.cert_options || [];
     const links = snap.share_links || [];
     const activeCertDomain = meta.cert_domain || (certs.find((c) => c.exists)?.domain || "");
-    const activeListen = cfg.listen || ":4433";
+    const activeListen = cfg.listen || ":443";
     const activeAuth = cfg.auth || { type: "password", password: "" };
     const activeObfs = cfg.obfs || {};
     const activeObfsType = activeObfs.type || "salamander";
@@ -178,8 +178,8 @@ export function mountHysteriaSection(container, { navigate } = {}) {
         <form id="hy-simple-form" class="form-grid" style="margin-top:10px">
           <div class="field">
             <label>监听端口（listen）</label>
-            <input id="hy-listen" class="input mono" value="${esc(activeListen)}" placeholder=":4433" />
-            <span class="field-hint">默认 UDP 4433，切勿与 Xray 443 混淆（TCP 443 归 Xray）。</span>
+            <input id="hy-listen" class="input mono" value="${esc(activeListen)}" placeholder=":443" />
+            <span class="field-hint">默认 UDP 443，与 Xray TCP 443 协议不同、互不冲突。</span>
           </div>
 
           <div class="field">
@@ -216,10 +216,11 @@ export function mountHysteriaSection(container, { navigate } = {}) {
 
           <div class="field field-full">
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
-              <input type="checkbox" id="hy-obfs-enabled" ${activeObfs.type ? "checked" : (snap.configured ? "" : "checked")} />
-              <span>开启 Salamander 混淆（小白一键抗审查推荐，让 UDP 特征看起来像随机噪声）</span>
+              <input type="checkbox" id="hy-obfs-enabled" ${activeObfs.type ? "checked" : ""} />
+              <span>开启 Salamander 混淆（默认关闭）</span>
             </label>
-            <input id="hy-obfs-pw" class="input mono" style="margin-top:6px" value="${esc(activeObfsPW)}" placeholder="混淆密码（留空自动生成）" />
+            <div class="field-hint" style="margin-top:4px">默认关闭以保持完整 HTTP/3 伪装抗主动探测；仅当本地网络专门拦截 QUIC/HTTP3 时再开启混淆（开启后 HTTP/3 伪装会失效）。</div>
+            <input id="hy-obfs-pw" class="input mono" style="margin-top:6px" value="${esc(activeObfsPW)}" placeholder="混淆密码（开启混淆时填写或留空自动生成）" />
           </div>
 
           <div class="field field-full" style="padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--bg)">
@@ -376,7 +377,7 @@ export function mountHysteriaSection(container, { navigate } = {}) {
 
           <div style="margin-top:16px;border-top:1px solid var(--border);padding-top:14px">
             <div style="font-weight:600;margin-bottom:6px">原始 YAML 高级编辑器（保存前严格校验字段与互斥规则）</div>
-            <textarea id="hy-raw-yaml" class="input mono" rows="12" placeholder="listen: :4433&#10;...">${esc(snap.raw_yaml || "")}</textarea>
+            <textarea id="hy-raw-yaml" class="input mono" rows="12" placeholder="listen: :443&#10;...">${esc(snap.raw_yaml || "")}</textarea>
             <div style="display:flex;gap:10px;margin-top:8px">
               <button type="button" class="btn btn-sm" id="hy-raw-validate">仅校验 YAML</button>
               <button type="button" class="btn btn-sm btn-primary" id="hy-raw-save">校验并保存 YAML</button>
@@ -462,7 +463,7 @@ export function mountHysteriaSection(container, { navigate } = {}) {
       if (btn) btn.disabled = true;
       try {
         const res = await apiPost("/api/proxy/hysteria/simple", {
-          listen: container.querySelector("#hy-listen")?.value.trim() || ":4433",
+          listen: container.querySelector("#hy-listen")?.value.trim() || ":443",
           cert_domain: cert.domain,
           cert_path: cert.certPath,
           key_path: cert.keyPath,
@@ -541,7 +542,7 @@ export function mountHysteriaSection(container, { navigate } = {}) {
       const mimicEnabled = Boolean(container.querySelector("#hy-adv-mimic")?.checked);
 
       const cfg = {
-        listen: container.querySelector("#hy-listen")?.value.trim() || ":4433",
+        listen: container.querySelector("#hy-listen")?.value.trim() || ":443",
         tls: { cert: cert.certPath, key: cert.keyPath, sniGuard: "strict" },
         auth,
         masquerade: masq,

@@ -92,11 +92,9 @@ func TestHysteriaSimpleAndPortHoppingPersistence(t *testing.T) {
 	}
 
 	snap, err := mgr.SaveSimple(ctx, HysteriaSimpleRequest{
-		Listen:        ":4433",
 		CertDomain:    "hy2.example.com",
 		CertPath:      certPath,
 		KeyPath:       keyPath,
-		ObfsEnabled:   true,
 		PortHopping:   true,
 		HopStart:      20000,
 		HopEnd:        30000,
@@ -106,6 +104,15 @@ func TestHysteriaSimpleAndPortHoppingPersistence(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("SaveSimple failed: %v", err)
+	}
+	if snap.Config == nil || snap.Config.Listen != ":443" {
+		t.Fatalf("expected default listen :443, got %+v", snap.Config)
+	}
+	if snap.Config.Obfs != nil {
+		t.Fatalf("expected default obfs disabled (nil), got %+v", snap.Config.Obfs)
+	}
+	if !strings.Contains(snap.RawYAML, "mode: 46") || !strings.Contains(snap.RawYAML, "type: direct") {
+		t.Fatalf("expected default outbounds direct mode: 46 in YAML:\n%s", snap.RawYAML)
 	}
 	if !snap.UpdateCheckDisabled {
 		t.Fatalf("expected UpdateCheckDisabled=true")
@@ -135,7 +142,7 @@ func TestHysteriaSimpleAndPortHoppingPersistence(t *testing.T) {
 	if !strings.Contains(nftStr, "table inet hysteria_porthopping\ndelete table inet hysteria_porthopping") {
 		t.Fatalf("missing atomic table header:\n%s", nftStr)
 	}
-	if !strings.Contains(nftStr, `iifname "ens3" udp dport 20000-30000 counter redirect to :4433`) {
+	if !strings.Contains(nftStr, `iifname "ens3" udp dport 20000-30000 counter redirect to :443`) {
 		t.Fatalf("unexpected hopping rule:\n%s", nftStr)
 	}
 	mainConf, _ := os.ReadFile(mgr.NFTMainConf)
@@ -143,7 +150,7 @@ func TestHysteriaSimpleAndPortHoppingPersistence(t *testing.T) {
 		t.Fatalf("expected nftables.conf to persist include, got:\n%s", string(mainConf))
 	}
 
-	// 验证防火墙规则已写入 udp/4433 与 udp/20000-30000
+	// 验证防火墙规则已写入 udp/443 与 udp/20000-30000
 	rules, _, err := fwSvc.ListRules(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +168,7 @@ func TestHysteriaSimpleAndPortHoppingPersistence(t *testing.T) {
 			t.Fatalf("rule %s/%s want=%v got=%v (rules=%+v)", proto, port, want, found, rules)
 		}
 	}
-	assertRuleExists("udp", "4433", true)
+	assertRuleExists("udp", "443", true)
 	assertRuleExists("udp", "20000-30000", true)
 
 	// 验证启动幂等重载
@@ -171,7 +178,7 @@ func TestHysteriaSimpleAndPortHoppingPersistence(t *testing.T) {
 
 	// 变更跳跃范围，确认旧规则被清理
 	_, err = mgr.SaveSimple(ctx, HysteriaSimpleRequest{
-		Listen:        ":4433",
+		Listen:        ":443",
 		CertDomain:    "hy2.example.com",
 		CertPath:      certPath,
 		KeyPath:       keyPath,
@@ -190,7 +197,7 @@ func TestHysteriaSimpleAndPortHoppingPersistence(t *testing.T) {
 
 	// 关闭端口跳跃，确认跳跃规则与 nftables.conf include 均被清理
 	_, err = mgr.SaveSimple(ctx, HysteriaSimpleRequest{
-		Listen:        ":4433",
+		Listen:        ":443",
 		CertDomain:    "hy2.example.com",
 		CertPath:      certPath,
 		KeyPath:       keyPath,
@@ -203,7 +210,7 @@ func TestHysteriaSimpleAndPortHoppingPersistence(t *testing.T) {
 	}
 	rules, _, _ = fwSvc.ListRules(ctx)
 	assertRuleExists("udp", "35000-45000", false)
-	assertRuleExists("udp", "4433", true)
+	assertRuleExists("udp", "443", true)
 	if _, err := os.Stat(filepath.Join(dir, "hysteria_porthopping.nft")); !os.IsNotExist(err) {
 		t.Fatalf("expected hopping nft file removed")
 	}

@@ -23,7 +23,7 @@ const (
 	DefaultHysteriaUnitName   = "hysteria-server.service"
 	DefaultHysteriaNFTPath    = "/etc/nftables.d/hysteria_porthopping.nft"
 	DefaultNFTMainConfPath    = "/etc/nftables.conf"
-	DefaultHysteriaPort       = 4433
+	DefaultHysteriaPort       = 443
 	DefaultHopStart           = 20000
 	DefaultHopEnd             = 50000
 	DefaultHysteriaMasqURL    = "https://news.ycombinator.com/"
@@ -204,11 +204,11 @@ func GenerateHysteriaPassword(byteLen int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// ParseListenPort 从 Hysteria 2 `listen`（如 `:4433`、`0.0.0.0:4433`、`[::]:4433`）解析 UDP 端口。
+// ParseListenPort 从 Hysteria 2 `listen`（如 `:443`、`0.0.0.0:443`、`[::]:443`）解析 UDP 端口。
 func ParseListenPort(listen string) (int, error) {
 	s := strings.TrimSpace(listen)
 	if s == "" {
-		return 0, errors.New("listen 监听地址不能为空（示例：:4433）")
+		return 0, errors.New("listen 监听地址不能为空（示例：:443）")
 	}
 	if strings.HasPrefix(s, ":") {
 		p, err := strconv.Atoi(s[1:])
@@ -219,7 +219,7 @@ func ParseListenPort(listen string) (int, error) {
 	}
 	_, portStr, err := net.SplitHostPort(s)
 	if err != nil {
-		return 0, fmt.Errorf("listen 地址格式不合法：%q（示例：:4433）", listen)
+		return 0, fmt.Errorf("listen 地址格式不合法：%q（示例：:443）", listen)
 	}
 	p, err := strconv.Atoi(portStr)
 	if err != nil || p < 1 || p > 65535 {

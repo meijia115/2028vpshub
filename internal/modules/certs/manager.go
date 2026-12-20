@@ -27,6 +27,16 @@ const (
 	DefaultReloadCmd   = `/bin/sh -c 'chmod 644 /etc/ssl/vpshub/*.fullchain.pem 2>/dev/null || true; if getent group ssl-cert >/dev/null 2>&1; then chgrp ssl-cert /etc/ssl/vpshub/*.key.pem 2>/dev/null || true; fi; chmod 640 /etc/ssl/vpshub/*.key.pem 2>/dev/null || true; systemctl reload caddy 2>/dev/null || true; systemctl is-active --quiet xray && systemctl restart xray 2>/dev/null || true; systemctl is-active --quiet hysteria-server && systemctl restart hysteria-server 2>/dev/null || true'`
 )
 
+// IssueError 携带脱敏后的完整 acme.sh 执行日志，便于前端弹窗直接展示失败全过程。
+type IssueError struct {
+	Message string
+	Log     string
+}
+
+func (e *IssueError) Error() string {
+	return e.Message
+}
+
 // CmdResult 描述一次外部命令执行的输出结果。
 type CmdResult struct {
 	Output string
@@ -522,7 +532,10 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 	caRes := m.runAcme(ctx, nil, "--set-default-ca", "--server", "letsencrypt")
 	logBuf.WriteString(caRes.Output + "\n")
 	if caRes.Err != nil {
-		return CertView{}, fmt.Errorf("设置 acme.sh 默认 CA 为 Let's Encrypt 失败: %v（输出：%s）", caRes.Err, tailString(caRes.Output, 300))
+		return CertView{}, &IssueError{
+			Message: fmt.Sprintf("设置 acme.sh 默认 CA 为 Let's Encrypt 失败: %v（输出：%s）", caRes.Err, tailString(caRes.Output, 300)),
+			Log:     logBuf.String(),
+		}
 	}
 
 	// 2. 执行证书签发（强制 ec-384，适配 acme.sh 3.1.8+）。
@@ -560,7 +573,10 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 			LastLog:         logBuf.String(),
 		})
 		m.audit(ctx, req.Actor, req.ClientIP, "cert_issue_failed", fmt.Sprintf("签发证书 %s（%s）失败", domain, method))
-		return CertView{}, fmt.Errorf("证书签发失败：%s", tailString(redactSecrets(issueRes.Output, env), 400))
+		return CertView{}, &IssueError{
+			Message: fmt.Sprintf("证书签发失败：%s", tailString(redactSecrets(issueRes.Output, env), 400)),
+			Log:     redactSecrets(logBuf.String(), env),
+		}
 	}
 
 	// 3. 强制带 --ecc 安装到独立证书目录 /etc/ssl/vpshub/（绝不引用 ~/.acme.sh/）。
@@ -591,7 +607,10 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 			LastLog:         logBuf.String(),
 		})
 		m.audit(ctx, req.Actor, req.ClientIP, "cert_install_failed", fmt.Sprintf("安装证书 %s 到独立目录失败", domain))
-		return CertView{}, fmt.Errorf("证书安装落盘失败：%s", tailString(instRes.Output, 400))
+		return CertView{}, &IssueError{
+			Message: fmt.Sprintf("证书安装落盘失败：%s", tailString(instRes.Output, 400)),
+			Log:     redactSecrets(logBuf.String(), env),
+		}
 	}
 
 	// 确保权限适合 caddy / xray / hysteria 读取（非 root 环境下允许忽略 chgrp）。

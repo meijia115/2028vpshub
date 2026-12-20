@@ -464,6 +464,11 @@ export function renderCertsPage(container, { navigate } = {}) {
         <div class="alert info" style="margin-top:8px">
           签发后自动执行 <code class="mono">--install-cert --ecc</code> 将证书落盘到 <code class="mono">/etc/ssl/vpshub/</code> 并配置续签后自动平滑重载 Caddy。
         </div>
+
+        <div id="im-issue-log-wrap" class="hidden" style="margin-top:12px">
+          <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px">签发执行日志（脱敏输出）：</div>
+          <pre id="im-issue-log" class="as-log-pre" style="max-height:220px;overflow-y:auto;margin:0"></pre>
+        </div>
       `,
       footerButtons: [
         { label: "取消", onClick: (close) => close() },
@@ -496,20 +501,47 @@ export function renderCertsPage(container, { navigate } = {}) {
               }
             }
             const submitBtn = document.querySelector("#modal-root .btn-primary");
+            if (submitBtn && submitBtn.dataset.done === "1") {
+              close();
+              return;
+            }
+            const logWrap = box.querySelector("#im-issue-log-wrap");
+            const logPre = box.querySelector("#im-issue-log");
+            if (logWrap) logWrap.classList.remove("hidden");
+            if (logPre) {
+              const modeDesc = issueMethod === "dns" ? "DNS API 验证" : "webroot (80 端口) 验证";
+              logPre.textContent = `[准备中] 正在调用 acme.sh 执行 ${modeDesc} 与 ec-384 签发（域名：${domain}）...\n[提示] 签发与校验通常需要 15–60 秒，请勿关闭弹窗。`;
+              logPre.scrollTop = logPre.scrollHeight;
+            }
             if (submitBtn) {
               submitBtn.disabled = true;
               submitBtn.textContent = "正在签发中...";
             }
             try {
-              await apiPost("/api/certs/issue", payload);
+              const res = await apiPost("/api/certs/issue", payload);
+              if (logPre) {
+                logPre.textContent = res.log || res.certificate?.last_log || "[完成] 证书签发并安装成功。";
+                logPre.scrollTop = logPre.scrollHeight;
+              }
               toast(`证书 ${domain} 签发并安装成功！`, "ok", 4500);
-              close();
+              if (submitBtn) {
+                submitBtn.disabled = false;
+                submitBtn.dataset.done = "1";
+                submitBtn.textContent = "完成并关闭";
+              }
               await loadData(false);
             } catch (err) {
+              if (logPre) {
+                const detailLog = err.data?.log || "";
+                logPre.textContent = detailLog
+                  ? `${detailLog}\n\n[错误摘要] ${err.message}`
+                  : `[签发失败] ${err.message}`;
+                logPre.scrollTop = logPre.scrollHeight;
+              }
               toast(`签发失败：${err.message}`, "danger", 6000);
               if (submitBtn) {
                 submitBtn.disabled = false;
-                submitBtn.textContent = "立即申请并安装";
+                submitBtn.textContent = "重新申请并安装";
               }
             }
           },

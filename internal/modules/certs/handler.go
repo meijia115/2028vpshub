@@ -116,12 +116,22 @@ func (h *Handler) HandleIssue(w http.ResponseWriter, r *http.Request) {
 	req.Actor, req.ClientIP = h.id(r)
 	view, err := h.Manager.Issue(r.Context(), req)
 	if err != nil {
+		var issueErr *IssueError
+		if errors.As(err, &issueErr) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": issueErr.Message,
+				"log":   issueErr.Log,
+			})
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"certificate": view,
+		"log":         view.LastLog,
 	})
 }
 
