@@ -89,7 +89,19 @@ jobs:
         working-directory: php-build
         run: |
           set -euo pipefail
-          ./spc doctor --auto-fix
+          sudo apt-get update && sudo apt-get install -y pkg-config
+          for attempt in 1 2 3; do
+            echo "执行 spc doctor --auto-fix（第 ${attempt}/3 次）..."
+            if ./spc doctor --auto-fix; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              echo "spc doctor --auto-fix 失败，5 秒后重试..."
+              sleep 5
+            fi
+          done
+          echo "::error::spc doctor --auto-fix 连续重试 3 次仍失败"
+          exit 1
 
       - name: Download sources and build PHP 8.3.38 (FPM + CLI, no UPX)
         working-directory: php-build
@@ -242,6 +254,46 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p aria2-out
+          # 生成修补脚本（避免在 docker sh -c 内多层转义引号）
+          cat > aria2-out/.patch_platform.py <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          src = path.read_text(encoding="utf-8")
+
+          if "OSSL_PROVIDER_load" not in src or '"default"' not in src:
+              raise SystemExit("未找到预期的 OpenSSL 3 provider 加载代码")
+
+          # 兼容 `legacy = OSSL_PROVIDER_load(..., "legacy"); if (!legacy) { throw DL_ABORT_EX(...); }`
+          # 与 `if (!OSSL_PROVIDER_load(..., "legacy")) { throw DL_ABORT_EX(...); }` 两种写法
+          pat = re.compile(
+              r'(OSSL_PROVIDER_load\s*\([^;\n]*"legacy"\s*\)[^{]*\{\s*)(throw\s+DL_ABORT_EX\s*\([^;]*\)\s*;)',
+              re.S,
+          )
+          new_src, count = pat.subn(
+              r'\1/* static OpenSSL 3: ignore missing legacy provider module */ (void)0;',
+              src,
+          )
+          if count != 1:
+              raise SystemExit(f"修补 Platform.cc 失败：期望替换 1 处 legacy throw，实际匹配 {count} 处")
+
+          if '"legacy"' not in new_src or '"default"' not in new_src:
+              raise SystemExit("校验失败：修补后缺少 legacy/default provider 标记")
+          default_throws = len(
+              re.findall(
+                  r'OSSL_PROVIDER_load\s*\([^;\n]*"default"\s*\)[^{]*\{\s*throw\s+DL_ABORT_EX',
+                  new_src,
+                  re.S,
+              )
+          )
+          if default_throws < 1:
+              raise SystemExit("校验失败：default provider 的 throw DL_ABORT_EX 异常被意外修改！")
+
+          path.write_text(new_src, encoding="utf-8")
+          print(f"已安全修补 {path}（替换 {count} 处 legacy provider 抛出，保留 default provider 强校验）")
+          PY
           docker run --rm \
             -v "${PWD}/aria2-out:/out" \
             alpine:3.21 sh -eux -c '
@@ -255,6 +307,7 @@ jobs:
                 openssl-dev \
                 openssl-libs-static \
                 pkgconf \
+                python3 \
                 sqlite-dev \
                 sqlite-static \
                 tar \
@@ -282,6 +335,10 @@ jobs:
                 -o /tmp/aria2-1.37.0.tar.gz \
                 "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.gz"
               tar -xzf /tmp/aria2-1.37.0.tar.gz -C /tmp/aria2-src --strip-components=1
+
+              # 修补 OpenSSL 3 静态链接下无动态 legacy.so 导致的启动崩溃（保留 default provider 强校验）
+              python3 /out/.patch_platform.py /tmp/aria2-src/src/Platform.cc
+              rm -f /out/.patch_platform.py
 
               cd /tmp/aria2-src
               export ARIA2_STATIC=yes
