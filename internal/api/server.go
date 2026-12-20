@@ -16,6 +16,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/modules/appstore"
 	"github.com/meijia115/2028vpshub/internal/modules/certs"
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
+	"github.com/meijia115/2028vpshub/internal/modules/drive"
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
 	"github.com/meijia115/2028vpshub/internal/modules/notify"
 	"github.com/meijia115/2028vpshub/internal/modules/proxy"
@@ -62,6 +63,8 @@ type Options struct {
 	Notify *notify.Handler
 	// Routing 允许注入定制的分流与防超额 Handler（为空时自动创建默认实例）。
 	Routing *routing.Handler
+	// Drive 允许注入定制的网盘与离线下载 Handler（为空时自动创建默认实例）。
+	Drive *drive.Handler
 	// OnLoginBruteforce 在同一 IP 触发防爆破锁定时异步触发告警（可选）。
 	OnLoginBruteforce func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int)
 	// FirewallPortSync 在修改面板端口前联动放行新端口；返回 (synced, notice, err)。
@@ -86,6 +89,7 @@ type Server struct {
 	hysteria          *proxy.HysteriaHandler
 	notify            *notify.Handler
 	routing           *routing.Handler
+	drive             *drive.Handler
 	onLoginBruteforce func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int)
 	firewallPortSync  func(ctx context.Context, newPort int) (bool, string, error)
 	mux               *http.ServeMux
@@ -174,6 +178,12 @@ func NewServer(opts Options) (*Server, error) {
 	} else if rh.Identity == nil {
 		rh.Identity = identityFn
 	}
+	dh := opts.Drive
+	if dh == nil {
+		dh = drive.NewHandler(drive.NewManager(opts.Store, aud, as.Service, sh.Manager), identityFn)
+	} else if dh.Identity == nil {
+		dh.Identity = identityFn
+	}
 
 	s := &Server{
 		store:             opts.Store,
@@ -192,6 +202,7 @@ func NewServer(opts Options) (*Server, error) {
 		hysteria:          hh,
 		notify:            nh,
 		routing:           rh,
+		drive:             dh,
 		onLoginBruteforce: opts.OnLoginBruteforce,
 		firewallPortSync:  opts.FirewallPortSync,
 		mux:               http.NewServeMux(),
@@ -291,6 +302,20 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("PUT /api/routing/traffic/config", s.requireAuth(http.HandlerFunc(s.routing.HandleTrafficSaveConfig)))
 	s.mux.Handle("POST /api/routing/traffic/sample", s.requireAuth(http.HandlerFunc(s.routing.HandleTrafficSample)))
 	s.mux.Handle("POST /api/routing/traffic/release", s.requireAuth(http.HandlerFunc(s.routing.HandleTrafficRelease)))
+
+	// 模块 7.1（M4.1）：网盘与离线下载向导（第 1 步 Teldrive 2.0.17 + 第 2 步 专版 Rclone v1.76.1 与透明 WebDAV）
+	s.mux.Handle("GET /api/drive/status", s.requireAuth(http.HandlerFunc(s.drive.HandleStatus)))
+	s.mux.Handle("POST /api/drive/teldrive/test-db", s.requireAuth(http.HandlerFunc(s.drive.HandleTestDB)))
+	s.mux.Handle("POST /api/drive/teldrive/install-pg", s.requireAuth(http.HandlerFunc(s.drive.HandleInstallPG)))
+	s.mux.Handle("POST /api/drive/teldrive/init-local-pg", s.requireAuth(http.HandlerFunc(s.drive.HandleInitLocalPG)))
+	s.mux.Handle("POST /api/drive/teldrive/save", s.requireAuth(http.HandlerFunc(s.drive.HandleSaveTeldrive)))
+	s.mux.Handle("POST /api/drive/teldrive/service", s.requireAuth(http.HandlerFunc(s.drive.HandleTeldriveService)))
+	s.mux.Handle("POST /api/drive/teldrive/reveal-keys", s.requireAuth(http.HandlerFunc(s.drive.HandleRevealTeldriveKeys)))
+	s.mux.Handle("POST /api/drive/teldrive/bind-domain", s.requireAuth(http.HandlerFunc(s.drive.HandleBindTeldriveDomain)))
+	s.mux.Handle("POST /api/drive/rclone/save", s.requireAuth(http.HandlerFunc(s.drive.HandleSaveRclone)))
+	s.mux.Handle("POST /api/drive/rclone/test", s.requireAuth(http.HandlerFunc(s.drive.HandleTestRclone)))
+	s.mux.Handle("POST /api/drive/webdav/save", s.requireAuth(http.HandlerFunc(s.drive.HandleSaveWebDAV)))
+	s.mux.Handle("POST /api/drive/webdav/service", s.requireAuth(http.HandlerFunc(s.drive.HandleWebDAVService)))
 
 	// 模块 10.1：防火墙管理（nftables 独立表 + SSH/面板端口硬锁定）
 	s.mux.Handle("GET /api/firewall/rules", s.requireAuth(http.HandlerFunc(s.firewall.HandleList)))

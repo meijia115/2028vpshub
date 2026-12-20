@@ -796,7 +796,7 @@ func (s *Service) configureAndRegister(ctx context.Context, spec AppSpec) (strin
 	case "teldrive":
 		if err := s.writeServiceUnit(ctx, spec, sysops.UnitTemplate{
 			Description:    "Teldrive 2.0 (VPS Hub 2.0.17)",
-			ExecStart:      spec.BinaryPath + " run -c /etc/teldrive/config.toml",
+			ExecStart:      spec.BinaryPath + " run --config /etc/teldrive/config.toml",
 			OOMScoreAdjust: spec.OOMScore,
 			Restart:        "on-failure",
 			LimitNOFILE:    65536,
@@ -807,7 +807,7 @@ func (s *Service) configureAndRegister(ctx context.Context, spec AppSpec) (strin
 	case "rclone":
 		if err := s.writeServiceUnit(ctx, spec, sysops.UnitTemplate{
 			Description:    "Rclone WebDAV Bridge for Teldrive 2.0 (VPS Hub)",
-			ExecStart:      spec.BinaryPath + " serve webdav teldrive: --config /etc/rclone/rclone.conf --addr 127.0.0.1:5245",
+			ExecStart:      spec.BinaryPath + " serve webdav teldrive: --config /etc/rclone/rclone.conf --addr 127.0.0.1:5245 --buffer-size 16M",
 			OOMScoreAdjust: spec.OOMScore,
 			Restart:        "on-failure",
 			LimitNOFILE:    65536,

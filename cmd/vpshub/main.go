@@ -27,6 +27,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/modules/appstore"
 	"github.com/meijia115/2028vpshub/internal/modules/certs"
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
+	"github.com/meijia115/2028vpshub/internal/modules/drive"
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
 	"github.com/meijia115/2028vpshub/internal/modules/notify"
 	"github.com/meijia115/2028vpshub/internal/modules/proxy"
@@ -148,7 +149,9 @@ func cmdServe(args []string) error {
 	appSvc := appstore.NewService(st, aud, dl)
 	appHandler := appstore.NewHandler(appSvc, nil)
 	certHandler := certs.NewHandler(certs.NewManager(st, aud), nil)
-	siteHandler := sites.NewHandler(sites.NewManager(st, aud), nil)
+	siteMgr := sites.NewManager(st, aud)
+	siteHandler := sites.NewHandler(siteMgr, nil)
+	driveHandler := drive.NewHandler(drive.NewManager(st, aud, appSvc, siteMgr), nil)
 	proxyMgr := proxy.NewManager(st, aud)
 	proxyHandler := proxy.NewHandler(proxyMgr, nil)
 	hyMgr := proxy.NewHysteriaManager(st, aud)
@@ -232,6 +235,7 @@ func cmdServe(args []string) error {
 		Hysteria:  hyHandler,
 		Notify:    notifyHandler,
 		Routing:   routingHandler,
+		Drive:     driveHandler,
 		OnLoginBruteforce: func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int) {
 			subj := "[VPS Hub 安全告警] 检测到面板登录爆破并已临时锁定"
 			body := fmt.Sprintf("来源 IP：%s\n尝试用户名：%s\n连续失败次数：%d 次\n临时锁定时长：%d 分钟\n触发时间：%s\n\n如非本人操作，建议检查入口路径与 2FA 设置。",
