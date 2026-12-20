@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -46,7 +47,11 @@ func TestRenderTeldriveTOMLAndValidate(t *testing.T) {
 	cfg := DefaultTeldriveConfigForHost(appstore.HostFacts{MemTotalMB: 980})
 	cfg.DBURL = "postgres://user:p@ss@db.example.com:6543/postgres?sslmode=require"
 	cfg.SigningKey = strings.Repeat("a", 64)
-	cfg.DataKey = strings.Repeat("b", 64)
+	validDK, err := GenerateTeldriveDataKey()
+	if err != nil {
+		t.Fatalf("generate data-key failed: %v", err)
+	}
+	cfg.DataKey = validDK
 	cfg.AllowedUsers = []string{}
 
 	out, err := RenderTeldriveTOML(cfg)
@@ -89,19 +94,23 @@ func TestTeldriveSavePreservesKeysAndPerm(t *testing.T) {
 	st := newTestStore(t)
 	tdBin := makeFakeBin(t, dir, "teldrive")
 	tdConf := filepath.Join(dir, "etc-teldrive", "config.toml")
+	tdHome := filepath.Join(dir, "var-lib-teldrive")
 	tdUnit := filepath.Join(dir, "teldrive.service")
 
 	mgr := NewManager(st, audit.New(st), nil, nil)
 	mgr.TeldriveBin = tdBin
 	mgr.TeldriveConfigPath = tdConf
+	mgr.TeldriveHomeDir = tdHome
 	mgr.TeldriveUnitPath = tdUnit
 	mgr.HostProbe = func() appstore.HostFacts { return appstore.HostFacts{MemTotalMB: 1024} }
 	var unitActions []string
+	var sysCmds []string
 	mgr.ReloadUnitFn = func(ctx context.Context, unit, action string) error {
 		unitActions = append(unitActions, unit+":"+action)
 		return nil
 	}
 	mgr.SysRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		sysCmds = append(sysCmds, name+" "+strings.Join(args, " "))
 		return []byte("LoadState=loaded\nActiveState=inactive\nSubState=dead\n"), nil
 	}
 
@@ -127,13 +136,29 @@ func TestTeldriveSavePreservesKeysAndPerm(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read unit: %v", err)
 	}
-	if !strings.Contains(string(unitBytes), "run --config "+tdConf) || !strings.Contains(string(unitBytes), "OOMScoreAdjust=-200") {
-		t.Fatalf("unexpected teldrive.service:\n%s", string(unitBytes))
+	unitStr := string(unitBytes)
+	for _, want := range []string{
+		"run --config " + tdConf,
+		"OOMScoreAdjust=-200",
+		"ConditionPathExists=" + tdConf,
+		`Environment="HOME=` + tdHome + `"`,
+		`Environment="XDG_CACHE_HOME=` + filepath.Join(tdHome, ".cache") + `"`,
+		"WorkingDirectory=" + tdHome,
+	} {
+		if !strings.Contains(unitStr, want) {
+			t.Fatalf("teldrive.service missing %q:\n%s", want, unitStr)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(tdHome, ".cache")); err != nil {
+		t.Fatalf("expected teldrive cache dir created: %v", err)
 	}
 
 	sec1, _ := mgr.RevealTeldriveSecrets(ctx, "admin", "127.0.0.1")
-	if len(sec1["signing_key"]) < 32 || sec1["data_key"] == "" {
-		t.Fatalf("invalid generated secrets: %v", sec1)
+	if len(sec1["signing_key"]) < 32 {
+		t.Fatalf("invalid generated signing_key: %v", sec1)
+	}
+	if _, err := ValidateTeldriveDataKey(sec1["data_key"]); err != nil || len(sec1["data_key"]) != 44 {
+		t.Fatalf("expected generated data_key to be valid 44-char base64 (32 bytes), got %q err=%v", sec1["data_key"], err)
 	}
 
 	// 二次保存不填 DBURL 且不勾选轮换：必须保留原 signing-key / data-key / DBURL
@@ -166,18 +191,48 @@ func TestTeldriveSavePreservesKeysAndPerm(t *testing.T) {
 	if _, err := mgr.SaveTeldrive(ctx, SaveTeldriveRequest{SigningKey: "too-short-key"}); err == nil {
 		t.Fatal("expected short custom signing-key to be rejected")
 	}
-	// 自定义导入合法 signing-key 与 data-key 写入 config.toml，随后留空保存须保留
+	// 自定义导入非法 data-key（非 Base64 或解码后非 32 字节）必须拦截
+	for _, badDK := range []string{
+		"not-base64!!!",
+		"custom_imported_data_key_xyz987654321",
+		strings.Repeat("b", 64),
+		base64.StdEncoding.EncodeToString([]byte("only-16-bytes-12")),
+	} {
+		if _, err := mgr.SaveTeldrive(ctx, SaveTeldriveRequest{DataKey: badDK}); err == nil {
+			t.Fatalf("expected invalid custom data-key %q to be rejected", badDK)
+		}
+	}
+	// 自定义导入合法 signing-key 与 32 字节 Base64 data-key（带前后空白验证 trim）写入 config.toml，随后留空保存须保留
 	customSK := "custom_imported_signing_key_0123456789abcdef"
-	customDK := "custom_imported_data_key_xyz987654321"
-	if _, err := mgr.SaveTeldrive(ctx, SaveTeldriveRequest{SigningKey: customSK, DataKey: customDK, Actor: "admin"}); err != nil {
+	customDK := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	if _, err := mgr.SaveTeldrive(ctx, SaveTeldriveRequest{SigningKey: customSK, DataKey: "  " + customDK + "\n", Actor: "admin"}); err != nil {
 		t.Fatalf("custom key save failed: %v", err)
 	}
 	secCustom, _ := mgr.RevealTeldriveSecrets(ctx, "admin", "127.0.0.1")
 	if secCustom["signing_key"] != customSK || secCustom["data_key"] != customDK {
 		t.Fatalf("expected custom keys persisted, got %+v", secCustom)
 	}
+	// 模拟老机器旧版 teldrive.service（缺少 HOME/XDG_CACHE_HOME/ConditionPathExists）：再次保存须重写并 daemon-reload
+	if err := os.WriteFile(tdUnit, []byte("[Unit]\nDescription=old\n[Service]\nExecStart=old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sysCmds = nil
 	if _, err := mgr.SaveTeldrive(ctx, SaveTeldriveRequest{SigningKey: "", DataKey: "", AllowedUsers: []string{"@owner"}, Actor: "admin"}); err != nil {
 		t.Fatalf("blank key save failed: %v", err)
+	}
+	reloaded := false
+	for _, cmd := range sysCmds {
+		if cmd == "systemctl daemon-reload" {
+			reloaded = true
+			break
+		}
+	}
+	if !reloaded {
+		t.Fatalf("expected systemctl daemon-reload after rewriting legacy teldrive.service, cmds=%v", sysCmds)
+	}
+	repairedUnit, _ := os.ReadFile(tdUnit)
+	if !strings.Contains(string(repairedUnit), `Environment="HOME=`+tdHome+`"`) || !strings.Contains(string(repairedUnit), "ConditionPathExists="+tdConf) {
+		t.Fatalf("expected legacy teldrive.service to be rewritten:\n%s", string(repairedUnit))
 	}
 	secKeep, _ := mgr.RevealTeldriveSecrets(ctx, "admin", "127.0.0.1")
 	if secKeep["signing_key"] != customSK || secKeep["data_key"] != customDK {
@@ -189,6 +244,78 @@ func TestTeldriveSavePreservesKeysAndPerm(t *testing.T) {
 	}
 	if len(unitActions) == 0 {
 		t.Fatal("expected restart action on teldrive.service")
+	}
+}
+
+func TestTeldriveDataKeyAndUnitTemplate(t *testing.T) {
+	// 自动生成：固定 44 位标准 Base64，解码严格 32 字节
+	genKey, err := GenerateTeldriveDataKey()
+	if err != nil {
+		t.Fatalf("GenerateTeldriveDataKey failed: %v", err)
+	}
+	if len(genKey) != 44 {
+		t.Fatalf("expected generated data-key len 44, got %d (%q)", len(genKey), genKey)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(genKey)
+	if err != nil || len(decoded) != 32 {
+		t.Fatalf("expected generated data-key to decode to 32 bytes, got len=%d err=%v", len(decoded), err)
+	}
+
+	// 合法放行（含前后空白自动 trim）
+	got, err := ValidateTeldriveDataKey("  " + genKey + " \n")
+	if err != nil || got != genKey {
+		t.Fatalf("expected valid key accepted and trimmed, got=%q err=%v", got, err)
+	}
+
+	// 非法拦截：空串、非 Base64、URL-safe Base64、长度不足、长度过长、旧版 hex 64 位、含内部空格
+	invalidKeys := []string{
+		"",
+		"   ",
+		"not!valid!base64$$$",
+		base64.StdEncoding.EncodeToString([]byte("short")),
+		base64.StdEncoding.EncodeToString(make([]byte, 31)),
+		base64.StdEncoding.EncodeToString(make([]byte, 33)),
+		strings.Repeat("a", 64),
+		genKey[:10] + " " + genKey[10:],
+		base64.RawStdEncoding.EncodeToString(make([]byte, 32)),
+	}
+	for _, k := range invalidKeys {
+		if _, err := ValidateTeldriveDataKey(k); err == nil {
+			t.Errorf("expected invalid data-key %q to be rejected", k)
+		}
+	}
+
+	// teldrive.service 生产模板包含 HOME、XDG_CACHE_HOME、ConditionPathExists
+	unitText, err := RenderTeldriveUnit(DefaultTeldriveBin, DefaultTeldriveConfig, DefaultTeldriveHomeDir)
+	if err != nil {
+		t.Fatalf("RenderTeldriveUnit failed: %v", err)
+	}
+	for _, want := range []string{
+		"ConditionPathExists=/etc/teldrive/config.toml",
+		"WorkingDirectory=/var/lib/teldrive",
+		`Environment="HOME=/var/lib/teldrive"`,
+		`Environment="XDG_CACHE_HOME=/var/lib/teldrive/.cache"`,
+		"ExecStart=/usr/local/bin/teldrive run --config /etc/teldrive/config.toml",
+	} {
+		if !strings.Contains(unitText, want) {
+			t.Fatalf("teldrive.service template missing %q:\n%s", want, unitText)
+		}
+	}
+
+	// rclone-webdav.service 生产模板也包含 HOME、XDG_CACHE_HOME、ConditionPathExists
+	wdUnit, err := RenderWebDAVUnit(DefaultRcloneBin, DefaultRcloneConfig, DefaultWebDAVEnvPath, DefaultWebDAVAddr)
+	if err != nil {
+		t.Fatalf("RenderWebDAVUnit failed: %v", err)
+	}
+	for _, want := range []string{
+		"ConditionPathExists=/etc/rclone/rclone.conf",
+		"WorkingDirectory=/var/lib/rclone",
+		`Environment="HOME=/var/lib/rclone"`,
+		`Environment="XDG_CACHE_HOME=/var/lib/rclone/.cache"`,
+	} {
+		if !strings.Contains(wdUnit, want) {
+			t.Fatalf("rclone-webdav.service template missing %q:\n%s", want, wdUnit)
+		}
 	}
 }
 
@@ -355,6 +482,7 @@ func TestWebDAVBridgeLowMemAndCredIsolation(t *testing.T) {
 	mgr := NewManager(st, audit.New(st), nil, nil)
 	mgr.RcloneBin = rcBin
 	mgr.RcloneConfigPath = rcConf
+	mgr.RcloneHomeDir = filepath.Join(dir, "var-lib-rclone")
 	mgr.WebDAVEnvPath = envPath
 	mgr.WebDAVUnitPath = unitPath
 	mgr.ReloadUnitFn = func(ctx context.Context, unit, action string) error { return nil }
@@ -393,7 +521,10 @@ func TestWebDAVBridgeLowMemAndCredIsolation(t *testing.T) {
 	if !strings.Contains(unitStr, "EnvironmentFile="+envPath) ||
 		!strings.Contains(unitStr, "--buffer-size 16M") ||
 		strings.Contains(unitStr, "--vfs-cache-mode full") ||
-		!strings.Contains(unitStr, "OOMScoreAdjust=-200") {
+		!strings.Contains(unitStr, "OOMScoreAdjust=-200") ||
+		!strings.Contains(unitStr, "ConditionPathExists="+rcConf) ||
+		!strings.Contains(unitStr, `Environment="HOME=`+mgr.RcloneHomeDir+`"`) ||
+		!strings.Contains(unitStr, `Environment="XDG_CACHE_HOME=`+filepath.Join(mgr.RcloneHomeDir, ".cache")+`"`) {
 		t.Fatalf("unexpected rclone-webdav.service:\n%s", unitStr)
 	}
 }
@@ -774,6 +905,7 @@ func TestAria2UpdateTrackersNoSilentSwitchAndRollback(t *testing.T) {
 	mgr.Downloader = dl
 	mgr.Aria2Bin = arBin
 	mgr.Aria2ConfigPath = arConf
+	mgr.Aria2HomeDir = filepath.Join(dir, "var-lib-aria2")
 	mgr.Aria2SessionPath = arSess
 	mgr.Aria2UnitPath = filepath.Join(dir, "aria2.service")
 	mgr.SysRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {

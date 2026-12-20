@@ -996,7 +996,13 @@ func (s *Service) configureAndRegister(ctx context.Context, spec AppSpec) (strin
 		return "待在「代理服务」绑定证书与节点参数后启动（已加 ConditionPathExists 防空配置重启风暴）。", nil
 	case "teldrive":
 		if err := s.writeServiceUnit(ctx, spec, sysops.UnitTemplate{
-			Description:    "Teldrive 2.0 (VPS Hub 2.0.17)",
+			Description:         "Teldrive 2.0 (VPS Hub 2.0.17)",
+			ConditionPathExists: "/etc/teldrive/config.toml",
+			WorkingDirectory:    "/var/lib/teldrive",
+			Environment: []string{
+				`"HOME=/var/lib/teldrive"`,
+				`"XDG_CACHE_HOME=/var/lib/teldrive/.cache"`,
+			},
 			ExecStart:      spec.BinaryPath + " run --config /etc/teldrive/config.toml",
 			OOMScoreAdjust: spec.OOMScore,
 			Restart:        "on-failure",
@@ -1007,7 +1013,13 @@ func (s *Service) configureAndRegister(ctx context.Context, spec AppSpec) (strin
 		return "待在 M4「网盘与离线下载」四步向导填写数据库与密钥后启动。", nil
 	case "rclone":
 		if err := s.writeServiceUnit(ctx, spec, sysops.UnitTemplate{
-			Description:    "Rclone WebDAV Bridge for Teldrive 2.0 (VPS Hub)",
+			Description:         "Rclone WebDAV Bridge for Teldrive 2.0 (VPS Hub)",
+			ConditionPathExists: "/etc/rclone/rclone.conf",
+			WorkingDirectory:    "/var/lib/rclone",
+			Environment: []string{
+				`"HOME=/var/lib/rclone"`,
+				`"XDG_CACHE_HOME=/var/lib/rclone/.cache"`,
+			},
 			ExecStart:      spec.BinaryPath + " serve webdav teldrive: --config /etc/rclone/rclone.conf --addr 127.0.0.1:5245 --buffer-size 16M",
 			OOMScoreAdjust: spec.OOMScore,
 			Restart:        "on-failure",
@@ -1020,17 +1032,25 @@ func (s *Service) configureAndRegister(ctx context.Context, spec AppSpec) (strin
 		if err := s.writeServiceUnit(ctx, spec, sysops.UnitTemplate{
 			Description:      "OpenList (VPS Hub v4.2.10 musl)",
 			WorkingDirectory: "/opt/openlist",
-			ExecStart:        spec.BinaryPath + " server --data /opt/openlist/data",
-			OOMScoreAdjust:   spec.OOMScore,
-			Restart:          "on-failure",
-			LimitNOFILE:      65536,
+			Environment: []string{
+				`"HOME=/opt/openlist"`,
+			},
+			ExecStart:      spec.BinaryPath + " server --data /opt/openlist/data",
+			OOMScoreAdjust: spec.OOMScore,
+			Restart:        "on-failure",
+			LimitNOFILE:    65536,
 		}); err != nil {
 			return "", err
 		}
 		return "已准备 musl 静态版与本机运行目录；建议在 M4 先绑定域名后再打开网页自助设置账号密码。", nil
 	case "aria2":
 		if err := s.writeServiceUnit(ctx, spec, sysops.UnitTemplate{
-			Description:    "Aria2 Offline Downloader (VPS Hub 1.37.0)",
+			Description:         "Aria2 Offline Downloader (VPS Hub 1.37.0)",
+			ConditionPathExists: "/etc/aria2/aria2.conf",
+			WorkingDirectory:    "/var/lib/aria2",
+			Environment: []string{
+				`"HOME=/var/lib/aria2"`,
+			},
 			ExecStart:      spec.BinaryPath + " --conf-path=/etc/aria2/aria2.conf",
 			OOMScoreAdjust: spec.OOMScore,
 			MemoryHigh:     "256M",

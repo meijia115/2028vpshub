@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ const (
 
 	DefaultRcloneBin      = "/usr/local/bin/rclone"
 	DefaultRcloneConfig   = "/etc/rclone/rclone.conf"
+	DefaultRcloneHomeDir  = "/var/lib/rclone"
 	DefaultWebDAVEnvPath  = "/etc/rclone/webdav.env"
 	DefaultWebDAVUnitPath = "/etc/systemd/system/rclone-webdav.service"
 	DefaultWebDAVUnit     = "rclone-webdav.service"
@@ -142,6 +144,13 @@ func (m *Manager) rcloneConfigPath() string {
 		return m.RcloneConfigPath
 	}
 	return DefaultRcloneConfig
+}
+
+func (m *Manager) rcloneHomeDir() string {
+	if strings.TrimSpace(m.RcloneHomeDir) != "" {
+		return m.RcloneHomeDir
+	}
+	return DefaultRcloneHomeDir
 }
 
 func (m *Manager) webdavEnvPath() string {
@@ -548,12 +557,23 @@ func RenderWebDAVEnv(username, password string) (string, error) {
 	return fmt.Sprintf("WEBDAV_USER=%s\nWEBDAV_PASS=%s\n", u, pw), nil
 }
 
-// RenderWebDAVUnit 生成 rclone-webdav.service 内容（强制 OOMScoreAdjust=-200、--buffer-size 16M、禁用 --vfs-cache-mode full）。
-func RenderWebDAVUnit(rcloneBin, rcloneConf, envPath, addr string) (string, error) {
+// RenderWebDAVUnit 生成 rclone-webdav.service 内容（强制 OOMScoreAdjust=-200、--buffer-size 16M、禁用 --vfs-cache-mode full，并补齐 HOME / XDG_CACHE_HOME）。
+func RenderWebDAVUnit(rcloneBin, rcloneConf, envPath, addr string, homeDirs ...string) (string, error) {
+	homeDir := DefaultRcloneHomeDir
+	if len(homeDirs) > 0 && strings.TrimSpace(homeDirs[0]) != "" {
+		homeDir = strings.TrimSpace(homeDirs[0])
+	}
+	cacheDir := filepath.Join(homeDir, ".cache")
 	execStart := fmt.Sprintf("%s serve webdav teldrive: --config %s --addr %s --buffer-size 16M --user ${WEBDAV_USER} --pass ${WEBDAV_PASS}",
 		rcloneBin, rcloneConf, addr)
 	return sysops.RenderUnitTemplate(sysops.UnitTemplate{
-		Description:    "Rclone WebDAV Bridge for Teldrive 2.0 (VPS Hub)",
+		Description:         "Rclone WebDAV Bridge for Teldrive 2.0 (VPS Hub)",
+		ConditionPathExists: rcloneConf,
+		WorkingDirectory:    homeDir,
+		Environment: []string{
+			`"` + "HOME=" + homeDir + `"`,
+			`"` + "XDG_CACHE_HOME=" + cacheDir + `"`,
+		},
 		ExecStart:      execStart,
 		OOMScoreAdjust: sysops.OOMScoreDrive,
 		Restart:        "on-failure",
@@ -579,11 +599,16 @@ func (m *Manager) SaveWebDAV(ctx context.Context, req SaveWebDAVRequest) (WebDAV
 		cfg.Password = strings.TrimSpace(req.Password)
 	}
 
+	homeDir := m.rcloneHomeDir()
+	cacheDir := filepath.Join(homeDir, ".cache")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return WebDAVView{}, fmt.Errorf("创建 Rclone 工作目录 %s 失败: %w", cacheDir, err)
+	}
 	envText, err := RenderWebDAVEnv(cfg.Username, cfg.Password)
 	if err != nil {
 		return WebDAVView{}, err
 	}
-	unitText, err := RenderWebDAVUnit(m.rcloneBin(), m.rcloneConfigPath(), m.webdavEnvPath(), cfg.Addr)
+	unitText, err := RenderWebDAVUnit(m.rcloneBin(), m.rcloneConfigPath(), m.webdavEnvPath(), cfg.Addr, homeDir)
 	if err != nil {
 		return WebDAVView{}, err
 	}
@@ -638,6 +663,12 @@ func (m *Manager) ControlWebDAV(ctx context.Context, action, actor, clientIP str
 	act, err := sysops.ValidateControlAction(action)
 	if err != nil {
 		return sysops.UnitStatus{}, err
+	}
+	if act == "start" || act == "restart" {
+		cacheDir := filepath.Join(m.rcloneHomeDir(), ".cache")
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			return sysops.UnitStatus{}, fmt.Errorf("创建 Rclone 工作目录 %s 失败: %w", cacheDir, err)
+		}
 	}
 	if err := m.controlUnit(ctx, m.webdavUnit(), act); err != nil {
 		return sysops.UnitStatus{}, err

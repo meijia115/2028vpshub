@@ -26,6 +26,7 @@ const (
 
 	DefaultAria2Bin         = "/usr/local/bin/aria2c"
 	DefaultAria2Config      = "/etc/aria2/aria2.conf"
+	DefaultAria2HomeDir     = "/var/lib/aria2"
 	DefaultAria2Session     = "/etc/aria2/aria2.session"
 	DefaultAria2DownloadDir = "/opt/openlist/data/temp/aria2"
 	DefaultAria2UnitPath    = "/etc/systemd/system/aria2.service"
@@ -164,6 +165,13 @@ func (m *Manager) aria2ConfigPath() string {
 		return m.Aria2ConfigPath
 	}
 	return DefaultAria2Config
+}
+
+func (m *Manager) aria2HomeDir() string {
+	if strings.TrimSpace(m.Aria2HomeDir) != "" {
+		return m.Aria2HomeDir
+	}
+	return DefaultAria2HomeDir
 }
 
 func (m *Manager) aria2SessionPath() string {
@@ -554,8 +562,17 @@ func (m *Manager) SaveAria2(ctx context.Context, req SaveAria2Request) (Aria2Vie
 }
 
 func (m *Manager) ensureAria2Unit(ctx context.Context) error {
+	homeDir := m.aria2HomeDir()
+	if err := os.MkdirAll(homeDir, 0o755); err != nil {
+		return fmt.Errorf("创建 Aria2 工作目录 %s 失败: %w", homeDir, err)
+	}
 	unitContent, err := sysops.RenderUnitTemplate(sysops.UnitTemplate{
-		Description:    "Aria2 Offline Downloader (VPS Hub 1.37.0)",
+		Description:         "Aria2 Offline Downloader (VPS Hub 1.37.0)",
+		ConditionPathExists: m.aria2ConfigPath(),
+		WorkingDirectory:    homeDir,
+		Environment: []string{
+			`"` + "HOME=" + homeDir + `"`,
+		},
 		ExecStart:      m.aria2Bin() + " --conf-path=" + m.aria2ConfigPath(),
 		OOMScoreAdjust: sysops.OOMScoreDrive,
 		MemoryHigh:     "256M",

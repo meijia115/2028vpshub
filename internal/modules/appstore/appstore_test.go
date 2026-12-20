@@ -685,3 +685,81 @@ func TestInstallChromiumDebianAndUbuntu(t *testing.T) {
 		}
 	})
 }
+
+func TestDriveSystemdUnitsHaveHomeAndCondition(t *testing.T) {
+	st, aud := newTestStoreAndAudit(t)
+	svc := NewService(st, aud, nil)
+	svc.RootDir = t.TempDir()
+
+	cases := []struct {
+		appID    string
+		unitFile string
+		wantDir  string
+		contains []string
+	}{
+		{
+			appID:    "teldrive",
+			unitFile: "teldrive.service",
+			wantDir:  "/var/lib/teldrive/.cache",
+			contains: []string{
+				"ConditionPathExists=/etc/teldrive/config.toml",
+				"WorkingDirectory=/var/lib/teldrive",
+				`Environment="HOME=/var/lib/teldrive"`,
+				`Environment="XDG_CACHE_HOME=/var/lib/teldrive/.cache"`,
+			},
+		},
+		{
+			appID:    "rclone",
+			unitFile: "rclone-webdav.service",
+			wantDir:  "/var/lib/rclone/.cache",
+			contains: []string{
+				"ConditionPathExists=/etc/rclone/rclone.conf",
+				"WorkingDirectory=/var/lib/rclone",
+				`Environment="HOME=/var/lib/rclone"`,
+				`Environment="XDG_CACHE_HOME=/var/lib/rclone/.cache"`,
+			},
+		},
+		{
+			appID:    "openlist",
+			unitFile: "openlist.service",
+			wantDir:  "/opt/openlist/data",
+			contains: []string{
+				"WorkingDirectory=/opt/openlist",
+				`Environment="HOME=/opt/openlist"`,
+			},
+		},
+		{
+			appID:    "aria2",
+			unitFile: "aria2.service",
+			wantDir:  "/var/lib/aria2",
+			contains: []string{
+				"ConditionPathExists=/etc/aria2/aria2.conf",
+				"WorkingDirectory=/var/lib/aria2",
+				`Environment="HOME=/var/lib/aria2"`,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		spec, ok := LookupApp(tc.appID)
+		if !ok {
+			t.Fatalf("missing app %s", tc.appID)
+		}
+		if _, err := svc.configureAndRegister(context.Background(), spec); err != nil {
+			t.Fatalf("configureAndRegister(%s) failed: %v", tc.appID, err)
+		}
+		if _, err := os.Stat(svc.targetPath(tc.wantDir)); err != nil {
+			t.Fatalf("expected dir %s created for %s: %v", tc.wantDir, tc.appID, err)
+		}
+		raw, err := os.ReadFile(svc.targetPath(filepath.Join("/etc/systemd/system", tc.unitFile)))
+		if err != nil {
+			t.Fatalf("read %s failed: %v", tc.unitFile, err)
+		}
+		content := string(raw)
+		for _, want := range tc.contains {
+			if !strings.Contains(content, want) {
+				t.Errorf("%s missing %q:\n%s", tc.unitFile, want, content)
+			}
+		}
+	}
+}

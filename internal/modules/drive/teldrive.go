@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -33,6 +35,7 @@ const (
 
 	DefaultTeldriveBin      = "/usr/local/bin/teldrive"
 	DefaultTeldriveConfig   = "/etc/teldrive/config.toml"
+	DefaultTeldriveHomeDir  = "/var/lib/teldrive"
 	DefaultTeldriveUnit     = "teldrive.service"
 	DefaultTeldriveUnitPath = "/etc/systemd/system/teldrive.service"
 	DefaultTeldriveAddr     = "127.0.0.1:8080"
@@ -225,10 +228,12 @@ type Manager struct {
 	Downloader         *verify.Downloader
 	TeldriveBin        string
 	TeldriveConfigPath string
+	TeldriveHomeDir    string
 	TeldriveUnitPath   string
 	TeldriveUnit       string
 	RcloneBin          string
 	RcloneConfigPath   string
+	RcloneHomeDir      string
 	WebDAVEnvPath      string
 	WebDAVUnitPath     string
 	WebDAVUnit         string
@@ -239,6 +244,7 @@ type Manager struct {
 	OpenListAPIURL     string
 	Aria2Bin           string
 	Aria2ConfigPath    string
+	Aria2HomeDir       string
 	Aria2SessionPath   string
 	Aria2UnitPath      string
 	Aria2Unit          string
@@ -294,6 +300,13 @@ func (m *Manager) teldriveConfigPath() string {
 		return m.TeldriveConfigPath
 	}
 	return DefaultTeldriveConfig
+}
+
+func (m *Manager) teldriveHomeDir() string {
+	if strings.TrimSpace(m.TeldriveHomeDir) != "" {
+		return m.TeldriveHomeDir
+	}
+	return DefaultTeldriveHomeDir
 }
 
 func (m *Manager) teldriveUnitPath() string {
@@ -833,8 +846,8 @@ func RenderTeldriveTOML(cfg TeldriveConfig) (string, error) {
 	if len(cfg.SigningKey) < 32 {
 		return "", errors.New("[security] signing-key 长度必须至少 32 位")
 	}
-	if strings.TrimSpace(cfg.DataKey) == "" {
-		return "", errors.New("[security] data-key 不能为空")
+	if _, err := ValidateTeldriveDataKey(cfg.DataKey); err != nil {
+		return "", fmt.Errorf("[security] %w", err)
 	}
 	if _, _, err := net.SplitHostPort(cfg.HTTPAddress); err != nil {
 		return "", fmt.Errorf("[http] address %q 格式不正确（示例 127.0.0.1:8080）", cfg.HTTPAddress)
@@ -1061,7 +1074,11 @@ func (m *Manager) SaveTeldrive(ctx context.Context, req SaveTeldriveRequest) (Te
 		cfg.SigningKey = customSK
 	}
 	if customDK != "" {
-		cfg.DataKey = customDK
+		validatedDK, err := ValidateTeldriveDataKey(customDK)
+		if err != nil {
+			return TeldriveView{}, fmt.Errorf("自定义 %w", err)
+		}
+		cfg.DataKey = validatedDK
 	}
 	if req.RotateKeys && req.ConfirmRotateKeys && customSK == "" && customDK == "" {
 		cfg.SigningKey = ""
@@ -1075,7 +1092,7 @@ func (m *Manager) SaveTeldrive(ctx context.Context, req SaveTeldriveRequest) (Te
 		cfg.SigningKey = sk
 	}
 	if cfg.DataKey == "" {
-		dk, err := randomHex(32)
+		dk, err := GenerateTeldriveDataKey()
 		if err != nil {
 			return TeldriveView{}, fmt.Errorf("生成 data-key 失败: %w", err)
 		}
@@ -1172,14 +1189,35 @@ func (m *Manager) SaveTeldrive(ctx context.Context, req SaveTeldriveRequest) (Te
 	return snap.Teldrive, nil
 }
 
-func (m *Manager) ensureTeldriveUnit(ctx context.Context) error {
-	unitContent, err := sysops.RenderUnitTemplate(sysops.UnitTemplate{
-		Description:    "Teldrive 2.0 (VPS Hub 2.0.17)",
-		ExecStart:      m.teldriveBin() + " run --config " + m.teldriveConfigPath(),
+// RenderTeldriveUnit 生成带 HOME / XDG_CACHE_HOME 与防空跑保护的 teldrive.service 单元内容。
+func RenderTeldriveUnit(binPath, confPath, homeDir string) (string, error) {
+	hd := strings.TrimSpace(homeDir)
+	if hd == "" {
+		hd = DefaultTeldriveHomeDir
+	}
+	cacheDir := filepath.Join(hd, ".cache")
+	return sysops.RenderUnitTemplate(sysops.UnitTemplate{
+		Description:         "Teldrive 2.0 (VPS Hub 2.0.17)",
+		ConditionPathExists: confPath,
+		WorkingDirectory:    hd,
+		Environment: []string{
+			`"` + "HOME=" + hd + `"`,
+			`"` + "XDG_CACHE_HOME=" + cacheDir + `"`,
+		},
+		ExecStart:      binPath + " run --config " + confPath,
 		OOMScoreAdjust: sysops.OOMScoreDrive,
 		Restart:        "on-failure",
 		LimitNOFILE:    65536,
 	})
+}
+
+func (m *Manager) ensureTeldriveUnit(ctx context.Context) error {
+	homeDir := m.teldriveHomeDir()
+	cacheDir := filepath.Join(homeDir, ".cache")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return fmt.Errorf("创建 Teldrive 工作目录 %s 失败: %w", cacheDir, err)
+	}
+	unitContent, err := RenderTeldriveUnit(m.teldriveBin(), m.teldriveConfigPath(), homeDir)
 	if err != nil {
 		return err
 	}
@@ -1337,6 +1375,12 @@ func (m *Manager) ControlTeldrive(ctx context.Context, action, actor, clientIP s
 	if err != nil {
 		return sysops.UnitStatus{}, err
 	}
+	if act == "start" || act == "restart" {
+		cacheDir := filepath.Join(m.teldriveHomeDir(), ".cache")
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			return sysops.UnitStatus{}, fmt.Errorf("创建 Teldrive 工作目录 %s 失败: %w", cacheDir, err)
+		}
+	}
 	if err := m.controlUnit(ctx, m.teldriveUnit(), act); err != nil {
 		return sysops.UnitStatus{}, err
 	}
@@ -1461,6 +1505,31 @@ func clampInt(v, minV, maxV, fallback int) int {
 		return maxV
 	}
 	return v
+}
+
+// GenerateTeldriveDataKey 使用 crypto/rand 生成 32 字节随机数据并通过标准 Base64 编码（固定 44 位）。
+func GenerateTeldriveDataKey() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(b), nil
+}
+
+// ValidateTeldriveDataKey 校验 Teldrive data-key 是否为标准 Base64 且解码后严格等于 32 字节。
+func ValidateTeldriveDataKey(raw string) (string, error) {
+	key := strings.TrimSpace(raw)
+	if key == "" || strings.ContainsAny(key, "\r\n \t") {
+		return "", errors.New("data-key 需为解码后 32 字节的 44 位 Base64 密钥（不能为空或包含空白字符）")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(key)
+	if err != nil {
+		return "", errors.New("data-key 格式错误：需为解码后 32 字节的 44 位 Base64 密钥（当前不是合法的标准 Base64）")
+	}
+	if len(decoded) != 32 {
+		return "", fmt.Errorf("data-key 长度错误：需为解码后 32 字节的 44 位 Base64 密钥（当前解码后为 %d 字节）", len(decoded))
+	}
+	return key, nil
 }
 
 func randomHex(nBytes int) (string, error) {

@@ -309,9 +309,9 @@ export function renderDrivePage(container, { navigate } = {}) {
               <input type="password" id="td-signing-key" class="mono" autocomplete="new-password" placeholder="首次新装留空自动生成；对接旧库请粘贴原 signing-key（≥32 位）">
             </div>
             <div class="field">
-              <label for="td-data-key">data-key（数据加密主密钥，可选手动导入）</label>
-              <div class="mono" style="padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);margin-bottom:6px">${esc(revealCache?.data_key || (td.has_data_key ? td.masked_data_key : "保存时自动生成 64 位强随机密钥"))}</div>
-              <input type="password" id="td-data-key" class="mono" autocomplete="new-password" placeholder="首次新装留空自动生成；对接旧库请粘贴原 data-key">
+              <label for="td-data-key">data-key（解码后 32 字节的 44 位 Base64 密钥）</label>
+              <div class="mono" style="padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);margin-bottom:6px">${esc(revealCache?.data_key || (td.has_data_key ? td.masked_data_key : "留空自动生成，或填写解码后 32 字节的 44 位 Base64 密钥"))}</div>
+              <input type="password" id="td-data-key" class="mono" autocomplete="new-password" placeholder="留空自动生成，或填写解码后 32 字节的 44 位 Base64 密钥">
             </div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center">
