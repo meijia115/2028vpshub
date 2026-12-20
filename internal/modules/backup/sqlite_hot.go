@@ -1,0 +1,115 @@
+package backup
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	_ "modernc.org/sqlite"
+)
+
+// IsSQLiteFile 判断文件名是否为需要在线热备的 SQLite 数据库后缀。
+func IsSQLiteFile(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".db", ".sqlite", ".sqlite3":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsSQLiteSidecar 判断是否为 WAL / SHM / Journal 临时附属文件（热备后不应再打包旧 WAL）。
+func IsSQLiteSidecar(path string) bool {
+	lower := strings.ToLower(path)
+	return strings.HasSuffix(lower, "-wal") || strings.HasSuffix(lower, "-shm") || strings.HasSuffix(lower, "-journal")
+}
+
+// HotBackupSQLite 使用面板内置纯 Go modernc.org/sqlite 执行在线热备（VACUUM INTO），不依赖外部 sqlite3 CLI。
+func HotBackupSQLite(ctx context.Context, srcPath, dstPath string) error {
+	srcAbs, err := filepath.Abs(srcPath)
+	if err != nil {
+		return err
+	}
+	dstAbs, err := filepath.Abs(dstPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dstAbs), 0o700); err != nil {
+		return err
+	}
+	_ = os.Remove(dstAbs)
+
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)", filepath.ToSlash(srcAbs))
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return fmt.Errorf("打开源 SQLite 数据库 %s 失败: %w", srcPath, err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	escapedDst := strings.ReplaceAll(filepath.ToSlash(dstAbs), "'", "''")
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escapedDst)); err != nil {
+		return fmt.Errorf("执行 SQLite 在线热备 %s 失败: %w", srcPath, err)
+	}
+	_ = os.Chmod(dstAbs, 0o600)
+
+	// 校验热备快照完整性
+	if err := VerifySQLiteIntegrity(ctx, dstAbs); err != nil {
+		_ = os.Remove(dstAbs)
+		return fmt.Errorf("热备快照完整性校验失败 %s: %w", srcPath, err)
+	}
+	return nil
+}
+
+// VerifySQLiteIntegrity 对热备后的 SQLite 快照文件执行 PRAGMA integrity_check(1)。
+func VerifySQLiteIntegrity(ctx context.Context, dbPath string) error {
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)", filepath.ToSlash(dbPath))
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	var result string
+	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check(1)").Scan(&result); err != nil {
+		return err
+	}
+	if !strings.EqualFold(strings.TrimSpace(result), "ok") {
+		return fmt.Errorf("integrity_check=%s", result)
+	}
+	return nil
+}
+
+// ScanSQLiteFiles 递归扫描指定目录下的 SQLite 数据库文件（跳过 _acme 等忽略目录）。
+func ScanSQLiteFiles(rootDir string, skipDirs map[string]bool) ([]string, error) {
+	info, err := os.Stat(rootDir)
+	if err != nil || !info.IsDir() {
+		return nil, nil
+	}
+	var found []string
+	err = filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if skipDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		if IsSQLiteFile(path) {
+			found = append(found, path)
+		}
+		return nil
+	})
+	return found, err
+}

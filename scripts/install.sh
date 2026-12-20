@@ -1384,15 +1384,14 @@ __VPSHUB_CLI_VPS_UPDATE__
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "============================================================"
-echo "  VPS Hub — 换机一键还原（vps_restore）"
-echo "============================================================"
-echo ""
-echo "提示：换机一键还原将在 M5 阶段开放。"
-echo "当前阶段仅预留命令行入口，尚未接入加密备份拉取与自动恢复逻辑，绝不执行假还原。"
-echo ""
-echo "当前面板数据目录参考：/var/lib/vpshub（含 vpshub.db 与自签证书 tls/）"
-exit 0
+BIN="/usr/local/bin/vpshub"
+
+if [ ! -x "${BIN}" ]; then
+  echo "[ERROR] 未找到 VPS Hub 主程序 ${BIN}，请先运行一键安装脚本 install.sh 部署底座后再执行还原。" >&2
+  exit 1
+fi
+
+exec "${BIN}" restore "$@"
 __VPSHUB_CLI_VPS_RESTORE__
 
   cat > /usr/local/bin/vps_uninstall <<'__VPSHUB_CLI_VPS_UNINSTALL__'
@@ -1730,7 +1729,7 @@ main() {
   echo "  vps_restart    — 重启面板服务（可选同时重载 Xray / Caddy）"
   echo "  vps_reset      — 重置账密/端口/入口路径，或紧急关 2FA 与解锁"
   echo "  vps_update     — 按首选源验签升级面板主程序（保留数据）"
-  echo "  vps_restore    — 换机一键还原（M5 阶段开放）"
+  echo "  vps_restore    — 换机一键搬家/紧急还原向导（GitHub / FTPS / 本地加密包）"
   echo "  vps_uninstall  — 安全卸载（保留数据或彻底清理）"
   printf "%b============================================================%b\n" "${C_BOLD}${C_GREEN}" "${C_RESET}"
   echo ""

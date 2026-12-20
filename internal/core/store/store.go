@@ -267,6 +267,24 @@ func (s *Store) migrate(ctx context.Context) error {
 			logs_text TEXT NOT NULL DEFAULT ''
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_keepalive_runs_task_id ON keepalive_runs(task_id, id DESC);`,
+		`CREATE TABLE IF NOT EXISTS backup_runs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			kind TEXT NOT NULL DEFAULT 'backup',
+			trigger_mode TEXT NOT NULL DEFAULT 'manual',
+			status TEXT NOT NULL,
+			started_at TEXT NOT NULL,
+			finished_at TEXT NOT NULL DEFAULT '',
+			duration_ms INTEGER NOT NULL DEFAULT 0,
+			archive_name TEXT NOT NULL DEFAULT '',
+			size_bytes INTEGER NOT NULL DEFAULT 0,
+			sha256 TEXT NOT NULL DEFAULT '',
+			modules_json TEXT NOT NULL DEFAULT '[]',
+			destinations_json TEXT NOT NULL DEFAULT '[]',
+			source TEXT NOT NULL DEFAULT '',
+			summary TEXT NOT NULL DEFAULT '',
+			logs_text TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_backup_runs_id ON backup_runs(id DESC);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {

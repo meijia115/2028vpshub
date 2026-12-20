@@ -26,6 +26,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/core/store"
 	"github.com/meijia115/2028vpshub/internal/core/verify"
 	"github.com/meijia115/2028vpshub/internal/modules/appstore"
+	"github.com/meijia115/2028vpshub/internal/modules/backup"
 	"github.com/meijia115/2028vpshub/internal/modules/certs"
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
 	"github.com/meijia115/2028vpshub/internal/modules/drive"
@@ -62,6 +63,8 @@ func run(args []string) error {
 			return cmdInit(args[1:])
 		case "reset":
 			return cmdReset(args[1:])
+		case "restore":
+			return cmdRestore(args[1:])
 		case "serve":
 			return cmdServe(args[1:])
 		}
@@ -197,6 +200,20 @@ func cmdServe(args []string) error {
 	defer keepaliveSvc.Stop()
 	keepaliveHandler := keepalive.NewHandler(keepaliveSvc, nil)
 
+	backupSvc := backup.NewService(st, aud, heavyLock, paths.DataDir, Version)
+	backupSvc.AppStore = appSvc
+	backupSvc.AlertFn = notifySvc.SendAlert
+	backupSvc.Aria2BusyFn = driveMgr.HasActiveDownloads
+	backupSvc.FirewallSyncFn = func(ctx context.Context) error {
+		if !fwSvc.CheckNFTAvailable() {
+			return nil
+		}
+		return fwSvc.Apply(ctx)
+	}
+	backupSvc.Start()
+	defer backupSvc.Stop()
+	backupHandler := backup.NewHandler(backupSvc, nil)
+
 	daeMgr := routing.NewDaeManager(st, aud, dl)
 	daeMgr.ProtectedPortsFn = func(ctx context.Context) firewall.ProtectedPorts {
 		return fwSvc.ProtectedPorts(ctx)
@@ -249,6 +266,7 @@ func cmdServe(args []string) error {
 		Routing:   routingHandler,
 		Drive:     driveHandler,
 		Keepalive: keepaliveHandler,
+		Backup:    backupHandler,
 		OnLoginBruteforce: func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int) {
 			subj := "[VPS Hub 安全告警] 检测到面板登录爆破并已临时锁定"
 			body := fmt.Sprintf("来源 IP：%s\n尝试用户名：%s\n连续失败次数：%d 次\n临时锁定时长：%d 分钟\n触发时间：%s\n\n如非本人操作，建议检查入口路径与 2FA 设置。",
@@ -619,5 +637,358 @@ func cmdReset(args []string) error {
 	summary := strings.Join(actions, "；")
 	_ = aud.Log(ctx, "cli:vps_reset", "local", "settings", "cli_reset", summary)
 	fmt.Printf("重置完成：%s\n", summary)
+	return nil
+}
+
+func cmdRestore(args []string) error {
+	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
+	dataDir := fs.String("data-dir", "/var/lib/vpshub", "面板数据目录")
+	source := fs.String("source", "", "备份来源：github / ftp / file")
+	filePath := fs.String("file", "", "本地加密备份包路径（source=file 时使用）")
+	password := fs.String("password", "", "AES-256 备份解密密码（建议留空通过终端隐藏输入或环境变量 VPSHUB_BACKUP_PASSWORD）")
+	modulesRaw := fs.String("modules", "", "要恢复的模块列表（逗号分隔，留空则恢复备份包内全部模块）")
+	autoInstall := fs.Bool("auto-install", true, "自动从软件商城补装新机缺失的已用软件")
+	replaceIP := fs.Bool("replace-ip", true, "自动探测新机公网 IPv4 并替换代理与面板记录中的旧 IP")
+	startServices := fs.Bool("start-services", true, "恢复后按依赖顺序启动/重载服务并自检")
+	sourceOverride := fs.String("app-source", "", "补装缺失软件时显式指定下载源（alwaysdata / github）")
+	// GitHub 选项
+	ghOwner := fs.String("gh-owner", "", "GitHub 私有仓库 Owner")
+	ghRepo := fs.String("gh-repo", "", "GitHub 私有仓库名")
+	ghToken := fs.String("gh-token", "", "GitHub Token（也可设 VPSHUB_GH_TOKEN）")
+	// FTP / FTPS 选项
+	ftpProto := fs.String("ftp-proto", "ftps", "FTP 协议：ftps / ftps-implicit / ftp")
+	ftpHost := fs.String("ftp-host", "", "FTP/FTPS 主机地址")
+	ftpPort := fs.Int("ftp-port", 0, "FTP/FTPS 端口（默认 21 或隐式 990）")
+	ftpUser := fs.String("ftp-user", "", "FTP/FTPS 用户名")
+	ftpPass := fs.String("ftp-pass", "", "FTP/FTPS 密码（也可设 VPSHUB_FTP_PASS）")
+	ftpDir := fs.String("ftp-dir", "/backups/vpshub", "FTP/FTPS 备份目录")
+	ftpInsecure := fs.Bool("ftp-insecure", false, "跳过 FTP/FTPS TLS 证书校验（仅自签证书时启用）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	reader := bufio.NewReader(os.Stdin)
+	prompt := func(label, def string) string {
+		if def != "" {
+			fmt.Printf("%s [%s]: ", label, def)
+		} else {
+			fmt.Printf("%s: ", label)
+		}
+		line, _ := reader.ReadString('\n')
+		line = strings.TrimSpace(line)
+		if line == "" {
+			return def
+		}
+		return line
+	}
+
+	src := strings.ToLower(strings.TrimSpace(*source))
+	if src == "" {
+		fmt.Println("=== VPS Hub 换机一键还原向导 ===")
+		fmt.Println("1) GitHub 私有加密仓库（Releases）")
+		fmt.Println("2) FTP / FTPS 空间（适配 Alwaysdata，TLS 会话复用）")
+		fmt.Println("3) 本地加密备份文件（.tar.gz.vhsb）")
+		choice := prompt("请选择备份来源编号 (1-3)", "1")
+		switch choice {
+		case "1":
+			src = backup.DestGitHub
+		case "2":
+			src = backup.DestFTP
+		case "3":
+			src = backup.DestFile
+		default:
+			return errors.New("选项无效，已退出")
+		}
+	}
+
+	edPub, err := verify.ParsePublicKeyBase64(vpshub.PublicKeyBytes)
+	if err != nil {
+		return fmt.Errorf("内嵌 Ed25519 公钥校验失败: %w", err)
+	}
+	paths := config.ResolvePaths(*dataDir)
+	var st *store.Store
+	if fileExists(paths.DBPath) {
+		if opened, oerr := store.Open(paths.DBPath); oerr == nil {
+			st = opened
+			defer st.Close()
+		}
+	}
+	var aud *audit.Logger
+	if st != nil {
+		aud = audit.New(st)
+	}
+	dl := verify.NewDownloader(edPub)
+	dl.HTTPClient = &http.Client{Timeout: 5 * time.Minute}
+	var appSvc *appstore.Service
+	if st != nil {
+		appSvc = appstore.NewService(st, aud, dl)
+	}
+	bSvc := backup.NewService(st, aud, heavylock.New(), paths.DataDir, Version)
+	bSvc.AppStore = appSvc
+	if st != nil {
+		fwSvc := firewall.NewService(st)
+		bSvc.FirewallSyncFn = func(ctx context.Context) error {
+			if !fwSvc.CheckNFTAvailable() {
+				return nil
+			}
+			return fwSvc.Apply(ctx)
+		}
+	}
+
+	ctx := context.Background()
+	localArchive := strings.TrimSpace(*filePath)
+	cleanupArchive := false
+
+	switch src {
+	case backup.DestGitHub:
+		owner := strings.TrimSpace(*ghOwner)
+		if owner == "" {
+			owner = prompt("GitHub 仓库 Owner", "")
+		}
+		repo := strings.TrimSpace(*ghRepo)
+		if repo == "" {
+			repo = prompt("GitHub 私有仓库名", "")
+		}
+		token := strings.TrimSpace(*ghToken)
+		if token == "" {
+			token = strings.TrimSpace(os.Getenv("VPSHUB_GH_TOKEN"))
+		}
+		if token == "" {
+			token = prompt("GitHub Personal Access Token（需 repo 权限）", "")
+		}
+		ghCfg := backup.GitHubConfig{Owner: owner, Repo: repo, Token: token}
+		fmt.Println("正在拉取 GitHub Releases 备份列表...")
+		versions, err := bSvc.GitHub.ListBackups(ctx, ghCfg)
+		if err != nil {
+			return err
+		}
+		if len(versions) == 0 {
+			return errors.New("未在该 GitHub 仓库找到任何 .tar.gz.vhsb 加密备份包")
+		}
+		for i, v := range versions {
+			fmt.Printf("  %d) %s  (%s, %d bytes)\n", i+1, v.Name, v.Tag, v.SizeBytes)
+		}
+		idxStr := prompt("请选择要还原的编号", "1")
+		idx, err := strconv.Atoi(idxStr)
+		if err != nil || idx < 1 || idx > len(versions) {
+			return errors.New("编号无效")
+		}
+		chosen := versions[idx-1]
+		tmp, err := os.CreateTemp("", "vpshub-cli-restore-*"+backup.ArchiveSuffix)
+		if err != nil {
+			return err
+		}
+		localArchive = tmp.Name()
+		_ = tmp.Close()
+		cleanupArchive = true
+		fmt.Printf("正在下载 %s ...\n", chosen.Name)
+		if err := bSvc.GitHub.DownloadAsset(ctx, ghCfg, chosen.ID, localArchive); err != nil {
+			_ = os.Remove(localArchive)
+			return err
+		}
+	case backup.DestFTP:
+		proto := strings.ToLower(strings.TrimSpace(*ftpProto))
+		host := strings.TrimSpace(*ftpHost)
+		if host == "" {
+			host = prompt("FTP/FTPS 主机地址（如 ftp-xxx.alwaysdata.net）", "")
+		}
+		port := *ftpPort
+		if port <= 0 {
+			if proto == backup.FTPProtoFTPSImplicit {
+				port = 990
+			} else {
+				port = 21
+			}
+		}
+		user := strings.TrimSpace(*ftpUser)
+		if user == "" {
+			user = prompt("FTP/FTPS 用户名", "")
+		}
+		pass := *ftpPass
+		if pass == "" {
+			pass = os.Getenv("VPSHUB_FTP_PASS")
+		}
+		if pass == "" {
+			pass = prompt("FTP/FTPS 密码", "")
+		}
+		rdir := strings.TrimSpace(*ftpDir)
+		if rdir == "" {
+			rdir = prompt("远端备份目录", "/backups/vpshub")
+		}
+		ftpCfg := backup.FTPConfig{
+			Protocol:           proto,
+			Host:               host,
+			Port:               port,
+			Username:           user,
+			Password:           pass,
+			RemoteDir:          backup.NormalizeRemoteDir(rdir),
+			InsecureSkipVerify: *ftpInsecure,
+		}
+		fmt.Printf("正在连接 %s %s:%d%s 拉取备份列表...\n", strings.ToUpper(proto), host, port, ftpCfg.RemoteDir)
+		versions, err := bSvc.FTP.ListBackups(ctx, ftpCfg)
+		if err != nil {
+			return err
+		}
+		if len(versions) == 0 {
+			return errors.New("该 FTP 目录内未找到任何 .tar.gz.vhsb 加密备份包")
+		}
+		for i, v := range versions {
+			fmt.Printf("  %d) %s  (%d bytes)\n", i+1, v.Name, v.SizeBytes)
+		}
+		idxStr := prompt("请选择要还原的编号", "1")
+		idx, err := strconv.Atoi(idxStr)
+		if err != nil || idx < 1 || idx > len(versions) {
+			return errors.New("编号无效")
+		}
+		chosen := versions[idx-1]
+		tmp, err := os.CreateTemp("", "vpshub-cli-restore-*"+backup.ArchiveSuffix)
+		if err != nil {
+			return err
+		}
+		localArchive = tmp.Name()
+		_ = tmp.Close()
+		cleanupArchive = true
+		fmt.Printf("正在下载 %s ...\n", chosen.Name)
+		if err := bSvc.FTP.DownloadFile(ctx, ftpCfg, chosen.ID, localArchive); err != nil {
+			_ = os.Remove(localArchive)
+			return err
+		}
+	case backup.DestFile:
+		if localArchive == "" {
+			localArchive = prompt("请输入本地 .tar.gz.vhsb 加密备份包路径", "")
+		}
+		if !fileExists(localArchive) {
+			return fmt.Errorf("找不到备份文件：%s", localArchive)
+		}
+	default:
+		return fmt.Errorf("不支持的来源：%s（仅支持 github / ftp / file）", src)
+	}
+	if cleanupArchive {
+		defer os.Remove(localArchive)
+	}
+
+	pw := *password
+	if pw == "" {
+		pw = os.Getenv("VPSHUB_BACKUP_PASSWORD")
+	}
+	if pw == "" {
+		pw = prompt("请输入 AES-256 备份解密密码", "")
+	}
+	if pw == "" {
+		return errors.New("解密密码不能为空")
+	}
+
+	fmt.Println("正在校验加密包并读取 manifest.json ...")
+	manifest, err := backup.InspectEncryptedBackup(ctx, localArchive, pw)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("校验通过！备份时间=%s | 源主机=%s | 旧IP=%s | 包含模块=%s | 已用软件=%s\n",
+		manifest.CreatedAt, manifest.Hostname, manifest.PublicIP,
+		strings.Join(manifest.Modules, ","), strings.Join(manifest.InstalledApps, ","))
+
+	var selectedMods []string
+	if strings.TrimSpace(*modulesRaw) != "" {
+		for _, p := range strings.Split(*modulesRaw, ",") {
+			if t := strings.TrimSpace(p); t != "" {
+				selectedMods = append(selectedMods, t)
+			}
+		}
+	} else {
+		ans := prompt("请输入要恢复的模块（逗号分隔，直接回车恢复全部）", strings.Join(manifest.Modules, ","))
+		for _, p := range strings.Split(ans, ",") {
+			if t := strings.TrimSpace(p); t != "" {
+				selectedMods = append(selectedMods, t)
+			}
+		}
+	}
+
+	activeAppSrc := strings.TrimSpace(*sourceOverride)
+	var installFn func(ctx context.Context, appID, srcOverride string) error
+	if appSvc != nil {
+		installFn = func(ictx context.Context, appID, _ string) error {
+			for {
+				task, err := appSvc.InstallApp(ictx, appID, appstore.InstallOptions{
+					SourceOverride: activeAppSrc,
+					ConfirmRisk:    true,
+					Actor:          "cli:vps_restore",
+					ClientIP:       "local",
+				})
+				if err != nil {
+					return err
+				}
+				var last appstore.TaskStatus
+				for i := 0; i < 180; i++ {
+					cur, ok := appSvc.GetTask(task.ID)
+					if !ok {
+						break
+					}
+					last = cur
+					if cur.State == "succeeded" || cur.State == "failed" {
+						break
+					}
+					time.Sleep(1 * time.Second)
+				}
+				if last.State == "succeeded" {
+					return nil
+				}
+				if last.ErrorCode == appstore.ErrCodeSourceUnreachable {
+					ans := prompt(fmt.Sprintf("补装 %s 时下载源 %s 不可达，是否临时切换到 %s 重试？[y/N]", appID, last.FailedSource, last.SuggestedFallback), "N")
+					if strings.EqualFold(ans, "y") || strings.EqualFold(ans, "yes") {
+						activeAppSrc = last.SuggestedFallback
+						continue
+					}
+					return errors.New("用户取消切源，跳过自动补装")
+				}
+				return errors.New(last.Message)
+			}
+		}
+	}
+
+	report, err := backup.ExecuteRestore(ctx, backup.DefaultPaths(paths.DataDir), st, backup.RestoreOptions{
+		ArchivePath:    localArchive,
+		Password:       pw,
+		Modules:        selectedMods,
+		AutoInstallApp: *autoInstall,
+		SourceOverride: activeAppSrc,
+		ReplaceIP:      *replaceIP,
+		StartServices:  *startServices,
+		Actor:          "cli:vps_restore",
+		ClientIP:       "local",
+		InstallAppFn:   installFn,
+		Logf: func(format string, a ...any) {
+			fmt.Printf("[还原] "+format+"\n", a...)
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	fmt.Println("\n==================== 换机还原自检报告 ====================")
+	fmt.Printf("旧公网 IP：%s  ->  新公网 IPv4：%s（已自动替换：%v）\n", report.OldIP, report.NewIP, report.IPReplaced)
+	fmt.Printf("已恢复模块：%s\n", strings.Join(report.RestoredModules, ", "))
+	if len(report.InstalledApps) > 0 {
+		fmt.Printf("已自动补装软件：%s\n", strings.Join(report.InstalledApps, ", "))
+	}
+	if len(report.ServiceChecks) > 0 {
+		fmt.Println("\n--- 服务状态自检 ---")
+		for _, sc := range report.ServiceChecks {
+			fmt.Printf("  [%s] %s (%s): %s\n", strings.ToUpper(sc.Status), sc.Name, sc.Unit, sc.Message)
+		}
+	}
+	if len(report.Warnings) > 0 {
+		fmt.Println("\n--- 提醒与警告 ---")
+		for _, w := range report.Warnings {
+			fmt.Printf("  [!] %s\n", w)
+		}
+	}
+	if len(report.DNSChecklist) > 0 {
+		fmt.Println("\n================ 换机收尾 DNS 修改清单 ================")
+		for _, item := range report.DNSChecklist {
+			fmt.Printf("  - %-28s  [%s]  -> 请修改 A 记录指向 %s\n", item.Domain, item.Role, item.NewIP)
+		}
+		fmt.Println("提示：DNS 生效后，网站访问、代理节点连接与 acme.sh 自动续签即全面恢复。")
+	}
+	fmt.Println("==========================================================")
 	return nil
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/core/config"
 	"github.com/meijia115/2028vpshub/internal/core/store"
 	"github.com/meijia115/2028vpshub/internal/modules/appstore"
+	"github.com/meijia115/2028vpshub/internal/modules/backup"
 	"github.com/meijia115/2028vpshub/internal/modules/certs"
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
 	"github.com/meijia115/2028vpshub/internal/modules/drive"
@@ -68,6 +69,8 @@ type Options struct {
 	Drive *drive.Handler
 	// Keepalive 允许注入定制的网站自动保活 Handler（为空时自动创建默认实例）。
 	Keepalive *keepalive.Handler
+	// Backup 允许注入定制的多地加密备份与换机还原 Handler（为空时自动创建默认实例）。
+	Backup *backup.Handler
 	// OnLoginBruteforce 在同一 IP 触发防爆破锁定时异步触发告警（可选）。
 	OnLoginBruteforce func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int)
 	// FirewallPortSync 在修改面板端口前联动放行新端口；返回 (synced, notice, err)。
@@ -94,6 +97,7 @@ type Server struct {
 	routing           *routing.Handler
 	drive             *drive.Handler
 	keepalive         *keepalive.Handler
+	backup            *backup.Handler
 	onLoginBruteforce func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int)
 	firewallPortSync  func(ctx context.Context, newPort int) (bool, string, error)
 	mux               *http.ServeMux
@@ -194,6 +198,12 @@ func NewServer(opts Options) (*Server, error) {
 	} else if kh.Identity == nil {
 		kh.Identity = identityFn
 	}
+	bh := opts.Backup
+	if bh == nil {
+		bh = backup.NewHandler(backup.NewService(opts.Store, aud, nil, "", opts.Version), identityFn)
+	} else if bh.Identity == nil {
+		bh.Identity = identityFn
+	}
 
 	s := &Server{
 		store:             opts.Store,
@@ -214,6 +224,7 @@ func NewServer(opts Options) (*Server, error) {
 		routing:           rh,
 		drive:             dh,
 		keepalive:         kh,
+		backup:            bh,
 		onLoginBruteforce: opts.OnLoginBruteforce,
 		firewallPortSync:  opts.FirewallPortSync,
 		mux:               http.NewServeMux(),
@@ -349,6 +360,20 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/keepalive/tasks/{id}/run", s.requireAuth(http.HandlerFunc(s.keepalive.HandleRunTask)))
 	s.mux.Handle("POST /api/keepalive/tasks/{id}/reset-profile", s.requireAuth(http.HandlerFunc(s.keepalive.HandleResetProfile)))
 	s.mux.Handle("GET /api/keepalive/tasks/{id}/runs", s.requireAuth(http.HandlerFunc(s.keepalive.HandleListRuns)))
+
+	// 模块 9（M5.2）：多地 AES-256 加密备份与新机一键搬家还原
+	s.mux.Handle("GET /api/backup/status", s.requireAuth(http.HandlerFunc(s.backup.HandleStatus)))
+	s.mux.Handle("PUT /api/backup/config", s.requireAuth(http.HandlerFunc(s.backup.HandleSaveConfig)))
+	s.mux.Handle("POST /api/backup/password/validate", s.requireAuth(http.HandlerFunc(s.backup.HandleValidatePassword)))
+	s.mux.Handle("POST /api/backup/github/test", s.requireAuth(http.HandlerFunc(s.backup.HandleGitHubTest)))
+	s.mux.Handle("POST /api/backup/ftp/test", s.requireAuth(http.HandlerFunc(s.backup.HandleFTPTest)))
+	s.mux.Handle("POST /api/backup/ftp/dirs", s.requireAuth(http.HandlerFunc(s.backup.HandleFTPDirs)))
+	s.mux.Handle("POST /api/backup/ftp/mkdir", s.requireAuth(http.HandlerFunc(s.backup.HandleFTPMkdir)))
+	s.mux.Handle("POST /api/backup/run", s.requireAuth(http.HandlerFunc(s.backup.HandleRunBackup)))
+	s.mux.Handle("GET /api/backup/tasks/{id}", s.requireAuth(http.HandlerFunc(s.backup.HandleGetTask)))
+	s.mux.Handle("GET /api/backup/versions", s.requireAuth(http.HandlerFunc(s.backup.HandleListVersions)))
+	s.mux.Handle("POST /api/backup/inspect", s.requireAuth(http.HandlerFunc(s.backup.HandleInspect)))
+	s.mux.Handle("POST /api/backup/restore", s.requireAuth(http.HandlerFunc(s.backup.HandleRestore)))
 
 	// 模块 10.1：防火墙管理（nftables 独立表 + SSH/面板端口硬锁定）
 	s.mux.Handle("GET /api/firewall/rules", s.requireAuth(http.HandlerFunc(s.firewall.HandleList)))

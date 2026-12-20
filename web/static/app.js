@@ -9,6 +9,7 @@ import { renderProxyPage } from "./pages/proxy.js";
 import { renderRoutingPage } from "./pages/routing.js";
 import { renderDrivePage } from "./pages/drive.js";
 import { renderKeepalivePage } from "./pages/keepalive.js";
+import { renderBackupPage } from "./pages/backup.js";
 import { renderFirewallPage } from "./pages/firewall.js";
 import { renderNotifyPage } from "./pages/notify.js";
 import { renderSettingsPage } from "./pages/settings.js";
@@ -22,14 +23,13 @@ const NAV_ENABLED = [
   { id: "routing", label: "分流与防超额", desc: "dae / 月流量保护", icon: "route" },
   { id: "drive", label: "网盘与离线下载", desc: "四步网盘与离线下载", icon: "drive" },
   { id: "keepalive", label: "网站自动保活", desc: "隔离浏览器与错峰保活", icon: "pulse" },
+  { id: "backup", label: "加密备份与还原", desc: "AES-256 与换机搬家", icon: "archive" },
   { id: "firewall", label: "防火墙管理", desc: "端口防锁死", icon: "shield" },
   { id: "notify", label: "邮件通知", desc: "SMTP 与告警", icon: "mail" },
   { id: "settings", label: "面板管理与安全", desc: "账密/2FA/日志", icon: "lock" },
 ];
 
-const NAV_PENDING = [
-  { label: "加密备份", phase: "M5" },
-];
+const NAV_PENDING = [];
 
 const ICONS = {
   grid: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M1 2.75C1 1.784 1.784 1 2.75 1h3.5c.966 0 1.75.784 1.75 1.75v3.5A1.75 1.75 0 0 1 6.25 8h-3.5A1.75 1.75 0 0 1 1 6.25Zm8.5 0C9.5 1.784 10.284 1 11.25 1h2c.966 0 1.75.784 1.75 1.75v3.5A1.75 1.75 0 0 1 13.25 8h-2A1.75 1.75 0 0 1 9.5 6.25ZM1 11.25C1 10.284 1.784 9.5 2.75 9.5h3.5c.966 0 1.75.784 1.75 1.75v2A1.75 1.75 0 0 1 6.25 15h-3.5A1.75 1.75 0 0 1 1 13.25Zm8.5 0c0-.966.784-1.75 1.75-1.75h2c.966 0 1.75.784 1.75 1.75v2A1.75 1.75 0 0 1 13.25 15h-2a1.75 1.75 0 0 1-1.75-1.75Z"/></svg>`,
@@ -41,6 +41,7 @@ const ICONS = {
   route: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M11 2a2 2 0 1 1 1.732 3H10.5A2.5 2.5 0 0 0 8 7.5v1A4 4 0 0 1 4.268 12.48 2 2 0 1 1 4 10.5a2.5 2.5 0 0 0 2.5-2.5v-1A4 4 0 0 1 10.5 3h2.232A2 2 0 0 1 11 2Z"/></svg>`,
   drive: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M4.406 3.342A5.53 5.53 0 0 1 8 2c2.69 0 4.923 2 5.166 4.579C14.758 6.804 16 8.137 16 9.773 16 11.569 14.502 13 12.687 13H3.781C1.708 13 0 11.366 0 9.318c0-1.763 1.266-3.223 2.942-3.593.143-.863.698-1.723 1.464-2.383Z"/></svg>`,
   pulse: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M6 2a.75.75 0 0 1 .696.471L10 10.731l1.304-3.26A.75.75 0 0 1 12 7h3.25a.75.75 0 0 1 0 1.5h-2.742l-1.812 4.528a.751.751 0 0 1-1.392 0L6 4.77 4.696 8.03A.75.75 0 0 1 4 8.5H.75a.75.75 0 0 1 0-1.5h2.742l1.812-4.529A.751.751 0 0 1 6 2Z"/></svg>`,
+  archive: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M0 2.75C0 1.784.784 1 1.75 1h12.5c.966 0 1.75.784 1.75 1.75v1.5A1.75 1.75 0 0 1 14.25 6H1.75A1.75 1.75 0 0 1 0 4.25Zm1.75-.25a.25.25 0 0 0-.25.25v1.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25v-1.5a.25.25 0 0 0-.25-.25ZM1.75 7h12.5a.75.75 0 0 1 .75.75v5.5A1.75 1.75 0 0 1 13.25 15H2.75A1.75 1.75 0 0 1 1 13.25v-5.5A.75.75 0 0 1 1.75 7Zm4.5 2.5a.75.75 0 0 0 0 1.5h3.5a.75.75 0 0 0 0-1.5Z"/></svg>`,
   lock: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M4 4a4 4 0 0 1 8 0v2h.25c.966 0 1.75.784 1.75 1.75v5.5A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25v-5.5C2 6.784 2.784 6 3.75 6H4Zm8.25 3.5h-8.5a.25.25 0 0 0-.25.25v5.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25v-5.5a.25.25 0 0 0-.25-.25ZM10.5 6V4a2.5 2.5 0 1 0-5 0v2Z"/></svg>`,
   mail: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M1.75 2h12.5c.966 0 1.75.784 1.75 1.75v8.5A1.75 1.75 0 0 1 14.25 14H1.75A1.75 1.75 0 0 1 0 12.25v-8.5C0 2.784.784 2 1.75 2ZM1.5 12.251c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25V5.809L8.38 9.397a.75.75 0 0 1-.76 0L1.5 5.809v6.442Zm13-8.181v-.32a.25.25 0 0 0-.25-.25H1.75a.25.25 0 0 0-.25.25v.32L8 7.88Z"/></svg>`,
   dot: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="8" r="3" opacity="0.55"/></svg>`,
@@ -152,7 +153,7 @@ function renderShell() {
           <div class="brand-logo">VH</div>
           <div class="brand-meta">
             <div class="brand-title">VPS Hub</div>
-            <div class="brand-ver">${esc(state.version)} · M5.1</div>
+            <div class="brand-ver">${esc(state.version)} · M5.2</div>
           </div>
         </div>
 
@@ -166,6 +167,7 @@ function renderShell() {
           ).join("")}
         </nav>
 
+        ${NAV_PENDING.length ? `
         <div class="nav-group-label">待后续阶段开放</div>
         <nav class="nav-list" aria-label="未开放模块">
           ${NAV_PENDING.map(
@@ -175,7 +177,7 @@ function renderShell() {
               <span class="nav-tag">${esc(p.phase)}</span>
             </button>`
           ).join("")}
-        </nav>
+        </nav>` : ""}
 
         <div class="sidebar-foot">
           <div class="user-row">
@@ -267,6 +269,8 @@ function navigate(pageId) {
     state.cleanupPage = renderDrivePage(container, { navigate });
   } else if (pageId === "keepalive") {
     state.cleanupPage = renderKeepalivePage(container, { navigate });
+  } else if (pageId === "backup") {
+    state.cleanupPage = renderBackupPage(container, { navigate });
   } else if (pageId === "firewall") {
     state.cleanupPage = renderFirewallPage(container);
   } else if (pageId === "notify") {
