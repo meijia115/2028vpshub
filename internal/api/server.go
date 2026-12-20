@@ -1,0 +1,280 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/meijia115/2028vpshub/internal/core/audit"
+	"github.com/meijia115/2028vpshub/internal/core/config"
+	"github.com/meijia115/2028vpshub/internal/core/store"
+)
+
+const sessionCookieName = "vpshub_session"
+
+type contextKey string
+
+const sessionContextKey contextKey = "vpshub_session_ctx"
+
+// CaptchaVerifier 抽象 Cloudflare Turnstile / Google reCAPTCHA 校验器（便于单元测试注入模拟实现）。
+type CaptchaVerifier interface {
+	Verify(ctx context.Context, provider, secret, token, remoteIP string) error
+}
+
+// Options 配置 API Server 依赖项。
+type Options struct {
+	Store           *store.Store
+	Audit           *audit.Logger
+	WebFS           fs.FS
+	Version         string
+	Commit          string
+	CaptchaVerifier CaptchaVerifier
+	// PortChecker 允许单元测试注入自定义端口占用检查函数。
+	PortChecker func(host string, port int) error
+}
+
+// Server 提供入口路径隔离、登录鉴权、2FA、人机验证、设置与审计日志 API。
+type Server struct {
+	store           *store.Store
+	audit           *audit.Logger
+	webSubFS        fs.FS
+	version         string
+	commit          string
+	captchaVerifier CaptchaVerifier
+	portChecker     func(host string, port int) error
+	mux             *http.ServeMux
+}
+
+// NewServer 创建并装配全部 M1.1 HTTP 路由。
+func NewServer(opts Options) (*Server, error) {
+	if opts.Store == nil {
+		return nil, errors.New("api.Server 需要有效的 Store")
+	}
+	aud := opts.Audit
+	if aud == nil {
+		aud = audit.New(opts.Store)
+	}
+	cv := opts.CaptchaVerifier
+	if cv == nil {
+		cv = &HTTPCaptchaVerifier{Client: &http.Client{Timeout: 10 * time.Second}}
+	}
+	pc := opts.PortChecker
+	if pc == nil {
+		pc = config.CheckPortAvailable
+	}
+	var subFS fs.FS
+	if opts.WebFS != nil {
+		if sub, err := fs.Sub(opts.WebFS, "web"); err == nil {
+			subFS = sub
+		} else {
+			subFS = opts.WebFS
+		}
+	}
+
+	s := &Server{
+		store:           opts.Store,
+		audit:           aud,
+		webSubFS:        subFS,
+		version:         opts.Version,
+		commit:          opts.Commit,
+		captchaVerifier: cv,
+		portChecker:     pc,
+		mux:             http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s, nil
+}
+
+func (s *Server) registerRoutes() {
+	// 入口路径内免登录基础接口
+	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
+	s.mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
+
+	// 受会话保护的设置与安全接口
+	s.mux.Handle("GET /api/settings", s.requireAuth(http.HandlerFunc(s.handleGetSettings)))
+	s.mux.Handle("PUT /api/settings/credentials", s.requireAuth(http.HandlerFunc(s.handleUpdateCredentials)))
+	s.mux.Handle("POST /api/settings/endpoint/preview", s.requireAuth(http.HandlerFunc(s.handlePreviewEndpoint)))
+	s.mux.Handle("PUT /api/settings/endpoint", s.requireAuth(http.HandlerFunc(s.handleUpdateEndpoint)))
+	s.mux.Handle("PUT /api/settings/source", s.requireAuth(http.HandlerFunc(s.handleUpdateSource)))
+	s.mux.Handle("PUT /api/settings/domain", s.requireAuth(http.HandlerFunc(s.handleUpdateDomain)))
+	s.mux.Handle("PUT /api/settings/ip-access", s.requireAuth(http.HandlerFunc(s.handleUpdateIPAccess)))
+	s.mux.Handle("PUT /api/settings/security", s.requireAuth(http.HandlerFunc(s.handleUpdateSecurityPolicy)))
+
+	// TOTP 2FA
+	s.mux.Handle("POST /api/security/totp/setup", s.requireAuth(http.HandlerFunc(s.handleTOTPSetup)))
+	s.mux.Handle("POST /api/security/totp/verify-enable", s.requireAuth(http.HandlerFunc(s.handleTOTPVerifyEnable)))
+	s.mux.Handle("POST /api/security/totp/disable", s.requireAuth(http.HandlerFunc(s.handleTOTPDisable)))
+
+	// 人机验证（先测后启）
+	s.mux.Handle("PUT /api/security/captcha/config", s.requireAuth(http.HandlerFunc(s.handleSaveCaptchaConfig)))
+	s.mux.Handle("POST /api/security/captcha/test", s.requireAuth(http.HandlerFunc(s.handleTestCaptcha)))
+	s.mux.Handle("PUT /api/security/captcha/enable", s.requireAuth(http.HandlerFunc(s.handleToggleCaptcha)))
+
+	// 审计日志检索
+	s.mux.Handle("GET /api/audit", s.requireAuth(http.HandlerFunc(s.handleSearchAudit)))
+
+	// 极简占位静态前端（M1.2 再替换完整 UI）
+	if s.webSubFS != nil {
+		fileServer := http.FileServer(http.FS(s.webSubFS))
+		s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeError(w, http.StatusNotFound, "接口不存在")
+				return
+			}
+			fileServer.ServeHTTP(w, r)
+		})
+	} else {
+		s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			writeError(w, http.StatusNotFound, "未找到静态资源")
+		})
+	}
+}
+
+// ServeHTTP 实现入口路径隔离、IP 直连关闭策略与基础安全响应头。
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	settings, err := s.store.LoadSettings(r.Context())
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	// 若已开启“关闭原 IP+自签端口公网访问”且确实已通过新域名登录验证：
+	// 仅允许本机回环（供 Caddy 反代）或精确匹配已绑定域名的请求，其余一律 404 不泄露面板。
+	if settings.DisableIPAccess && settings.BoundDomain != "" && settings.DomainLoginVerified {
+		reqHost := extractRequestHost(r)
+		if !isLoopbackPeer(r.RemoteAddr) && !strings.EqualFold(reqHost, settings.BoundDomain) {
+			http.NotFound(w, r)
+			return
+		}
+	}
+
+	entry := strings.TrimRight(settings.EntryPath, "/")
+	if entry == "" {
+		entry = config.DefaultEntryPath
+	}
+
+	reqPath := r.URL.Path
+	if reqPath != entry && !strings.HasPrefix(reqPath, entry+"/") {
+		// 严格入口路径隔离：错误路径直接返回普通 404，绝不泄露任何面板特征
+		http.NotFound(w, r)
+		return
+	}
+
+	setSecurityHeaders(w)
+
+	// 规范化 stripped path 交给内部 mux 路由
+	trimmed := strings.TrimPrefix(reqPath, entry)
+	if trimmed == "" {
+		trimmed = "/"
+	}
+	clone := r.Clone(r.Context())
+	clone.URL.Path = trimmed
+	clone.URL.RawPath = ""
+	s.mux.ServeHTTP(w, clone)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ok",
+		"version": s.version,
+		"commit":  s.commit,
+		"time":    time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func setSecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Cache-Control", "no-store")
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]any{
+		"ok":    false,
+		"error": message,
+	})
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func isLoopbackPeer(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	return ip != nil && ip.IsLoopback()
+}
+
+// extractClientIP 仅在直连对端是本机回环（例如 Caddy 反代）时才信任转发 IP 头，防止伪造来源 IP 绕过防爆破。
+func extractClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	host = strings.TrimSpace(host)
+
+	if isLoopbackPeer(r.RemoteAddr) {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			first := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if net.ParseIP(first) != nil {
+				return first
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if net.ParseIP(xri) != nil {
+				return xri
+			}
+		}
+	}
+	return host
+}
+
+// extractRequestHost 获取请求 Host（去掉端口）。仅当对端是本机回环反代时才允许读取 X-Forwarded-Host。
+func extractRequestHost(r *http.Request) string {
+	raw := strings.TrimSpace(r.Host)
+	if isLoopbackPeer(r.RemoteAddr) {
+		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+			raw = strings.TrimSpace(strings.Split(xfh, ",")[0])
+		}
+	}
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		return strings.ToLower(strings.TrimSpace(h))
+	}
+	return strings.ToLower(strings.Trim(raw, "[]"))
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if isLoopbackPeer(r.RemoteAddr) {
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			return true
+		}
+	}
+	return false
+}
