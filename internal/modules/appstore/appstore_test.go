@@ -1,0 +1,548 @@
+package appstore
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/meijia115/2028vpshub/internal/core/audit"
+	"github.com/meijia115/2028vpshub/internal/core/config"
+	"github.com/meijia115/2028vpshub/internal/core/store"
+	"github.com/meijia115/2028vpshub/internal/core/verify"
+)
+
+func newTestStoreAndAudit(t *testing.T) (*store.Store, *audit.Logger) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "vpshub.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	_, _, err = st.EnsureDefaults(context.Background(), store.Defaults{
+		Port:            18443,
+		EntryPath:       "/vpshub",
+		PreferredSource: config.SourceAlwaysdata,
+		AdminUsername:   "admin",
+		AdminPassword:   "TestPass123!",
+	})
+	if err != nil {
+		t.Fatalf("ensure defaults: %v", err)
+	}
+	return st, audit.New(st)
+}
+
+func makeTarGz(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for name, content := range files {
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0o755,
+			Size: int64(len(content)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("write tar header %s: %v", name, err)
+		}
+		if _, err := tw.Write(content); err != nil {
+			t.Fatalf("write tar body %s: %v", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func signManifest(t *testing.T, priv ed25519.PrivateKey, pkgs []verify.DepPackage) (rawJSON, rawSig []byte) {
+	t.Helper()
+	m := verify.DepsManifest{
+		SchemaVersion:      1,
+		GeneratedAt:        time.Now().UTC().Format(time.RFC3339),
+		ReleaseTag:         "deps-latest",
+		SourceCommit:       "test",
+		SignatureAlgorithm: "ed25519",
+		Packages:           pkgs,
+	}
+	var err error
+	rawJSON, err = json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	sig := ed25519.Sign(priv, rawJSON)
+	rawSig = []byte(base64.StdEncoding.EncodeToString(sig))
+	return rawJSON, rawSig
+}
+
+func newTestMirror(t *testing.T, files map[string][]byte, hits *int64) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits != nil {
+			atomic.AddInt64(hits, 1)
+		}
+		key := strings.TrimPrefix(r.URL.Path, "/")
+		data, ok := files[key]
+		if !ok {
+			http.Error(w, "mirror unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	}))
+}
+
+func TestCatalogVersionsAndUpgradeAllowlist(t *testing.T) {
+	wantVersions := map[string]string{
+		"xray":       "v26.11.9",
+		"caddy":      "v2.11.9",
+		"acme":       "3.1.8",
+		"php":        "8.3.38",
+		"hysteria":   "app/v2.14.1",
+		"dae":        "v1.1.0",
+		"teldrive":   "2.0.17",
+		"rclone":     "v1.76.1",
+		"openlist":   "v4.2.10",
+		"aria2":      "release-1.37.0",
+		"postgresql": "APT 稳定源",
+		"chromium":   "APT 稳定源",
+	}
+	if len(Catalog) != len(wantVersions) {
+		t.Fatalf("catalog count mismatch: got %d want %d", len(Catalog), len(wantVersions))
+	}
+	for id, wantVer := range wantVersions {
+		spec, ok := LookupApp(id)
+		if !ok {
+			t.Fatalf("missing catalog app %q", id)
+		}
+		if spec.TargetVersion != wantVer {
+			t.Errorf("app %s version mismatch: got %q want %q", id, spec.TargetVersion, wantVer)
+		}
+	}
+
+	// 严格检查可升级白名单仅允许 xray / hysteria / acme
+	allowed := map[string]bool{"xray": true, "hysteria": true, "acme": true}
+	for _, spec := range Catalog {
+		if CanUpgrade(spec.ID) != allowed[spec.ID] {
+			t.Errorf("app %s allow_upgrade=%v, want %v", spec.ID, CanUpgrade(spec.ID), allowed[spec.ID])
+		}
+	}
+}
+
+func TestPrechecks(t *testing.T) {
+	pg, _ := LookupApp("postgresql")
+	cr, _ := LookupApp("chromium")
+	dae, _ := LookupApp("dae")
+
+	lowNoSwap := HostFacts{Arch: "amd64", MemTotalMB: 980, SwapTotalMB: 0, DiskFreeMB: 10000, KernelRelease: "6.1.0-28-amd64", KernelMajor: 6, KernelMinor: 1, HasBTF: true}
+	lowWithSwap := HostFacts{Arch: "amd64", MemTotalMB: 980, SwapTotalMB: 2048, DiskFreeMB: 10000, KernelRelease: "6.1.0-28-amd64", KernelMajor: 6, KernelMinor: 1, HasBTF: true}
+	highMem := HostFacts{Arch: "amd64", MemTotalMB: 4096, SwapTotalMB: 0, DiskFreeMB: 10000, KernelRelease: "6.8.0-45-generic", KernelMajor: 6, KernelMinor: 8, HasBTF: true}
+
+	if res := EvaluatePrecheck(pg, lowNoSwap); res.Status != PrecheckWarn || !res.NeedsConfirm || res.ActionTarget != "dashboard" {
+		t.Fatalf("pg lowNoSwap unexpected: %+v", res)
+	}
+	if res := EvaluatePrecheck(pg, highMem); res.Status != PrecheckOK {
+		t.Fatalf("pg highMem unexpected: %+v", res)
+	}
+
+	if res := EvaluatePrecheck(cr, lowNoSwap); res.Status != PrecheckBlock || res.ActionTarget != "dashboard" {
+		t.Fatalf("chromium lowNoSwap should block: %+v", res)
+	}
+	if res := EvaluatePrecheck(cr, lowWithSwap); res.Status != PrecheckOK {
+		t.Fatalf("chromium lowWithSwap should pass: %+v", res)
+	}
+
+	ovz := HostFacts{Arch: "amd64", MemTotalMB: 2048, DiskFreeMB: 10000, KernelRelease: "6.1.0", KernelMajor: 6, KernelMinor: 1, HasBTF: true, IsOpenVZ: true}
+	if res := EvaluatePrecheck(dae, ovz); res.Status != PrecheckBlock {
+		t.Fatalf("dae OpenVZ should block: %+v", res)
+	}
+	oldKernel := HostFacts{Arch: "amd64", MemTotalMB: 2048, DiskFreeMB: 10000, KernelRelease: "5.15.0", KernelMajor: 5, KernelMinor: 15, HasBTF: true}
+	if res := EvaluatePrecheck(dae, oldKernel); res.Status != PrecheckBlock {
+		t.Fatalf("dae kernel 5.15 should block: %+v", res)
+	}
+	noBTF := HostFacts{Arch: "amd64", MemTotalMB: 2048, DiskFreeMB: 10000, KernelRelease: "6.1.0", KernelMajor: 6, KernelMinor: 1, HasBTF: false}
+	if res := EvaluatePrecheck(dae, noBTF); res.Status != PrecheckBlock {
+		t.Fatalf("dae noBTF should block: %+v", res)
+	}
+	if res := EvaluatePrecheck(dae, lowWithSwap); res.Status != PrecheckOK {
+		t.Fatalf("dae 6.1+BTF should pass: %+v", res)
+	}
+}
+
+func TestNeverSilentSwitchSource(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("gen key: %v", err)
+	}
+	archive := makeTarGz(t, map[string][]byte{"openlist": []byte("fake-openlist-musl-bin")})
+	digest := sha256Hex(archive)
+	rawJSON, rawSig := signManifest(t, priv, []verify.DepPackage{
+		{
+			ID:      "openlist",
+			Name:    "OpenList",
+			Version: "v4.2.10",
+			Flavor:  "musl",
+			Assets: []verify.DepAsset{
+				{
+					Arch:           "amd64",
+					Filename:       "openlist-v4.2.10-linux-musl-amd64.tar.gz",
+					SHA256:         digest,
+					SizeBytes:      int64(len(archive)),
+					StaticVerified: true,
+					AlwaysdataPath: "deps/openlist-v4.2.10-linux-musl-amd64.tar.gz",
+					GitHubPath:     "releases/download/deps-latest/openlist-v4.2.10-linux-musl-amd64.tar.gz",
+				},
+			},
+		},
+	})
+
+	var adHits, ghHits int64
+	adSrv := newTestMirror(t, map[string][]byte{}, &adHits) // 全部返回 503
+	defer adSrv.Close()
+	ghSrv := newTestMirror(t, map[string][]byte{
+		"releases/download/deps-latest/deps-manifest.json":                       rawJSON,
+		"releases/download/deps-latest/deps-manifest.sig":                        rawSig,
+		"releases/download/deps-latest/openlist-v4.2.10-linux-musl-amd64.tar.gz": archive,
+	}, &ghHits)
+	defer ghSrv.Close()
+
+	st, aud := newTestStoreAndAudit(t)
+	dl := verify.NewDownloader(pub)
+	dl.AlwaysdataBaseURL = adSrv.URL + "/"
+	dl.GitHubBaseURL = ghSrv.URL + "/"
+
+	svc := NewService(st, aud, dl)
+	svc.RootDir = t.TempDir()
+	svc.Arch = "amd64"
+	svc.HostProbe = func() HostFacts { return HostFacts{Arch: "amd64", MemTotalMB: 1024, DiskFreeMB: 5000} }
+
+	// 1. 默认首选源 alwaysdata 失败 -> 必须返回 SOURCE_UNREACHABLE，且 GitHub 请求次数严格为 0
+	_, err = svc.InstallApp(context.Background(), "openlist", InstallOptions{Actor: "admin", ClientIP: "127.0.0.1"})
+	var appErr *AppError
+	if !errors.As(err, &appErr) || appErr.Code != ErrCodeSourceUnreachable {
+		t.Fatalf("expected SOURCE_UNREACHABLE, got %v", err)
+	}
+	if appErr.SuggestedFallback != config.SourceGitHub {
+		t.Fatalf("expected suggested fallback github, got %q", appErr.SuggestedFallback)
+	}
+	if got := atomic.LoadInt64(&ghHits); got != 0 {
+		t.Fatalf("绝不允许静默切源！github 备用源请求次数应为 0，实际为 %d", got)
+	}
+	if got := atomic.LoadInt64(&adHits); got == 0 {
+		t.Fatalf("expected alwaysdata to be tried first")
+	}
+
+	// 2. 用户显式确认临时切源 github -> 必须成功并验签，且不篡改持久化首选源
+	task, err := svc.InstallApp(context.Background(), "openlist", InstallOptions{
+		SourceOverride: config.SourceGitHub,
+		Actor:          "admin",
+		ClientIP:       "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("explicit override install failed: %v", err)
+	}
+	if !task.ManifestVerified || !task.SHA256Verified || !task.TempSwitched || task.Source != config.SourceGitHub {
+		t.Fatalf("unexpected task snapshot: %+v", task)
+	}
+	settings, _ := st.LoadSettings(context.Background())
+	if settings.PreferredSource != config.SourceAlwaysdata {
+		t.Fatalf("temporary switch must not overwrite persisted preferred source, got %q", settings.PreferredSource)
+	}
+}
+
+func TestTamperedSignatureAndSHA256Rejected(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	archive := makeTarGz(t, map[string][]byte{"openlist": []byte("good-bin")})
+	rawJSON, _ := signManifest(t, priv, []verify.DepPackage{
+		{
+			ID:      "openlist",
+			Name:    "OpenList",
+			Version: "v4.2.10",
+			Assets: []verify.DepAsset{{
+				Arch:           "amd64",
+				Filename:       "openlist.tar.gz",
+				SHA256:         strings.Repeat("a", 64),
+				SizeBytes:      int64(len(archive)),
+				StaticVerified: true,
+				AlwaysdataPath: "deps/openlist.tar.gz",
+				GitHubPath:     "releases/download/deps-latest/openlist.tar.gz",
+			}},
+		},
+	})
+	badSig := []byte(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, ed25519.SignatureSize)))
+	srv := newTestMirror(t, map[string][]byte{
+		"deps/deps-manifest.json": rawJSON,
+		"deps/deps-manifest.sig":  badSig,
+		"deps/openlist.tar.gz":    archive,
+	}, nil)
+	defer srv.Close()
+
+	st, aud := newTestStoreAndAudit(t)
+	dl := verify.NewDownloader(pub)
+	dl.AlwaysdataBaseURL = srv.URL + "/"
+	svc := NewService(st, aud, dl)
+	svc.RootDir = t.TempDir()
+	svc.Arch = "amd64"
+	svc.HostProbe = func() HostFacts { return HostFacts{Arch: "amd64", MemTotalMB: 2048, DiskFreeMB: 5000} }
+
+	_, err := svc.InstallApp(context.Background(), "openlist", InstallOptions{})
+	var appErr *AppError
+	if !errors.As(err, &appErr) || appErr.Code != ErrCodeSecurityVerifyFailed {
+		t.Fatalf("expected SECURITY_VERIFY_FAILED, got %v", err)
+	}
+	if _, statErr := os.Stat(svc.targetPath("/opt/openlist/openlist")); !os.IsNotExist(statErr) {
+		t.Fatalf("tampered package must not be installed")
+	}
+}
+
+func TestSafeExtractRejectsPathTraversal(t *testing.T) {
+	evilTar := makeTarGz(t, map[string][]byte{
+		"../evil.txt": []byte("pwned"),
+	})
+	tmp := t.TempDir()
+	arcPath := filepath.Join(tmp, "evil.tar.gz")
+	if err := os.WriteFile(arcPath, evilTar, 0o600); err != nil {
+		t.Fatalf("write tar: %v", err)
+	}
+	dst := filepath.Join(tmp, "out")
+	if err := extractSafeOrSingle(arcPath, dst, []string{"evil.txt"}); err == nil {
+		t.Fatalf("expected path traversal rejection")
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "evil.txt")); !os.IsNotExist(err) {
+		t.Fatalf("evil file escaped extraction dir!")
+	}
+}
+
+func TestPHP1C1GProfileAndRuntimeDirectory(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	archive := makeTarGz(t, map[string][]byte{
+		"php-fpm": []byte("fake-php-fpm"),
+		"php":     []byte("fake-php-cli"),
+	})
+	rawJSON, rawSig := signManifest(t, priv, []verify.DepPackage{
+		{
+			ID:      "php",
+			Name:    "PHP 8.3 FPM",
+			Version: "8.3.38",
+			Flavor:  "spc-musl-static",
+			Assets: []verify.DepAsset{{
+				Arch:           "amd64",
+				Filename:       "php-8.3.38-linux-amd64.tar.gz",
+				SHA256:         sha256Hex(archive),
+				SizeBytes:      int64(len(archive)),
+				StaticVerified: true,
+				AlwaysdataPath: "deps/php-8.3.38-linux-amd64.tar.gz",
+				GitHubPath:     "releases/download/deps-latest/php-8.3.38-linux-amd64.tar.gz",
+			}},
+		},
+	})
+	srv := newTestMirror(t, map[string][]byte{
+		"deps/deps-manifest.json":            rawJSON,
+		"deps/deps-manifest.sig":             rawSig,
+		"deps/php-8.3.38-linux-amd64.tar.gz": archive,
+	}, nil)
+	defer srv.Close()
+
+	st, aud := newTestStoreAndAudit(t)
+	dl := verify.NewDownloader(pub)
+	dl.AlwaysdataBaseURL = srv.URL + "/"
+	svc := NewService(st, aud, dl)
+	svc.RootDir = t.TempDir()
+	svc.Arch = "amd64"
+	svc.UserExists = func(name string) bool { return name == "caddy" || name == "www-data" }
+	svc.HostProbe = func() HostFacts { return HostFacts{Arch: "amd64", MemTotalMB: 1024, DiskFreeMB: 5000} }
+
+	if _, err := svc.InstallApp(context.Background(), "php", InstallOptions{Actor: "admin", ClientIP: "127.0.0.1"}); err != nil {
+		t.Fatalf("install php failed: %v", err)
+	}
+
+	fpmBytes, _ := os.ReadFile(svc.targetPath("/etc/php/8.3/php-fpm.conf"))
+	fpm := string(fpmBytes)
+	for _, must := range []string{"pm = ondemand", "pm.max_children = 3", "listen = /run/php/php8.3-fpm.sock", "listen.owner = caddy", "listen.group = caddy", "listen.mode = 0660"} {
+		if !strings.Contains(fpm, must) {
+			t.Errorf("php-fpm.conf missing %q:\n%s", must, fpm)
+		}
+	}
+
+	iniBytes, _ := os.ReadFile(svc.targetPath("/etc/php/8.3/php.ini"))
+	if !strings.Contains(string(iniBytes), "memory_limit = 256M") {
+		t.Errorf("php.ini missing memory_limit = 256M")
+	}
+
+	unitBytes, _ := os.ReadFile(svc.targetPath("/etc/systemd/system/php8.3-fpm.service"))
+	unit := string(unitBytes)
+	if !strings.Contains(unit, "RuntimeDirectory=php") || !strings.Contains(unit, "RuntimeDirectoryMode=0755") {
+		t.Fatalf("php8.3-fpm.service missing RuntimeDirectory=php:\n%s", unit)
+	}
+}
+
+func TestControlledUpgradeAndAutoRollback(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	newArchive := makeTarGz(t, map[string][]byte{"xray": []byte("XRAY-NEW-v26.11.9-BROKEN")})
+	rawJSON, rawSig := signManifest(t, priv, []verify.DepPackage{
+		{
+			ID:      "xray",
+			Name:    "Xray-core",
+			Version: "v26.11.9",
+			Assets: []verify.DepAsset{{
+				Arch:           "amd64",
+				Filename:       "xray-v26.11.9-linux-amd64.tar.gz",
+				SHA256:         sha256Hex(newArchive),
+				SizeBytes:      int64(len(newArchive)),
+				StaticVerified: true,
+				AlwaysdataPath: "deps/xray-v26.11.9-linux-amd64.tar.gz",
+				GitHubPath:     "releases/download/deps-latest/xray-v26.11.9-linux-amd64.tar.gz",
+			}},
+		},
+	})
+	srv := newTestMirror(t, map[string][]byte{
+		"deps/deps-manifest.json":             rawJSON,
+		"deps/deps-manifest.sig":              rawSig,
+		"deps/xray-v26.11.9-linux-amd64.tar.gz": newArchive,
+	}, nil)
+	defer srv.Close()
+
+	st, aud := newTestStoreAndAudit(t)
+	dl := verify.NewDownloader(pub)
+	dl.AlwaysdataBaseURL = srv.URL + "/"
+	svc := NewService(st, aud, dl)
+	svc.RootDir = t.TempDir()
+	svc.Arch = "amd64"
+	svc.HealthWait = 10 * time.Millisecond
+	svc.HealthTries = 2
+
+	// 1. 策略禁止升级的组件必须被 403 拒绝
+	for _, forbidden := range []string{"caddy", "dae", "teldrive", "rclone", "openlist", "php", "aria2"} {
+		_, err := svc.CheckUpgrade(context.Background(), forbidden, "")
+		var appErr *AppError
+		if !errors.As(err, &appErr) || appErr.Code != ErrCodeUpgradeForbidden || appErr.HTTPStatus != 403 {
+			t.Errorf("expected 403 UPGRADE_FORBIDDEN for %s, got %v", forbidden, err)
+		}
+	}
+
+	// 2. 预置旧版 Xray 二进制
+	oldBytes := []byte("XRAY-OLD-v26.11.8-GOOD")
+	xrayBin := svc.targetPath("/usr/local/bin/xray")
+	if err := os.MkdirAll(filepath.Dir(xrayBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(xrayBin, oldBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SetSetting(context.Background(), "appstore.version.xray", "v26.11.8")
+
+	// 3. 模拟新版本启动失败 -> 断言自动回滚还原旧二进制字节 + 重启旧服务 + 写审计日志
+	var restartCount int64
+	svc.SysRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "systemctl" && len(args) >= 2 && args[0] == "restart" {
+			atomic.AddInt64(&restartCount, 1)
+			return []byte(""), nil
+		}
+		if name == "systemctl" && len(args) >= 2 && args[0] == "show" {
+			return []byte("LoadState=loaded\nActiveState=failed\nSubState=failed\n"), nil
+		}
+		return []byte(""), nil
+	}
+
+	task, err := svc.UpgradeApp(context.Background(), "xray", InstallOptions{Actor: "admin", ClientIP: "127.0.0.1"})
+	var appErr *AppError
+	if !errors.As(err, &appErr) || !appErr.RolledBack || appErr.Code != "UPGRADE_ROLLED_BACK" {
+		t.Fatalf("expected UPGRADE_ROLLED_BACK, got err=%v task=%+v", err, task)
+	}
+	gotAfterRollback, _ := os.ReadFile(xrayBin)
+	if !bytes.Equal(gotAfterRollback, oldBytes) {
+		t.Fatalf("binary was NOT rolled back! got=%q want=%q", gotAfterRollback, oldBytes)
+	}
+	if atomic.LoadInt64(&restartCount) < 2 {
+		t.Fatalf("expected at least 2 restarts (new + rollback), got %d", restartCount)
+	}
+
+	logs, _ := aud.Search(context.Background(), audit.Query{Module: "appstore", Keyword: "回滚"})
+	if logs.Total == 0 {
+		t.Fatalf("expected audit log entry for rollback")
+	}
+
+	// 4. 模拟新版本健康运行 -> 断言升级成功并更新版本
+	svc.SysRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "systemctl" && len(args) >= 2 && args[0] == "show" {
+			return []byte("LoadState=loaded\nActiveState=active\nSubState=running\n"), nil
+		}
+		return []byte(""), nil
+	}
+	okTask, err := svc.UpgradeApp(context.Background(), "xray", InstallOptions{Actor: "admin", ClientIP: "127.0.0.1"})
+	if err != nil || okTask.State != "succeeded" {
+		t.Fatalf("expected healthy upgrade success, got err=%v task=%+v", err, okTask)
+	}
+	gotNew, _ := os.ReadFile(xrayBin)
+	if !bytes.Equal(gotNew, []byte("XRAY-NEW-v26.11.9-BROKEN")) {
+		t.Fatalf("unexpected upgraded binary bytes: %q", gotNew)
+	}
+}
+
+func TestUninstallKeepDataAndLogsAllowlist(t *testing.T) {
+	st, aud := newTestStoreAndAudit(t)
+	svc := NewService(st, aud, nil)
+	svc.RootDir = t.TempDir()
+	svc.SysRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return []byte("2026-12-20T10:00:00Z host xray[1]: started"), nil
+	}
+
+	bin := svc.targetPath("/opt/openlist/openlist")
+	conf := svc.targetPath("/opt/openlist/data/config.json")
+	_ = os.MkdirAll(filepath.Dir(conf), 0o755)
+	_ = os.WriteFile(bin, []byte("bin"), 0o755)
+	_ = os.WriteFile(conf, []byte("{}"), 0o644)
+
+	// keep_data = true
+	if err := svc.UninstallApp(context.Background(), "openlist", true, "admin", "127.0.0.1"); err != nil {
+		t.Fatalf("uninstall keep_data=true failed: %v", err)
+	}
+	if _, err := os.Stat(bin); !os.IsNotExist(err) {
+		t.Fatalf("expected binary removed")
+	}
+	if _, err := os.Stat(conf); err != nil {
+		t.Fatalf("expected config preserved when keep_data=true")
+	}
+
+	// keep_data = false
+	_ = os.WriteFile(bin, []byte("bin"), 0o755)
+	if err := svc.UninstallApp(context.Background(), "openlist", false, "admin", "127.0.0.1"); err != nil {
+		t.Fatalf("uninstall keep_data=false failed: %v", err)
+	}
+	if _, err := os.Stat(conf); !os.IsNotExist(err) {
+		t.Fatalf("expected data dir cleaned when keep_data=false")
+	}
+
+	// acme 无常驻服务日志
+	if _, _, err := svc.ReadServiceLogs(context.Background(), "acme", 50); err == nil {
+		t.Fatalf("expected error for acme logs")
+	}
+	unit, text, err := svc.ReadServiceLogs(context.Background(), "xray", 9999)
+	if err != nil || unit != "xray.service" || !strings.Contains(text, "started") {
+		t.Fatalf("unexpected logs result: unit=%s text=%s err=%v", unit, text, err)
+	}
+}

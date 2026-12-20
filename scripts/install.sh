@@ -62,23 +62,84 @@ die() {
   exit 1
 }
 
-# 统一从 /dev/tty 读取交互输入，确保 `curl -fsSL ... | bash` 管道模式下仍可正常交互
+# 终端通道与状态保护（确保 `curl -fsSL ... | bash` 管道及精简 PTY 下绝不因 stty 报错或中断失联）
+TTY_FD_OPEN=0
+SAVED_STTY=""
+WORKDIR=""
+
+cleanup_all() {
+  if [ -n "${WORKDIR:-}" ] && [ -d "${WORKDIR}" ]; then
+    rm -rf "${WORKDIR}" 2>/dev/null || true
+  fi
+  restore_tty
+}
+
+init_tty() {
+  if [ "${TTY_FD_OPEN}" -eq 1 ]; then
+    return 0
+  fi
+  if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+    die "当前环境无可用交互终端（/dev/tty 不可读或不可写），请在真实 SSH 终端中运行本脚本。"
+  fi
+  if ! exec 3<>/dev/tty 2>/dev/null; then
+    die "无法打开交互终端 /dev/tty，请在真实 SSH 终端中运行本脚本。"
+  fi
+  TTY_FD_OPEN=1
+  SAVED_STTY="$(stty -g <&3 2>/dev/null || true)"
+  trap cleanup_all EXIT
+  trap 'cleanup_all; exit 130' INT
+  trap 'cleanup_all; exit 143' TERM
+}
+
+restore_tty() {
+  if [ "${TTY_FD_OPEN}" -eq 1 ]; then
+    if [ -n "${SAVED_STTY:-}" ]; then
+      stty "${SAVED_STTY}" <&3 2>/dev/null || stty sane <&3 2>/dev/null || true
+    else
+      stty echo icanon <&3 2>/dev/null || true
+    fi
+    exec 3>&- 3<&- 2>/dev/null || true
+    TTY_FD_OPEN=0
+  fi
+}
+
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${secs}" "$@"
+  else
+    "$@"
+  fi
+}
+
+# 统一从复用的 /dev/tty fd 3 读取交互输入，确保管道模式安全、EOF 不静默挂死、隐藏输入后自动恢复终端状态
 read_tty() {
   local prompt="$1"
   local var_name="$2"
   local silent="${3:-0}"
   local input=""
+  local rc=0
 
-  if [ ! -r /dev/tty ]; then
-    die "当前环境无可用交互终端（/dev/tty），请在真实 SSH 终端中运行本脚本。"
-  fi
+  init_tty
+  printf "%s" "${prompt}" >&3 2>/dev/null || die "向终端输出提示失败（/dev/tty 已断开）。"
+
   if [ "${silent}" -eq 1 ]; then
-    printf "%s" "${prompt}" >/dev/tty
-    IFS= read -r -s input </dev/tty
-    printf "\n" >/dev/tty
+    local pre_stty=""
+    pre_stty="$(stty -g <&3 2>/dev/null || true)"
+    IFS= read -r -s input <&3 || rc=$?
+    if [ -n "${pre_stty}" ]; then
+      stty "${pre_stty}" <&3 2>/dev/null || true
+    else
+      stty echo icanon <&3 2>/dev/null || true
+    fi
+    printf "\n" >&3 2>/dev/null || true
   else
-    printf "%s" "${prompt}" >/dev/tty
-    IFS= read -r input </dev/tty
+    IFS= read -r input <&3 || rc=$?
+  fi
+
+  if [ "${rc}" -ne 0 ]; then
+    die "从交互终端读取输入失败或已断开（EOF/退出码 ${rc}），安装已安全中止。"
   fi
   printf -v "${var_name}" "%s" "${input}"
 }
@@ -152,8 +213,8 @@ ensure_base_packages() {
 
   info "检测到缺少以下基础依赖包：${missing[*]}，正在自动补齐..."
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -y
-  apt-get install -y --no-install-recommends "${missing[@]}"
+  run_with_timeout 180 apt-get update -y -o Acquire::Retries=2 </dev/null
+  run_with_timeout 180 apt-get install -y --no-install-recommends -o Acquire::Retries=2 "${missing[@]}" </dev/null
   ok "基础依赖补齐完成。"
 }
 
@@ -390,7 +451,7 @@ check_ports_available() {
   local port line proc_name
 
   for port in 80 443 8443; do
-    line="$(ss -tlnpH "sport = :${port}" 2>/dev/null || true)"
+    line="$(run_with_timeout 3 ss -tlnpH "sport = :${port}" </dev/null 2>/dev/null || true)"
     if [ -n "${line}" ]; then
       proc_name="$(echo "${line}" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1)"
       [ -z "${proc_name}" ] && proc_name="未知进程"
@@ -427,9 +488,10 @@ check_ports_available() {
 }
 
 random_port() {
-  python3 - <<'PY'
+  local out=""
+  out="$(run_with_timeout 5 python3 - </dev/null <<'PY' 2>/dev/null || true
 import random, socket
-for _ in range(200):
+for _ in range(100):
     p = random.randint(20000, 60000)
     if p in (80, 443, 8443):
         continue
@@ -442,18 +504,39 @@ for _ in range(200):
             continue
 print(18443)
 PY
+)"
+  if [[ "${out}" =~ ^[0-9]+$ ]] && [ "${out}" -ge 1024 ] && [ "${out}" -le 65535 ] && [ "${out}" -ne 8443 ]; then
+    echo "${out}"
+    return 0
+  fi
+  echo $(( 20000 + (RANDOM % 35000) ))
 }
 
 random_entry_path() {
-  python3 - <<'PY'
+  local out=""
+  out="$(run_with_timeout 5 python3 - </dev/null <<'PY' 2>/dev/null || true
 import secrets, string
 alphabet = string.ascii_lowercase + string.digits
 print("/" + "".join(secrets.choice(alphabet) for _ in range(10)))
 PY
+)"
+  if [[ "${out}" =~ ^/[a-z0-9]{6,}$ ]]; then
+    echo "${out}"
+    return 0
+  fi
+  if command -v openssl >/dev/null 2>&1; then
+    out="$(run_with_timeout 3 openssl rand -hex 5 </dev/null 2>/dev/null || true)"
+    if [ -n "${out}" ]; then
+      echo "/${out}"
+      return 0
+    fi
+  fi
+  echo "/vh$(date +%s)${RANDOM}"
 }
 
 random_strong_password() {
-  python3 - <<'PY'
+  local out=""
+  out="$(run_with_timeout 5 python3 - </dev/null <<'PY' 2>/dev/null || true
 import secrets, string
 low = string.ascii_lowercase
 up = string.ascii_uppercase
@@ -464,6 +547,19 @@ chars += [secrets.choice(pool) for _ in range(12)]
 secrets.SystemRandom().shuffle(chars)
 print("".join(chars))
 PY
+)"
+  if [ "${#out}" -ge 12 ]; then
+    echo "${out}"
+    return 0
+  fi
+  if command -v openssl >/dev/null 2>&1; then
+    out="$(run_with_timeout 3 openssl rand -base64 18 </dev/null 2>/dev/null | tr -d '+/=\n' | cut -c1-16 || true)"
+    if [ "${#out}" -ge 12 ]; then
+      echo "${out}A1!"
+      return 0
+    fi
+  fi
+  die "随机密码生成超时失败，请手动输入一个 ≥8 位的密码后重试。"
 }
 
 prompt_security_config() {
@@ -471,6 +567,7 @@ prompt_security_config() {
   echo "============================================================"
   echo "  交互式面板安全配置（直接回车即可使用随机/推荐默认值）"
   echo "============================================================"
+  info "正在生成默认随机端口与安全入口路径..."
 
   local def_port def_path
   def_port="$(random_port)"
@@ -485,7 +582,7 @@ prompt_security_config() {
         warn "端口 8443 专供 Caddy 本机回落使用，请换一个端口。"
         continue
       fi
-      if ss -tlnH "sport = :${input_port}" 2>/dev/null | grep -q .; then
+      if run_with_timeout 3 ss -tlnH "sport = :${input_port}" </dev/null 2>/dev/null | grep -q .; then
         warn "端口 ${input_port} 当前已被占用，请换一个端口。"
         continue
       fi
@@ -544,18 +641,18 @@ prompt_security_config() {
 
 detect_public_ip() {
   local ip=""
-  ip="$(curl -fsSL -4 --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+  ip="$(run_with_timeout 6 curl -fsSL -4 --connect-timeout 3 --max-time 5 https://api.ipify.org </dev/null 2>/dev/null || true)"
   if [ -z "${ip}" ]; then
-    ip="$(curl -fsSL -4 --connect-timeout 3 --max-time 5 https://ifconfig.me 2>/dev/null || true)"
+    ip="$(run_with_timeout 6 curl -fsSL -4 --connect-timeout 3 --max-time 5 https://ifconfig.me </dev/null 2>/dev/null || true)"
   fi
   if [ -z "${ip}" ]; then
-    ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    ip="$(run_with_timeout 3 hostname -I </dev/null 2>/dev/null | awk '{print $1}' || true)"
   fi
   echo "${ip}"
 }
 
 detect_ssh_ports() {
-  python3 - <<'PY'
+  run_with_timeout 5 python3 - </dev/null <<'PY' 2>/dev/null || echo "22"
 import glob, os, re
 
 ports = set()
@@ -1476,6 +1573,7 @@ main() {
   choose_preferred_source
   check_ports_available
 
+  info "正在探测本机公网 IP..."
   PUBLIC_IP="$(detect_public_ip)"
 
   if [ "${INSTALL_MODE}" != "upgrade" ]; then
@@ -1483,10 +1581,7 @@ main() {
   fi
 
   WORKDIR="$(mktemp -d -t vpshub_install_XXXXXX)"
-  cleanup() {
-    rm -rf "${WORKDIR}"
-  }
-  trap cleanup EXIT
+  trap cleanup_all EXIT
 
   # 1. 拉取并 Ed25519 验签 panel-manifest.json
   if ! fetch_and_verify_manifest "panel" "${ACTIVE_SRC}" "${WORKDIR}"; then

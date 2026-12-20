@@ -24,6 +24,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/core/config"
 	"github.com/meijia115/2028vpshub/internal/core/store"
 	"github.com/meijia115/2028vpshub/internal/core/verify"
+	"github.com/meijia115/2028vpshub/internal/modules/appstore"
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
 )
@@ -81,7 +82,8 @@ func cmdServe(args []string) error {
 	}
 
 	// 启动前先强校验内嵌 Ed25519 公钥（与 M0 keys/ed25519_public.key 唯一真相源对齐）
-	if _, err := verify.ParsePublicKeyBase64(vpshub.PublicKeyBytes); err != nil {
+	edPub, err := verify.ParsePublicKeyBase64(vpshub.PublicKeyBytes)
+	if err != nil {
 		return fmt.Errorf("内嵌 Ed25519 公钥校验失败: %w", err)
 	}
 
@@ -136,6 +138,10 @@ func cmdServe(args []string) error {
 	dashHandler := dashboard.NewHandler(st, aud, nil)
 	fwSvc := firewall.NewService(st)
 	fwHandler := firewall.NewHandler(fwSvc, aud, nil)
+	dl := verify.NewDownloader(edPub)
+	dl.HTTPClient = &http.Client{Timeout: 5 * time.Minute}
+	appSvc := appstore.NewService(st, aud, dl)
+	appHandler := appstore.NewHandler(appSvc, nil)
 	apiSrv, err := api.NewServer(api.Options{
 		Store:     st,
 		Audit:     aud,
@@ -144,6 +150,7 @@ func cmdServe(args []string) error {
 		Commit:    Commit,
 		Dashboard: dashHandler,
 		Firewall:  fwHandler,
+		AppStore:  appHandler,
 		FirewallPortSync: func(ctx context.Context, newPort int) (bool, string, error) {
 			if !fwSvc.CheckNFTAvailable() {
 				return false, "当前系统未安装 nftables，未执行防火墙规则联动（请在真机确认新端口已放行）", nil

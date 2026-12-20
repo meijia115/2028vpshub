@@ -13,6 +13,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/core/audit"
 	"github.com/meijia115/2028vpshub/internal/core/config"
 	"github.com/meijia115/2028vpshub/internal/core/store"
+	"github.com/meijia115/2028vpshub/internal/modules/appstore"
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
 )
@@ -42,11 +43,13 @@ type Options struct {
 	Dashboard *dashboard.Handler
 	// Firewall 允许注入定制的防火墙 Handler（为空时自动创建默认实例）。
 	Firewall *firewall.Handler
+	// AppStore 允许注入定制的软件商城 Handler（为空时自动创建默认实例）。
+	AppStore *appstore.Handler
 	// FirewallPortSync 在修改面板端口前联动放行新端口；返回 (synced, notice, err)。
 	FirewallPortSync func(ctx context.Context, newPort int) (bool, string, error)
 }
 
-// Server 提供入口路径隔离、登录鉴权、2FA、人机验证、仪表盘、防火墙、设置与审计日志 API。
+// Server 提供入口路径隔离、登录鉴权、2FA、人机验证、仪表盘、软件商城、防火墙、设置与审计日志 API。
 type Server struct {
 	store            *store.Store
 	audit            *audit.Logger
@@ -57,6 +60,7 @@ type Server struct {
 	portChecker      func(host string, port int) error
 	dashboard        *dashboard.Handler
 	firewall         *firewall.Handler
+	appstore         *appstore.Handler
 	firewallPortSync func(ctx context.Context, newPort int) (bool, string, error)
 	mux              *http.ServeMux
 }
@@ -102,6 +106,12 @@ func NewServer(opts Options) (*Server, error) {
 	} else if fw.Identity == nil {
 		fw.Identity = identityFn
 	}
+	as := opts.AppStore
+	if as == nil {
+		as = appstore.NewHandler(appstore.NewService(opts.Store, aud, nil), identityFn)
+	} else if as.Identity == nil {
+		as.Identity = identityFn
+	}
 
 	s := &Server{
 		store:            opts.Store,
@@ -113,6 +123,7 @@ func NewServer(opts Options) (*Server, error) {
 		portChecker:      pc,
 		dashboard:        dash,
 		firewall:         fw,
+		appstore:         as,
 		firewallPortSync: opts.FirewallPortSync,
 		mux:              http.NewServeMux(),
 	}
@@ -157,6 +168,17 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/dashboard/swap", s.requireAuth(http.HandlerFunc(s.dashboard.HandleApplySwap)))
 	s.mux.Handle("GET /api/dashboard/services", s.requireAuth(http.HandlerFunc(s.dashboard.HandleListServices)))
 	s.mux.Handle("POST /api/dashboard/services/{id}/action", s.requireAuth(http.HandlerFunc(s.dashboard.HandleControlService)))
+
+	// 模块 2：软件商城（按需安装、验签下载、前置自检、日志、卸载、受控升级与自动回滚）
+	s.mux.Handle("GET /api/appstore/apps", s.requireAuth(http.HandlerFunc(s.appstore.HandleListApps)))
+	s.mux.Handle("GET /api/appstore/apps/{id}/precheck", s.requireAuth(http.HandlerFunc(s.appstore.HandlePrecheck)))
+	s.mux.Handle("POST /api/appstore/apps/{id}/install", s.requireAuth(http.HandlerFunc(s.appstore.HandleInstall)))
+	s.mux.Handle("GET /api/appstore/tasks/{id}", s.requireAuth(http.HandlerFunc(s.appstore.HandleGetTask)))
+	s.mux.Handle("POST /api/appstore/apps/{id}/action", s.requireAuth(http.HandlerFunc(s.appstore.HandleAction)))
+	s.mux.Handle("GET /api/appstore/apps/{id}/logs", s.requireAuth(http.HandlerFunc(s.appstore.HandleLogs)))
+	s.mux.Handle("POST /api/appstore/apps/{id}/uninstall", s.requireAuth(http.HandlerFunc(s.appstore.HandleUninstall)))
+	s.mux.Handle("POST /api/appstore/apps/{id}/check-upgrade", s.requireAuth(http.HandlerFunc(s.appstore.HandleCheckUpgrade)))
+	s.mux.Handle("POST /api/appstore/apps/{id}/upgrade", s.requireAuth(http.HandlerFunc(s.appstore.HandleUpgrade)))
 
 	// 模块 10.1：防火墙管理（nftables 独立表 + SSH/面板端口硬锁定）
 	s.mux.Handle("GET /api/firewall/rules", s.requireAuth(http.HandlerFunc(s.firewall.HandleList)))
