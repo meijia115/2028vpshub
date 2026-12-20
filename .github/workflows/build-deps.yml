@@ -32,7 +32,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
@@ -100,7 +100,7 @@ jobs:
           ./spc download \
             --with-php=8.3.38 \
             --for-extensions="${EXTS}" \
-            --with-libs="${LIBS}"
+            --for-libs="${LIBS}"
           ./spc build \
             --build-fpm \
             --build-cli \
@@ -221,7 +221,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
@@ -314,6 +314,7 @@ jobs:
         run: |
           set -euo pipefail
           ARIA2_BIN="aria2-out/aria2c"
+          sudo chown -R "$(id -u):$(id -g)" aria2-out
           chmod 0755 "${ARIA2_BIN}"
           VER_OUT="$("${ARIA2_BIN}" --version)"
           echo "${VER_OUT}"
