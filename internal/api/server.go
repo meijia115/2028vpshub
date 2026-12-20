@@ -18,6 +18,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
 	"github.com/meijia115/2028vpshub/internal/modules/drive"
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
+	"github.com/meijia115/2028vpshub/internal/modules/keepalive"
 	"github.com/meijia115/2028vpshub/internal/modules/notify"
 	"github.com/meijia115/2028vpshub/internal/modules/proxy"
 	"github.com/meijia115/2028vpshub/internal/modules/routing"
@@ -65,6 +66,8 @@ type Options struct {
 	Routing *routing.Handler
 	// Drive 允许注入定制的网盘与离线下载 Handler（为空时自动创建默认实例）。
 	Drive *drive.Handler
+	// Keepalive 允许注入定制的网站自动保活 Handler（为空时自动创建默认实例）。
+	Keepalive *keepalive.Handler
 	// OnLoginBruteforce 在同一 IP 触发防爆破锁定时异步触发告警（可选）。
 	OnLoginBruteforce func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int)
 	// FirewallPortSync 在修改面板端口前联动放行新端口；返回 (synced, notice, err)。
@@ -90,6 +93,7 @@ type Server struct {
 	notify            *notify.Handler
 	routing           *routing.Handler
 	drive             *drive.Handler
+	keepalive         *keepalive.Handler
 	onLoginBruteforce func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int)
 	firewallPortSync  func(ctx context.Context, newPort int) (bool, string, error)
 	mux               *http.ServeMux
@@ -184,6 +188,12 @@ func NewServer(opts Options) (*Server, error) {
 	} else if dh.Identity == nil {
 		dh.Identity = identityFn
 	}
+	kh := opts.Keepalive
+	if kh == nil {
+		kh = keepalive.NewHandler(keepalive.NewService(opts.Store, aud, nil), identityFn)
+	} else if kh.Identity == nil {
+		kh.Identity = identityFn
+	}
 
 	s := &Server{
 		store:             opts.Store,
@@ -203,6 +213,7 @@ func NewServer(opts Options) (*Server, error) {
 		notify:            nh,
 		routing:           rh,
 		drive:             dh,
+		keepalive:         kh,
 		onLoginBruteforce: opts.OnLoginBruteforce,
 		firewallPortSync:  opts.FirewallPortSync,
 		mux:               http.NewServeMux(),
@@ -326,6 +337,18 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/drive/aria2/test-rpc", s.requireAuth(http.HandlerFunc(s.drive.HandleAria2TestRPC)))
 	s.mux.Handle("POST /api/drive/aria2/sync-openlist", s.requireAuth(http.HandlerFunc(s.drive.HandleAria2SyncOpenList)))
 	s.mux.Handle("POST /api/drive/aria2/update-trackers", s.requireAuth(http.HandlerFunc(s.drive.HandleAria2UpdateTrackers)))
+
+	// 模块 8（M5.1）：网站自动保活（资源/Swap 硬拦截 + 独立隔离区 + 纯 Go CDP + 2Captcha + 重任务互斥锁）
+	s.mux.Handle("GET /api/keepalive/status", s.requireAuth(http.HandlerFunc(s.keepalive.HandleStatus)))
+	s.mux.Handle("PUT /api/keepalive/settings", s.requireAuth(http.HandlerFunc(s.keepalive.HandleSaveSettings)))
+	s.mux.Handle("POST /api/keepalive/captcha/test", s.requireAuth(http.HandlerFunc(s.keepalive.HandleTestCaptcha)))
+	s.mux.Handle("GET /api/keepalive/templates", s.requireAuth(http.HandlerFunc(s.keepalive.HandleListTemplates)))
+	s.mux.Handle("POST /api/keepalive/tasks", s.requireAuth(http.HandlerFunc(s.keepalive.HandleCreateTask)))
+	s.mux.Handle("PUT /api/keepalive/tasks/{id}", s.requireAuth(http.HandlerFunc(s.keepalive.HandleUpdateTask)))
+	s.mux.Handle("DELETE /api/keepalive/tasks/{id}", s.requireAuth(http.HandlerFunc(s.keepalive.HandleDeleteTask)))
+	s.mux.Handle("POST /api/keepalive/tasks/{id}/run", s.requireAuth(http.HandlerFunc(s.keepalive.HandleRunTask)))
+	s.mux.Handle("POST /api/keepalive/tasks/{id}/reset-profile", s.requireAuth(http.HandlerFunc(s.keepalive.HandleResetProfile)))
+	s.mux.Handle("GET /api/keepalive/tasks/{id}/runs", s.requireAuth(http.HandlerFunc(s.keepalive.HandleListRuns)))
 
 	// 模块 10.1：防火墙管理（nftables 独立表 + SSH/面板端口硬锁定）
 	s.mux.Handle("GET /api/firewall/rules", s.requireAuth(http.HandlerFunc(s.firewall.HandleList)))

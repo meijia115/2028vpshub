@@ -22,6 +22,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/api"
 	"github.com/meijia115/2028vpshub/internal/core/audit"
 	"github.com/meijia115/2028vpshub/internal/core/config"
+	"github.com/meijia115/2028vpshub/internal/core/heavylock"
 	"github.com/meijia115/2028vpshub/internal/core/store"
 	"github.com/meijia115/2028vpshub/internal/core/verify"
 	"github.com/meijia115/2028vpshub/internal/modules/appstore"
@@ -29,6 +30,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
 	"github.com/meijia115/2028vpshub/internal/modules/drive"
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
+	"github.com/meijia115/2028vpshub/internal/modules/keepalive"
 	"github.com/meijia115/2028vpshub/internal/modules/notify"
 	"github.com/meijia115/2028vpshub/internal/modules/proxy"
 	"github.com/meijia115/2028vpshub/internal/modules/routing"
@@ -187,6 +189,14 @@ func cmdServe(args []string) error {
 	notifySvc := notify.NewService(st, aud)
 	notifyHandler := notify.NewHandler(notifySvc, nil)
 
+	heavyLock := heavylock.New()
+	keepaliveSvc := keepalive.NewService(st, aud, heavyLock)
+	keepaliveSvc.AlertFn = notifySvc.SendAlert
+	keepaliveSvc.Aria2BusyFn = driveMgr.HasActiveDownloads
+	keepaliveSvc.Start()
+	defer keepaliveSvc.Stop()
+	keepaliveHandler := keepalive.NewHandler(keepaliveSvc, nil)
+
 	daeMgr := routing.NewDaeManager(st, aud, dl)
 	daeMgr.ProtectedPortsFn = func(ctx context.Context) firewall.ProtectedPorts {
 		return fwSvc.ProtectedPorts(ctx)
@@ -238,6 +248,7 @@ func cmdServe(args []string) error {
 		Notify:    notifyHandler,
 		Routing:   routingHandler,
 		Drive:     driveHandler,
+		Keepalive: keepaliveHandler,
 		OnLoginBruteforce: func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int) {
 			subj := "[VPS Hub 安全告警] 检测到面板登录爆破并已临时锁定"
 			body := fmt.Sprintf("来源 IP：%s\n尝试用户名：%s\n连续失败次数：%d 次\n临时锁定时长：%d 分钟\n触发时间：%s\n\n如非本人操作，建议检查入口路径与 2FA 设置。",

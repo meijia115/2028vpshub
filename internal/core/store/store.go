@@ -230,6 +230,43 @@ func (s *Store) migrate(ctx context.Context) error {
 			guard_action TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL
 		);`,
+		`CREATE TABLE IF NOT EXISTS keepalive_tasks (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			template_id TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 0,
+			schedule_mode TEXT NOT NULL DEFAULT 'daily',
+			schedule_days_json TEXT NOT NULL DEFAULT '[]',
+			window_start TEXT NOT NULL DEFAULT '08:00',
+			window_end TEXT NOT NULL DEFAULT '22:00',
+			credentials_json TEXT NOT NULL DEFAULT '{}',
+			steps_override_json TEXT NOT NULL DEFAULT '',
+			check_url_override TEXT NOT NULL DEFAULT '',
+			last_run_at TEXT NOT NULL DEFAULT '',
+			last_status TEXT NOT NULL DEFAULT '',
+			last_message TEXT NOT NULL DEFAULT '',
+			last_reused_session INTEGER NOT NULL DEFAULT 0,
+			next_run_at TEXT NOT NULL DEFAULT '',
+			defer_count INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS keepalive_runs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			task_id TEXT NOT NULL,
+			trigger_mode TEXT NOT NULL DEFAULT 'scheduled',
+			status TEXT NOT NULL,
+			started_at TEXT NOT NULL,
+			finished_at TEXT NOT NULL DEFAULT '',
+			duration_ms INTEGER NOT NULL DEFAULT 0,
+			reused_session INTEGER NOT NULL DEFAULT 0,
+			defer_count INTEGER NOT NULL DEFAULT 0,
+			cache_freed_bytes INTEGER NOT NULL DEFAULT 0,
+			alert_sent INTEGER NOT NULL DEFAULT 0,
+			summary TEXT NOT NULL DEFAULT '',
+			logs_text TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_keepalive_runs_task_id ON keepalive_runs(task_id, id DESC);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {

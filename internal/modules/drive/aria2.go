@@ -608,6 +608,58 @@ func (m *Manager) RevealAria2Secret(ctx context.Context, actor, clientIP string)
 	}, nil
 }
 
+// HasActiveDownloads 只读探测本机 Aria2 是否存在活跃下载任务（供 M5 网站保活与重任务错峰互斥锁联动）。
+// 若 Aria2 未安装、未配置密钥、未运行或连接超时，视为当前无活跃下载，绝不误拦保活任务。
+func (m *Manager) HasActiveDownloads(ctx context.Context) (bool, string) {
+	if m == nil {
+		return false, ""
+	}
+	cfg := m.loadAria2Config(ctx)
+	if strings.TrimSpace(cfg.RPCSecret) == "" {
+		return false, ""
+	}
+	rpcURL := fmt.Sprintf("http://127.0.0.1:%d/jsonrpc", cfg.RPCPort)
+	if strings.TrimSpace(m.Aria2RPCURL) != "" {
+		rpcURL = strings.TrimSpace(m.Aria2RPCURL)
+	}
+	reqBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      "vpshub-busy",
+		"method":  "aria2.getGlobalStat",
+		"params":  []string{"token:" + cfg.RPCSecret},
+	})
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost, rpcURL, bytes.NewReader(reqBody))
+	if err != nil {
+		return false, ""
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := m.openListClient().Do(req)
+	if err != nil {
+		return false, ""
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	var rpcResp struct {
+		Result struct {
+			NumActive string `json:"numActive"`
+		} `json:"result"`
+		Error *struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &rpcResp); err != nil || rpcResp.Error != nil {
+		return false, ""
+	}
+	active := strings.TrimSpace(rpcResp.Result.NumActive)
+	if active != "" && active != "0" {
+		return true, fmt.Sprintf("%s 个活跃下载任务", active)
+	}
+	return false, ""
+}
+
 // TestAria2RPC 调用 aria2.getVersion 检测本机 JSON-RPC 连通性。
 // 确认策略：磁盘空间低于阈值时允许执行以方便排障与换目录，但附带醒目低空间警告。
 func (m *Manager) TestAria2RPC(ctx context.Context) Aria2RPCTestResult {

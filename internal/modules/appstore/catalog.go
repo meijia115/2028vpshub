@@ -373,7 +373,7 @@ var Catalog = []AppSpec{
 		PrecheckType:  "chromium",
 		MinDiskMB:     1500,
 		RelatedModule: "网站自动保活",
-		NextPhaseHint: "自动保活任务管理将在 M5 开放",
+		NextPhaseHint: "已可前往「网站自动保活」配置定时保活任务",
 	},
 }
 
