@@ -49,6 +49,7 @@ const (
 	SettingCaptchaSecretKey    = "auth.captcha_secret_key"
 	SettingCaptchaTested       = "auth.captcha_tested"
 	SettingCaptchaEnabled      = "auth.captcha_enabled"
+	SettingOnboardingDismissed = "dashboard.onboarding_dismissed"
 )
 
 var (
@@ -75,6 +76,7 @@ type Settings struct {
 	CaptchaHasSecret    bool   `json:"captcha_has_secret"`
 	CaptchaTested       bool   `json:"captcha_tested"`
 	CaptchaEnabled      bool   `json:"captcha_enabled"`
+	OnboardingDismissed bool   `json:"onboarding_dismissed"`
 }
 
 // RuntimePaths 面板运行期文件目录规划。

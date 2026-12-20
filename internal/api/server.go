@@ -13,6 +13,8 @@ import (
 	"github.com/meijia115/2028vpshub/internal/core/audit"
 	"github.com/meijia115/2028vpshub/internal/core/config"
 	"github.com/meijia115/2028vpshub/internal/core/store"
+	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
+	"github.com/meijia115/2028vpshub/internal/modules/firewall"
 )
 
 const sessionCookieName = "vpshub_session"
@@ -36,18 +38,27 @@ type Options struct {
 	CaptchaVerifier CaptchaVerifier
 	// PortChecker 允许单元测试注入自定义端口占用检查函数。
 	PortChecker func(host string, port int) error
+	// Dashboard 允许注入定制的仪表盘 Handler（为空时自动创建默认实例）。
+	Dashboard *dashboard.Handler
+	// Firewall 允许注入定制的防火墙 Handler（为空时自动创建默认实例）。
+	Firewall *firewall.Handler
+	// FirewallPortSync 在修改面板端口前联动放行新端口；返回 (synced, notice, err)。
+	FirewallPortSync func(ctx context.Context, newPort int) (bool, string, error)
 }
 
-// Server 提供入口路径隔离、登录鉴权、2FA、人机验证、设置与审计日志 API。
+// Server 提供入口路径隔离、登录鉴权、2FA、人机验证、仪表盘、防火墙、设置与审计日志 API。
 type Server struct {
-	store           *store.Store
-	audit           *audit.Logger
-	webSubFS        fs.FS
-	version         string
-	commit          string
-	captchaVerifier CaptchaVerifier
-	portChecker     func(host string, port int) error
-	mux             *http.ServeMux
+	store            *store.Store
+	audit            *audit.Logger
+	webSubFS         fs.FS
+	version          string
+	commit           string
+	captchaVerifier  CaptchaVerifier
+	portChecker      func(host string, port int) error
+	dashboard        *dashboard.Handler
+	firewall         *firewall.Handler
+	firewallPortSync func(ctx context.Context, newPort int) (bool, string, error)
+	mux              *http.ServeMux
 }
 
 // NewServer 创建并装配全部 M1.1 HTTP 路由。
@@ -76,15 +87,34 @@ func NewServer(opts Options) (*Server, error) {
 		}
 	}
 
+	identityFn := func(r *http.Request) (string, string) {
+		return currentSession(r).Username, extractClientIP(r)
+	}
+	dash := opts.Dashboard
+	if dash == nil {
+		dash = dashboard.NewHandler(opts.Store, aud, identityFn)
+	} else if dash.Identity == nil {
+		dash.Identity = identityFn
+	}
+	fw := opts.Firewall
+	if fw == nil {
+		fw = firewall.NewHandler(firewall.NewService(opts.Store), aud, identityFn)
+	} else if fw.Identity == nil {
+		fw.Identity = identityFn
+	}
+
 	s := &Server{
-		store:           opts.Store,
-		audit:           aud,
-		webSubFS:        subFS,
-		version:         opts.Version,
-		commit:          opts.Commit,
-		captchaVerifier: cv,
-		portChecker:     pc,
-		mux:             http.NewServeMux(),
+		store:            opts.Store,
+		audit:            aud,
+		webSubFS:         subFS,
+		version:          opts.Version,
+		commit:           opts.Commit,
+		captchaVerifier:  cv,
+		portChecker:      pc,
+		dashboard:        dash,
+		firewall:         fw,
+		firewallPortSync: opts.FirewallPortSync,
+		mux:              http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -120,7 +150,20 @@ func (s *Server) registerRoutes() {
 	// 审计日志检索
 	s.mux.Handle("GET /api/audit", s.requireAuth(http.HandlerFunc(s.handleSearchAudit)))
 
-	// 极简占位静态前端（M1.2 再替换完整 UI）
+	// 模块 1：首页仪表盘（监控、引导条、BBR、Swap、底座核心服务）
+	s.mux.Handle("GET /api/dashboard/snapshot", s.requireAuth(http.HandlerFunc(s.dashboard.HandleSnapshot)))
+	s.mux.Handle("PUT /api/dashboard/onboarding", s.requireAuth(http.HandlerFunc(s.dashboard.HandleOnboarding)))
+	s.mux.Handle("POST /api/dashboard/bbr/enable", s.requireAuth(http.HandlerFunc(s.dashboard.HandleEnableBBR)))
+	s.mux.Handle("POST /api/dashboard/swap", s.requireAuth(http.HandlerFunc(s.dashboard.HandleApplySwap)))
+	s.mux.Handle("GET /api/dashboard/services", s.requireAuth(http.HandlerFunc(s.dashboard.HandleListServices)))
+	s.mux.Handle("POST /api/dashboard/services/{id}/action", s.requireAuth(http.HandlerFunc(s.dashboard.HandleControlService)))
+
+	// 模块 10.1：防火墙管理（nftables 独立表 + SSH/面板端口硬锁定）
+	s.mux.Handle("GET /api/firewall/rules", s.requireAuth(http.HandlerFunc(s.firewall.HandleList)))
+	s.mux.Handle("POST /api/firewall/rules", s.requireAuth(http.HandlerFunc(s.firewall.HandleAdd)))
+	s.mux.Handle("DELETE /api/firewall/rules/{id}", s.requireAuth(http.HandlerFunc(s.firewall.HandleDelete)))
+
+	// 原生零构建静态前端（全部内嵌进 embed.FS）
 	if s.webSubFS != nil {
 		fileServer := http.FileServer(http.FS(s.webSubFS))
 		s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -168,6 +211,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	setSecurityHeaders(w)
+
+	// 访问入口路径且缺少末尾斜杠时（如 /vpshub），302 补齐斜杠 /vpshub/，确保原生 ES 模块相对路径正常加载。
+	if reqPath == entry && r.Method == http.MethodGet {
+		http.Redirect(w, r, entry+"/", http.StatusFound)
+		return
+	}
 
 	// 规范化 stripped path 交给内部 mux 路由
 	trimmed := strings.TrimPrefix(reqPath, entry)

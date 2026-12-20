@@ -1,0 +1,263 @@
+import { apiGet, apiPost, setUnauthorizedHandler } from "./api.js";
+import { esc, toast } from "./ui.js";
+import { renderLoginPage } from "./pages/login.js";
+import { renderDashboardPage } from "./pages/dashboard.js";
+import { renderFirewallPage } from "./pages/firewall.js";
+import { renderSettingsPage } from "./pages/settings.js";
+
+const NAV_ENABLED = [
+  { id: "dashboard", label: "首页仪表盘", desc: "监控与优化", icon: "grid" },
+  { id: "firewall", label: "防火墙管理", desc: "端口防锁死", icon: "shield" },
+  { id: "settings", label: "面板管理与安全", desc: "账密/2FA/日志", icon: "lock" },
+];
+
+const NAV_PENDING = [
+  { label: "软件商城", phase: "M2" },
+  { label: "网站管理", phase: "M2" },
+  { label: "SSL 证书", phase: "M2" },
+  { label: "代理服务", phase: "M2/M3" },
+  { label: "分流与防超额", phase: "M3" },
+  { label: "邮件通知", phase: "M3" },
+  { label: "网盘与离线下载", phase: "M4" },
+  { label: "网站自动保活", phase: "M5" },
+  { label: "加密备份", phase: "M5" },
+];
+
+const ICONS = {
+  grid: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M1 2.75C1 1.784 1.784 1 2.75 1h3.5c.966 0 1.75.784 1.75 1.75v3.5A1.75 1.75 0 0 1 6.25 8h-3.5A1.75 1.75 0 0 1 1 6.25Zm8.5 0C9.5 1.784 10.284 1 11.25 1h2c.966 0 1.75.784 1.75 1.75v3.5A1.75 1.75 0 0 1 13.25 8h-2A1.75 1.75 0 0 1 9.5 6.25ZM1 11.25C1 10.284 1.784 9.5 2.75 9.5h3.5c.966 0 1.75.784 1.75 1.75v2A1.75 1.75 0 0 1 6.25 15h-3.5A1.75 1.75 0 0 1 1 13.25Zm8.5 0c0-.966.784-1.75 1.75-1.75h2c.966 0 1.75.784 1.75 1.75v2A1.75 1.75 0 0 1 13.25 15h-2a1.75 1.75 0 0 1-1.75-1.75Z"/></svg>`,
+  shield: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M7.467.133a1.748 1.748 0 0 1 1.066 0l5.25 1.68A1.75 1.75 0 0 1 15 3.48V7c0 1.566-.32 3.182-1.303 4.682-.983 1.498-2.585 2.813-5.032 3.855a1.697 1.697 0 0 1-1.33 0c-2.447-1.042-4.049-2.357-5.032-3.855C1.32 10.182 1 8.566 1 7V3.48a1.75 1.75 0 0 1 1.217-1.667Z"/></svg>`,
+  lock: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M4 4a4 4 0 0 1 8 0v2h.25c.966 0 1.75.784 1.75 1.75v5.5A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25v-5.5C2 6.784 2.784 6 3.75 6H4Zm8.25 3.5h-8.5a.25.25 0 0 0-.25.25v5.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25v-5.5a.25.25 0 0 0-.25-.25ZM10.5 6V4a2.5 2.5 0 1 0-5 0v2Z"/></svg>`,
+  dot: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="8" r="3" opacity="0.55"/></svg>`,
+};
+
+const state = {
+  authenticated: false,
+  username: "",
+  version: "dev",
+  authStatus: null,
+  currentPage: "dashboard",
+  cleanupPage: null,
+};
+
+function currentHashPage() {
+  const raw = window.location.hash.replace(/^#\/?/, "").trim();
+  if (NAV_ENABLED.some((n) => n.id === raw)) return raw;
+  return "dashboard";
+}
+
+function teardownCurrentPage() {
+  if (typeof state.cleanupPage === "function") {
+    try {
+      state.cleanupPage();
+    } catch {
+      // ignore cleanup error
+    }
+    state.cleanupPage = null;
+  }
+}
+
+async function boot() {
+  setUnauthorizedHandler(() => {
+    if (!state.authenticated) return;
+    state.authenticated = false;
+    teardownCurrentPage();
+    toast("登录已过期，请重新登录", "warn");
+    showLogin();
+  });
+
+  try {
+    const health = await apiGet("/api/health", { skipAuthRedirect: true });
+    if (health && health.version) state.version = health.version;
+  } catch {
+    // non-fatal
+  }
+
+  await refreshAuthAndRender();
+
+  window.addEventListener("hashchange", () => {
+    if (!state.authenticated) return;
+    const next = currentHashPage();
+    if (next !== state.currentPage) {
+      navigate(next);
+    }
+  });
+}
+
+async function refreshAuthAndRender() {
+  try {
+    const auth = await apiGet("/api/auth/status", { skipAuthRedirect: true });
+    state.authStatus = auth;
+    state.authenticated = Boolean(auth.authenticated);
+    state.username = auth.username || "";
+  } catch (err) {
+    const root = document.getElementById("app");
+    root.className = "app-booting";
+    root.innerHTML = `<div class="boot-box">无法连接面板接口：${esc(err.message)}</div>`;
+    return;
+  }
+
+  if (state.authenticated) {
+    state.currentPage = currentHashPage();
+    renderShell();
+    navigate(state.currentPage);
+  } else {
+    showLogin();
+  }
+}
+
+function showLogin() {
+  teardownCurrentPage();
+  const root = document.getElementById("app");
+  root.className = "";
+  renderLoginPage(root, state.authStatus || {}, async (loginRes) => {
+    state.authenticated = true;
+    state.username = loginRes.username || "";
+    state.currentPage = currentHashPage();
+    renderShell();
+    navigate(state.currentPage);
+    if (loginRes.used_recovery_code) {
+      toast("你使用了应急恢复码登录，建议立即检查 2FA 设置", "warn", 5500);
+    } else if (loginRes.login_via_domain) {
+      toast("已通过绑定域名登录成功，关闭原 IP 访问开关已解锁", "ok", 5000);
+    } else {
+      toast("欢迎回来，登录成功", "ok");
+    }
+  });
+}
+
+function renderShell() {
+  const root = document.getElementById("app");
+  root.className = "";
+  root.innerHTML = `
+    <div class="app-shell">
+      <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-head">
+          <div class="brand-logo">VH</div>
+          <div class="brand-meta">
+            <div class="brand-title">VPS Hub</div>
+            <div class="brand-ver">${esc(state.version)} · M1.2</div>
+          </div>
+        </div>
+
+        <div class="nav-group-label">当前已开放</div>
+        <nav class="nav-list" id="nav-enabled">
+          ${NAV_ENABLED.map(
+            (n) => `
+            <button type="button" class="nav-item" data-page="${esc(n.id)}">
+              <span class="nav-left">${ICONS[n.icon]}<span>${esc(n.label)}</span></span>
+            </button>`
+          ).join("")}
+        </nav>
+
+        <div class="nav-group-label">待后续阶段开放</div>
+        <nav class="nav-list" aria-label="未开放模块">
+          ${NAV_PENDING.map(
+            (p) => `
+            <button type="button" class="nav-item disabled" disabled title="待后续阶段开放（${esc(p.phase)}）">
+              <span class="nav-left">${ICONS.dot}<span>${esc(p.label)}</span></span>
+              <span class="nav-tag">${esc(p.phase)}</span>
+            </button>`
+          ).join("")}
+        </nav>
+
+        <div class="sidebar-foot">
+          <div class="user-row">
+            <span>管理员：<span class="user-name" id="sidebar-username">${esc(state.username)}</span></span>
+          </div>
+          <button type="button" class="btn btn-sm btn-block" id="btn-logout">退出登录</button>
+        </div>
+      </aside>
+
+      <div class="main-wrap">
+        <div class="mobile-bar">
+          <button type="button" class="btn btn-sm" id="btn-menu-toggle">☰ 菜单</button>
+          <span class="brand-title">VPS Hub</span>
+          <span class="brand-ver">${esc(state.version)}</span>
+        </div>
+        <main class="main-content" id="page-root"></main>
+      </div>
+    </div>
+  `;
+
+  const sidebar = document.getElementById("sidebar");
+  const backdrop = document.getElementById("sidebar-backdrop");
+  const closeDrawer = () => {
+    sidebar.classList.remove("open");
+    backdrop.classList.remove("open");
+  };
+
+  document.getElementById("btn-menu-toggle")?.addEventListener("click", () => {
+    sidebar.classList.toggle("open");
+    backdrop.classList.toggle("open");
+  });
+  backdrop?.addEventListener("click", closeDrawer);
+
+  document.querySelectorAll("#nav-enabled .nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.page;
+      closeDrawer();
+      if (target) navigate(target);
+    });
+  });
+
+  document.getElementById("btn-logout")?.addEventListener("click", async () => {
+    try {
+      await apiPost("/api/auth/logout", {}, { skipAuthRedirect: true });
+    } catch {
+      // ignore
+    }
+    state.authenticated = false;
+    teardownCurrentPage();
+    try {
+      state.authStatus = await apiGet("/api/auth/status", { skipAuthRedirect: true });
+    } catch {
+      // keep previous
+    }
+    showLogin();
+    toast("已安全退出登录", "info");
+  });
+}
+
+function navigate(pageId) {
+  if (!NAV_ENABLED.some((n) => n.id === pageId)) {
+    pageId = "dashboard";
+  }
+  teardownCurrentPage();
+  state.currentPage = pageId;
+  if (window.location.hash !== `#/${pageId}`) {
+    window.history.replaceState(null, "", `#/${pageId}`);
+  }
+  document.querySelectorAll("#nav-enabled .nav-item").forEach((el) => {
+    el.classList.toggle("active", el.dataset.page === pageId);
+  });
+
+  const container = document.getElementById("page-root");
+  if (!container) return;
+
+  if (pageId === "dashboard") {
+    state.cleanupPage = renderDashboardPage(container, { navigate });
+  } else if (pageId === "firewall") {
+    state.cleanupPage = renderFirewallPage(container);
+  } else if (pageId === "settings") {
+    state.cleanupPage = renderSettingsPage(container, {
+      onUsernameChanged: (name) => {
+        state.username = name;
+        const el = document.getElementById("sidebar-username");
+        if (el) el.textContent = name;
+      },
+      onForceRelogin: async () => {
+        state.authenticated = false;
+        teardownCurrentPage();
+        try {
+          state.authStatus = await apiGet("/api/auth/status", { skipAuthRedirect: true });
+        } catch {
+          // ignore
+        }
+        showLogin();
+      },
+    });
+  }
+}
+
+boot();

@@ -123,11 +123,17 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uri := BuildOTPAuthURI(totpIssuer, sess.Username, secret)
+	qrDataURL, err := GenerateQRDataURL(uri, 240)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "生成 2FA 二维码失败")
+		return
+	}
 	_ = s.audit.Log(r.Context(), sess.Username, extractClientIP(r), "security", "totp_setup_started", "已生成待验证的 TOTP 密钥（验证通过前尚未生效）")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"secret":      secret,
 		"otpauth_uri": uri,
+		"qr_data_url": qrDataURL,
 		"active":      false,
 	})
 }

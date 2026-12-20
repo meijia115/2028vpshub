@@ -24,6 +24,8 @@ import (
 	"github.com/meijia115/2028vpshub/internal/core/config"
 	"github.com/meijia115/2028vpshub/internal/core/store"
 	"github.com/meijia115/2028vpshub/internal/core/verify"
+	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
+	"github.com/meijia115/2028vpshub/internal/modules/firewall"
 )
 
 // Version 与 Commit 由 M0 .github/workflows/release-panel.yml 通过 -ldflags 注入。
@@ -129,12 +131,26 @@ func cmdServe(args []string) error {
 	}
 
 	aud := audit.New(st)
+	dashHandler := dashboard.NewHandler(st, aud, nil)
+	fwSvc := firewall.NewService(st)
+	fwHandler := firewall.NewHandler(fwSvc, aud, nil)
 	apiSrv, err := api.NewServer(api.Options{
-		Store:   st,
-		Audit:   aud,
-		WebFS:   vpshub.WebFS,
-		Version: Version,
-		Commit:  Commit,
+		Store:     st,
+		Audit:     aud,
+		WebFS:     vpshub.WebFS,
+		Version:   Version,
+		Commit:    Commit,
+		Dashboard: dashHandler,
+		Firewall:  fwHandler,
+		FirewallPortSync: func(ctx context.Context, newPort int) (bool, string, error) {
+			if !fwSvc.CheckNFTAvailable() {
+				return false, "当前系统未安装 nftables，未执行防火墙规则联动（请在真机确认新端口已放行）", nil
+			}
+			if err := fwSvc.SyncPanelPort(ctx, newPort); err != nil {
+				return false, "", err
+			}
+			return true, fmt.Sprintf("已先在 nftables 放行新端口 %d", newPort), nil
+		},
 	})
 	if err != nil {
 		return err

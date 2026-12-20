@@ -155,6 +155,15 @@ func (s *Store) migrate(ctx context.Context) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_logs_module ON audit_logs(module);`,
+		`CREATE TABLE IF NOT EXISTS firewall_rules (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			protocol TEXT NOT NULL,
+			port_spec TEXT NOT NULL,
+			action TEXT NOT NULL DEFAULT 'accept',
+			comment TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			UNIQUE(protocol, port_spec, action)
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -344,6 +353,9 @@ func (s *Store) EnsureDefaults(ctx context.Context, def Defaults) (initialized b
 	if err := ensure(config.SettingCaptchaEnabled, "false"); err != nil {
 		return false, "", err
 	}
+	if err := ensure(config.SettingOnboardingDismissed, "false"); err != nil {
+		return false, "", err
+	}
 
 	_, hasPw, err := s.GetSetting(ctx, config.SettingAdminPasswordHash)
 	if err != nil {
@@ -452,6 +464,7 @@ func (s *Store) LoadSettings(ctx context.Context) (config.Settings, error) {
 		CaptchaHasSecret:    strings.TrimSpace(m[config.SettingCaptchaSecretKey]) != "",
 		CaptchaTested:       getBool(config.SettingCaptchaTested),
 		CaptchaEnabled:      getBool(config.SettingCaptchaEnabled),
+		OnboardingDismissed: getBool(config.SettingOnboardingDismissed),
 	}, nil
 }
 

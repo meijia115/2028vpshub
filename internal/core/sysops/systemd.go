@@ -72,16 +72,42 @@ func ValidateUnitName(unit string) (string, error) {
 	return u, nil
 }
 
+// Runner 抽象命令执行函数，便于单元测试在无 systemd 环境下验证白名单与解析逻辑。
+type Runner func(ctx context.Context, name string, args ...string) ([]byte, error)
+
+func defaultRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
+// ValidateControlAction 校验受允许的 systemctl 操作（严格白名单）。
+func ValidateControlAction(action string) (string, error) {
+	a := strings.ToLower(strings.TrimSpace(action))
+	switch a {
+	case "start", "stop", "restart", "reload":
+		return a, nil
+	default:
+		return "", fmt.Errorf("不支持的服务操作 %q，仅允许 start / stop / restart / reload", action)
+	}
+}
+
 // QueryUnitStatus 通过 systemctl show 查询服务状态。
 func QueryUnitStatus(ctx context.Context, unit string) (UnitStatus, error) {
+	return QueryUnitStatusWithRunner(ctx, unit, defaultRunner)
+}
+
+// QueryUnitStatusWithRunner 使用指定执行器查询服务状态。
+func QueryUnitStatusWithRunner(ctx context.Context, unit string, run Runner) (UnitStatus, error) {
 	name, err := ValidateUnitName(unit)
 	if err != nil {
 		return UnitStatus{}, err
 	}
+	if run == nil {
+		run = defaultRunner
+	}
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(
+	out, err := run(
 		cctx,
 		"systemctl",
 		"show",
@@ -89,7 +115,6 @@ func QueryUnitStatus(ctx context.Context, unit string) (UnitStatus, error) {
 		"--no-pager",
 		"--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,ActiveEnterTimestamp,Description",
 	)
-	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			return UnitStatus{Unit: name, LoadState: "unavailable"}, fmt.Errorf("系统未安装 systemctl，无法查询 %s", name)
@@ -97,6 +122,37 @@ func QueryUnitStatus(ctx context.Context, unit string) (UnitStatus, error) {
 		return UnitStatus{Unit: name}, fmt.Errorf("查询服务 %s 状态失败: %w (%s)", name, err, strings.TrimSpace(string(out)))
 	}
 	return ParseSystemctlShow(name, string(out)), nil
+}
+
+// ControlUnit 通过 systemctl 执行受白名单约束的服务控制动作。
+func ControlUnit(ctx context.Context, unit, action string) error {
+	return ControlUnitWithRunner(ctx, unit, action, defaultRunner)
+}
+
+// ControlUnitWithRunner 使用指定执行器执行服务控制动作。
+func ControlUnitWithRunner(ctx context.Context, unit, action string, run Runner) error {
+	name, err := ValidateUnitName(unit)
+	if err != nil {
+		return err
+	}
+	act, err := ValidateControlAction(action)
+	if err != nil {
+		return err
+	}
+	if run == nil {
+		run = defaultRunner
+	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	out, err := run(cctx, "systemctl", act, name)
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return fmt.Errorf("系统未安装 systemctl，无法对 %s 执行 %s", name, act)
+		}
+		return fmt.Errorf("对服务 %s 执行 %s 失败: %w (%s)", name, act, err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // ParseSystemctlShow 解析 `systemctl show --property=...` 输出。

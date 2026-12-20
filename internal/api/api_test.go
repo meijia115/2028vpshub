@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -331,5 +332,52 @@ func TestDomainUnlockGateAndAuditAPI(t *testing.T) {
 	}
 	if int(decodeMap(t, rec)["total"].(float64)) < 2 {
 		t.Fatalf("expected >=2 settings audit records, got %s", rec.Body.String())
+	}
+}
+
+func TestTOTPQRCodeTrailingSlashAndFirewallSync(t *testing.T) {
+	srv, _ := newTestServer(t, &fakeCaptcha{pass: true})
+
+	// 1. 访问缺少末尾斜杠的入口路径应 302 重定向到带斜杠版本
+	req := httptest.NewRequest(http.MethodGet, "/secret-entry", nil)
+	req.Host = "127.0.0.1:18443"
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/secret-entry/" {
+		t.Fatalf("expected 302 redirect to /secret-entry/, got %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 2. 登录并检查 /api/security/totp/setup 返回离线 PNG Data URL
+	rec = doJSON(t, srv, http.MethodPost, "/secret-entry/api/auth/login", "", "", map[string]any{
+		"username": "admin",
+		"password": "InitPass123!",
+	})
+	tok := decodeMap(t, rec)["token"].(string)
+
+	rec = doJSON(t, srv, http.MethodPost, "/secret-entry/api/security/totp/setup", "", tok, map[string]any{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("totp setup failed: %d %s", rec.Code, rec.Body.String())
+	}
+	qrMap := decodeMap(t, rec)
+	qrURL, _ := qrMap["qr_data_url"].(string)
+	if !strings.HasPrefix(qrURL, "data:image/png;base64,") {
+		t.Fatalf("expected qr_data_url PNG data URI, got %q", qrURL[:min(40, len(qrURL))])
+	}
+
+	// 3. 验证修改面板端口前会先触发 FirewallPortSync
+	syncedPort := 0
+	srv.firewallPortSync = func(ctx context.Context, newPort int) (bool, string, error) {
+		syncedPort = newPort
+		return true, "ok", nil
+	}
+	rec = doJSON(t, srv, http.MethodPut, "/secret-entry/api/settings/endpoint", "", tok, map[string]any{
+		"port":       29443,
+		"entry_path": "/secret-entry",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update endpoint failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if syncedPort != 29443 {
+		t.Fatalf("expected FirewallPortSync called with 29443, got %d", syncedPort)
 	}
 }

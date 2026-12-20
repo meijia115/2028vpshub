@@ -198,6 +198,17 @@ func (s *Server) handleUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "端口和入口路径均未发生变化")
 		return
 	}
+	firewallSynced := false
+	firewallNotice := ""
+	if req.Port != 0 && req.Port != cur.Port && s.firewallPortSync != nil {
+		synced, notice, err := s.firewallPortSync(r.Context(), req.Port)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("联动防火墙放行新端口 %d 失败，已取消修改：%v", req.Port, err))
+			return
+		}
+		firewallSynced = synced
+		firewallNotice = notice
+	}
 	if err := s.store.SetSettings(r.Context(), updates); err != nil {
 		writeError(w, http.StatusInternalServerError, "保存新入口配置失败")
 		return
@@ -207,8 +218,13 @@ func (s *Server) handleUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 		host = "<服务器IP>"
 	}
 	newURL := fmt.Sprintf("https://%s:%d%s", host, targetPort, targetPath)
-	_ = s.audit.Log(r.Context(), sess.Username, extractClientIP(r), "settings", "endpoint_updated",
-		fmt.Sprintf("面板入口已变更为 port=%d, path=%s", targetPort, targetPath))
+	detail := fmt.Sprintf("面板入口已变更为 port=%d, path=%s", targetPort, targetPath)
+	if firewallSynced {
+		detail += "（已联动 nftables 放行新端口）"
+	} else if firewallNotice != "" {
+		detail += "（" + firewallNotice + "）"
+	}
+	_ = s.audit.Log(r.Context(), sess.Username, extractClientIP(r), "settings", "endpoint_updated", detail)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
 		"port":              targetPort,
@@ -216,6 +232,8 @@ func (s *Server) handleUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 		"new_url":           newURL,
 		"countdown_seconds": 5,
 		"restart_required":  targetPort != cur.Port,
+		"firewall_synced":   firewallSynced,
+		"firewall_notice":   firewallNotice,
 	})
 }
 
