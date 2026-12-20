@@ -1,0 +1,185 @@
+name: Release Panel & Sync Alwaysdata
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '面板发布版本号（例如 v0.1.0；留空时取 Git Tag）'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: '仅构建、静态验身并校验清单容量（不发布 Release / 不上传 Alwaysdata）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-panel
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check M1 panel source readiness and resolve version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version || '' }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "go.mod" ] || [ ! -d "cmd/vpshub" ] || [ ! -f "scripts/install.sh" ]; then
+            echo "::notice::检测到 M1 面板源码（go.mod / cmd/vpshub）或 scripts/install.sh 尚未就绪，安全跳过发布。"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          VERSION="${INPUT_VERSION}"
+          if [ -z "${VERSION}" ] && [ "${REF_TYPE}" = "tag" ]; then
+            VERSION="${REF_NAME}"
+          fi
+          if [ -z "${VERSION}" ]; then
+            echo "::error::请通过打 v* 标签或手动填写 inputs.version 指定发布版本号（例如 v0.1.0）。"
+            exit 1
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "准备构建并发布面板版本：${VERSION}"
+
+      - name: Set up Go
+        if: steps.meta.outputs.ready == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Python
+        if: steps.meta.outputs.ready == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check verification toolchain
+        if: steps.meta.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          openssl version
+          readelf --version | head -n 1
+          file --version | head -n 1
+          command -v ldd >/dev/null && echo "ldd: available"
+
+      - name: Cross-compile static panel binaries (amd64 & arm64)
+        if: steps.meta.outputs.ready == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/panel
+          LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT}"
+          for arch in amd64 arm64; do
+            echo "编译 vpshub-linux-${arch}（CGO_ENABLED=0）..."
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
+              go build -trimpath -ldflags "${LDFLAGS}" \
+              -o "dist/panel/vpshub-linux-${arch}" \
+              ./cmd/vpshub
+            chmod 0755 "dist/panel/vpshub-linux-${arch}"
+          done
+          ls -lh dist/panel/vpshub-linux-*
+
+      - name: Verify static binaries and generate panel-manifest.json
+        if: steps.meta.outputs.ready == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/build_panel_manifest.py \
+            --panel-dir dist/panel \
+            --install-script scripts/install.sh \
+            --version "${VERSION}" \
+            --release-tag "${VERSION}" \
+            --source-commit "${COMMIT}"
+
+      - name: Sign panel-manifest.json with Ed25519
+        if: steps.meta.outputs.ready == 'true' && !inputs.dry_run
+        env:
+          ED25519_PRIVATE_KEY: ${{ secrets.ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ED25519_PRIVATE_KEY:-}" ]; then
+            echo "::error::缺少必需的 GitHub Secret: ED25519_PRIVATE_KEY"
+            exit 1
+          fi
+          python3 scripts/ci/ed25519_tool.py sign \
+            --input dist/panel/panel-manifest.json \
+            --output dist/panel/panel-manifest.sig \
+            --private-key-env ED25519_PRIVATE_KEY
+
+      - name: Self-verify signature with repository public key
+        if: steps.meta.outputs.ready == 'true' && !inputs.dry_run
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/ed25519_tool.py verify \
+            --input dist/panel/panel-manifest.json \
+            --sig dist/panel/panel-manifest.sig \
+            --public-key-file keys/ed25519_public.key
+
+      - name: Validate local panel bundle & 100 MiB capacity guard
+        if: steps.meta.outputs.ready == 'true' && !inputs.dry_run
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/sync_alwaysdata_panel.py \
+            --panel-dir dist/panel \
+            --install-script scripts/install.sh \
+            --max-mb 100 \
+            --dry-run
+
+      - name: Publish panel release to GitHub Releases
+        if: steps.meta.outputs.ready == 'true' && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${VERSION}" >/dev/null 2>&1; then
+            gh release create "${VERSION}" \
+              --title "VPS Hub Panel ${VERSION}" \
+              --notes "由 release-panel.yml 自动编译（CGO_ENABLED=0）、静态验身并完成 Ed25519 签名。"
+          fi
+
+          # 与 Alwaysdata 保持同一份文件与哈希
+          gh release upload "${VERSION}" \
+            dist/panel/vpshub-linux-amd64 \
+            dist/panel/vpshub-linux-arm64 \
+            scripts/install.sh \
+            dist/panel/panel-manifest.json \
+            dist/panel/panel-manifest.sig \
+            --clobber
+
+      - name: Sync install.sh and /panel/ atomically to Alwaysdata via FTPS
+        if: steps.meta.outputs.ready == 'true' && !inputs.dry_run
+        env:
+          ALWAYSDATA_FTP_HOST: ${{ secrets.ALWAYSDATA_FTP_HOST }}
+          ALWAYSDATA_FTP_USER: ${{ secrets.ALWAYSDATA_FTP_USER }}
+          ALWAYSDATA_FTP_PASS: ${{ secrets.ALWAYSDATA_FTP_PASS }}
+          ALWAYSDATA_FTP_ROOT: ${{ secrets.ALWAYSDATA_FTP_ROOT }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/sync_alwaysdata_panel.py \
+            --panel-dir dist/panel \
+            --install-script scripts/install.sh \
+            --max-mb 100

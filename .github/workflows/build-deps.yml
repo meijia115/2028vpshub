@@ -9,7 +9,7 @@ on:
         default: 'deps-latest'
         type: string
       dry_run:
-        description: '仅核对 8 款官方包 Tag 与资产名（不下载/不签名/不发布）'
+        description: '仅核对 8 款官方包 Tag 与资产名（跳过耗时编译、不签名/不发布）'
         required: false
         default: false
         type: boolean
@@ -23,15 +23,392 @@ concurrency:
 
 jobs:
   # =========================================================================
-  # [M0.3 预留扩展点] 后续在此处插入自编译并行 Job：
-  #   - build-php:   使用 crazywhalecc/static-php-cli 3.0.1 静态编译 PHP 8.3.38
-  #                  （含 libwebp,libjpeg,libpng,freetype + exif 验收）
-  #   - build-aria2: 从 aria2-1.37.0.tar.gz 静态编译 Aria2 1.37.0 (amd64/arm64)
-  # 并在下方 build-and-publish 的 needs 中加入 [build-php, build-aria2]，
-  # 通过 --extra-manifest 将自编译产物的清单合入 deps-manifest.json 一并签名发布。
+  # M0.3 原生双架构静态编译 Job 1：PHP 8.3.38 (FPM + CLI)
+  # 使用 crazywhalecc/static-php-cli (spc 3.0.1)，不加 --with-upx-pack，
+  # 编译后原生验身 readelf/ldd + exif/WebP/JPEG/pdo_sqlite/opcache 全 true。
   # =========================================================================
+  build-php:
+    if: ${{ !inputs.dry_run }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            spc_arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            spc_arch: aarch64
 
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache static-php-cli downloads
+        uses: actions/cache@v4
+        with:
+          path: php-build/downloads
+          key: spc-3.0.1-php-8.3.38-${{ matrix.arch }}-v1
+          restore-keys: |
+            spc-3.0.1-php-8.3.38-${{ matrix.arch }}-
+
+      - name: Download static-php-cli (spc 3.0.1)
+        env:
+          SPC_ARCH: ${{ matrix.spc_arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p php-build
+          cd php-build
+          ARCHIVE="spc-linux-${SPC_ARCH}.tar.gz"
+          DOWNLOADED=false
+          for tag in "3.0.1" "v3.0.1"; do
+            URL="https://github.com/crazywhalecc/static-php-cli/releases/download/${tag}/${ARCHIVE}"
+            echo "尝试下载 spc 3.0.1：${URL}"
+            if curl -fsSL --retry 3 --retry-delay 5 -o "${ARCHIVE}" "${URL}"; then
+              DOWNLOADED=true
+              break
+            fi
+          done
+          if [ "${DOWNLOADED}" != "true" ]; then
+            echo "::error::未能下载 ${ARCHIVE}（已尝试 tag 3.0.1 与 v3.0.1）"
+            exit 1
+          fi
+          tar -xzf "${ARCHIVE}"
+          rm -f "${ARCHIVE}"
+          chmod +x spc
+          ./spc --version
+
+      - name: Run spc doctor --auto-fix
+        working-directory: php-build
+        run: |
+          set -euo pipefail
+          ./spc doctor --auto-fix
+
+      - name: Download sources and build PHP 8.3.38 (FPM + CLI, no UPX)
+        working-directory: php-build
+        run: |
+          set -euo pipefail
+          EXTS="bcmath,ctype,curl,dom,exif,fileinfo,filter,gd,iconv,intl,libxml,mbregex,mbstring,opcache,openssl,pdo,pdo_sqlite,phar,posix,session,simplexml,sockets,sqlite3,tokenizer,xml,xmlreader,xmlwriter,zip,zlib"
+          LIBS="libwebp,libjpeg,libpng,freetype"
+          ./spc download \
+            --with-php=8.3.38 \
+            --for-extensions="${EXTS}" \
+            --with-libs="${LIBS}"
+          ./spc build \
+            --build-fpm \
+            --build-cli \
+            --with-libs="${LIBS}" \
+            "${EXTS}"
+          ls -lh buildroot/bin/php buildroot/bin/php-fpm
+
+      - name: Verify PHP runtime extensions and static linking
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          PHP_BIN="php-build/buildroot/bin/php"
+          FPM_BIN="php-build/buildroot/bin/php-fpm"
+          chmod 0755 "${PHP_BIN}" "${FPM_BIN}"
+
+          # 1. 版本与原生扩展硬验收（全 true 才放行）
+          "${PHP_BIN}" -v
+          "${FPM_BIN}" -v
+          "${PHP_BIN}" -r '
+            $gd = function_exists("gd_info") ? gd_info() : [];
+            $checks = [
+              "php_version_8.3.38" => version_compare(PHP_VERSION, "8.3.38", "=="),
+              "exif"               => extension_loaded("exif"),
+              "gd_webp"            => (bool)($gd["WebP Support"] ?? false),
+              "gd_jpeg"            => (bool)($gd["JPEG Support"] ?? false),
+              "pdo_sqlite"         => extension_loaded("pdo_sqlite"),
+              "sqlite3"            => extension_loaded("sqlite3"),
+              "intl"               => extension_loaded("intl"),
+              "opcache"            => extension_loaded("Zend OPcache") || extension_loaded("opcache"),
+            ];
+            $failed = [];
+            foreach ($checks as $name => $ok) {
+              echo sprintf("%-20s => %s\n", $name, $ok ? "true" : "false");
+              if (!$ok) $failed[] = $name;
+            }
+            if ($failed) {
+              fwrite(STDERR, "PHP 验收失败，未通过项: " . implode(", ", $failed) . "\n");
+              exit(1);
+            }
+          '
+
+          # 2. readelf + ldd 纯静态零依赖验身（CLI 与 FPM 均须通过）
+          python3 - "${PHP_BIN}" "${FPM_BIN}" "${ARCH}" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts/ci")
+          from build_deps import verify_binary_static
+
+          php_bin, fpm_bin, arch = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+          for target in (php_bin, fpm_bin):
+              res = verify_binary_static(target, arch, allow_ldd=True)
+              print(f"静态验身通过 [{res['method']}]：{target.name} ({res['file_info']})")
+          PY
+
+      - name: Package PHP archive and generate per-arch manifest
+        env:
+          ARCH: ${{ matrix.arch }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'deps-latest' }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="dist/extra-out"
+          PKG_NAME="php-8.3.38-linux-${ARCH}.tar.gz"
+          mkdir -p "${OUT_DIR}" stage-php
+          cp php-build/buildroot/bin/php stage-php/php
+          cp php-build/buildroot/bin/php-fpm stage-php/php-fpm
+          chmod 0755 stage-php/php stage-php/php-fpm
+          tar -C stage-php -czf "${OUT_DIR}/${PKG_NAME}" php php-fpm
+          ls -lh "${OUT_DIR}/${PKG_NAME}"
+
+          python3 - "${OUT_DIR}/${PKG_NAME}" "${OUT_DIR}/php-${ARCH}.json" "${ARCH}" "${RELEASE_TAG}" <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts/ci")
+          from build_deps import sha256_file
+
+          archive, out_json, arch, release_tag = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+          pkg_name = archive.name
+          entry = {
+              "id": "php",
+              "name": "PHP 8.3 FPM",
+              "version": "8.3.38",
+              "repo": "php/php-src",
+              "pinned": False,
+              "flavor": "spc-musl-static",
+              "assets": [
+                  {
+                      "arch": arch,
+                      "filename": pkg_name,
+                      "upstream_asset": "static-php-cli-3.0.1/php-8.3.38",
+                      "sha256": sha256_file(archive),
+                      "size_bytes": archive.stat().st_size,
+                      "static_verified": True,
+                      "verify_method": "ldd+readelf",
+                      "alwaysdata_path": f"deps/{pkg_name}",
+                      "github_path": f"releases/download/{release_tag}/{pkg_name}",
+                  }
+              ],
+          }
+          out_json.write_text(json.dumps(entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print(f"已生成单架构清单：{out_json}")
+          PY
+
+      - name: Upload PHP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: extra-php-${{ matrix.arch }}
+          path: dist/extra-out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # =========================================================================
+  # M0.3 原生双架构静态编译 Job 2：Aria2 1.37.0
+  # 固定在对应架构的 alpine:3.21 容器内使用 musl 静态库编译，规避 glibc 链接坑。
+  # =========================================================================
+  build-aria2:
+    if: ${{ !inputs.dry_run }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build static Aria2 1.37.0 in alpine:3.21 container
+        run: |
+          set -euo pipefail
+          mkdir -p aria2-out
+          docker run --rm \
+            -v "${PWD}/aria2-out:/out" \
+            alpine:3.21 sh -eux -c '
+              apk add --no-cache \
+                build-base \
+                ca-certificates \
+                curl \
+                expat-dev \
+                expat-static \
+                gzip \
+                openssl-dev \
+                openssl-libs-static \
+                pkgconf \
+                sqlite-dev \
+                sqlite-static \
+                tar \
+                zlib-dev \
+                zlib-static
+
+              # 优先使用 Alpine 3.21 仓库的 c-ares 静态包；若缺失则源码补编静态 libcares.a
+              if apk add --no-cache c-ares-dev c-ares-static; then
+                echo "已安装 Alpine 仓库 c-ares-static"
+              else
+                echo "Alpine 仓库缺少 c-ares-static，从源码静态编译 c-ares"
+                mkdir -p /tmp/cares-src
+                curl -fsSL --retry 3 --retry-delay 5 \
+                  -o /tmp/cares.tar.gz \
+                  "https://github.com/c-ares/c-ares/releases/download/v1.34.4/c-ares-1.34.4.tar.gz"
+                tar -xzf /tmp/cares.tar.gz -C /tmp/cares-src --strip-components=1
+                cd /tmp/cares-src
+                ./configure --prefix=/usr --enable-static --disable-shared --disable-tests
+                make -j"$(nproc)"
+                make install
+              fi
+
+              mkdir -p /tmp/aria2-src
+              curl -fsSL --retry 3 --retry-delay 5 \
+                -o /tmp/aria2-1.37.0.tar.gz \
+                "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.gz"
+              tar -xzf /tmp/aria2-1.37.0.tar.gz -C /tmp/aria2-src --strip-components=1
+
+              cd /tmp/aria2-src
+              export ARIA2_STATIC=yes
+              export LDFLAGS="-static"
+              ./configure \
+                --disable-shared \
+                --enable-static \
+                --prefix=/usr/local \
+                --with-openssl \
+                --without-gnutls \
+                --without-libgcrypt \
+                --without-libnettle \
+                --without-libgmp \
+                --without-libxml2 \
+                --with-libexpat \
+                --with-sqlite3 \
+                --with-libcares \
+                --with-libz \
+                --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt
+              make -j"$(nproc)"
+              strip src/aria2c
+              cp src/aria2c /out/aria2c
+              chmod 0755 /out/aria2c
+            '
+          ls -lh aria2-out/aria2c
+
+      - name: Verify Aria2 features and static linking on native runner
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          ARIA2_BIN="aria2-out/aria2c"
+          chmod 0755 "${ARIA2_BIN}"
+          VER_OUT="$("${ARIA2_BIN}" --version)"
+          echo "${VER_OUT}"
+
+          # 1. 校验版本号与关键特性（HTTPS/SSL、BitTorrent、SQLite3、Async DNS）
+          python3 - "${ARIA2_BIN}" "${ARCH}" "${VER_OUT}" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts/ci")
+          from build_deps import verify_binary_static
+
+          bin_path = Path(sys.argv[1])
+          arch = sys.argv[2]
+          ver_out = sys.argv[3]
+          low = ver_out.lower()
+
+          checks = {
+              "version_1.37.0": "aria2 version 1.37.0" in low,
+              "https": "https" in low,
+              "ssl_openssl": "openssl" in low,
+              "bittorrent": "bittorrent" in low,
+              "sqlite3": "sqlite3" in low or "firefox3 cookie" in low,
+              "async_dns": "async dns" in low,
+          }
+          failed = [k for k, ok in checks.items() if not ok]
+          for k, ok in checks.items():
+              print(f"{k:18s} => {'true' if ok else 'false'}")
+          if failed:
+              raise SystemExit(f"Aria2 特性验收失败，缺失项：{failed}")
+
+          res = verify_binary_static(bin_path, arch, allow_ldd=True)
+          print(f"静态验身通过 [{res['method']}]：{bin_path.name} ({res['file_info']})")
+          PY
+
+      - name: Package Aria2 archive and generate per-arch manifest
+        env:
+          ARCH: ${{ matrix.arch }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'deps-latest' }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="dist/extra-out"
+          PKG_NAME="aria2-1.37.0-linux-${ARCH}.tar.gz"
+          mkdir -p "${OUT_DIR}" stage-aria2
+          cp aria2-out/aria2c stage-aria2/aria2c
+          chmod 0755 stage-aria2/aria2c
+          tar -C stage-aria2 -czf "${OUT_DIR}/${PKG_NAME}" aria2c
+          ls -lh "${OUT_DIR}/${PKG_NAME}"
+
+          python3 - "${OUT_DIR}/${PKG_NAME}" "${OUT_DIR}/aria2-${ARCH}.json" "${ARCH}" "${RELEASE_TAG}" <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts/ci")
+          from build_deps import sha256_file
+
+          archive, out_json, arch, release_tag = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+          pkg_name = archive.name
+          entry = {
+              "id": "aria2",
+              "name": "Aria2",
+              "version": "release-1.37.0",
+              "repo": "aria2/aria2",
+              "pinned": False,
+              "flavor": "alpine-musl-static",
+              "assets": [
+                  {
+                      "arch": arch,
+                      "filename": pkg_name,
+                      "upstream_asset": "aria2-1.37.0.tar.gz",
+                      "sha256": sha256_file(archive),
+                      "size_bytes": archive.stat().st_size,
+                      "static_verified": True,
+                      "verify_method": "ldd+readelf",
+                      "alwaysdata_path": f"deps/{pkg_name}",
+                      "github_path": f"releases/download/{release_tag}/{pkg_name}",
+                  }
+              ],
+          }
+          out_json.write_text(json.dumps(entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print(f"已生成单架构清单：{out_json}")
+          PY
+
+      - name: Upload Aria2 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: extra-aria2-${{ matrix.arch }}
+          path: dist/extra-out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # =========================================================================
+  # 汇总采集 8 款官方包 + 合并 PHP/Aria2 共 10 款全量包，统一签名与双源发布
+  # =========================================================================
   build-and-publish:
+    needs: [build-php, build-aria2]
+    if: ${{ !cancelled() && ((inputs.dry_run == true) || (needs.build-php.result == 'success' && needs.build-aria2.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -52,6 +429,34 @@ jobs:
           file --version | head -n 1
           command -v ldd >/dev/null && echo "ldd: available"
 
+      - name: Download PHP and Aria2 artifacts into dist/deps
+        if: ${{ !inputs.dry_run }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: extra-*
+          path: dist/deps/incoming
+          merge-multiple: true
+
+      - name: Place self-built archives in dist/deps and merge extra manifests
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/deps dist/deps/extra
+          # 将 4 个 .tar.gz 精准移动到 dist/deps/（与 sync_alwaysdata_deps.py 和 gh release upload 同一目录）
+          mv dist/deps/incoming/*.tar.gz dist/deps/
+          ls -lh dist/deps/php-8.3.38-linux-amd64.tar.gz \
+                 dist/deps/php-8.3.38-linux-arm64.tar.gz \
+                 dist/deps/aria2-1.37.0-linux-amd64.tar.gz \
+                 dist/deps/aria2-1.37.0-linux-arm64.tar.gz
+
+          # 将 4 份单架构 JSON 合并为 php.json + aria2.json，并核对磁盘文件 SHA-256 与双架构齐全
+          python3 scripts/ci/merge_extra_manifests.py \
+            --input-dir dist/deps/incoming \
+            --output-dir dist/deps/extra \
+            --deps-dir dist/deps \
+            --expected-pkg php:amd64,arm64 \
+            --expected-pkg aria2:amd64,arm64
+
       - name: Fetch, verify static binaries and build manifest
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -60,7 +465,6 @@ jobs:
         run: |
           set -euo pipefail
           ARGS=(--output-dir dist/deps --release-tag "$RELEASE_TAG" --source-commit "$GITHUB_SHA")
-          # [M0.3 预留] 若存在扩展清单文件（如 PHP / Aria2），自动传入 --extra-manifest
           if [ -d dist/deps/extra ]; then
             for mf in dist/deps/extra/*.json; do
               [ -f "$mf" ] && ARGS+=(--extra-manifest "$mf")
@@ -70,6 +474,36 @@ jobs:
             ARGS+=(--dry-run)
           fi
           python3 scripts/ci/build_deps.py "${ARGS[@]}"
+
+      - name: Verify all 10 packages and 4 self-built archives are indexed
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          deps_dir = Path("dist/deps")
+          m = json.loads((deps_dir / "deps-manifest.json").read_text(encoding="utf-8"))
+          pkgs = {p["id"]: p for p in m["packages"]}
+          assert len(pkgs) == 10, f"预期 10 款软件，实际 {len(pkgs)}：{sorted(pkgs)}"
+
+          expected_files = [
+              "php-8.3.38-linux-amd64.tar.gz",
+              "php-8.3.38-linux-arm64.tar.gz",
+              "aria2-1.37.0-linux-amd64.tar.gz",
+              "aria2-1.37.0-linux-arm64.tar.gz",
+          ]
+          indexed_files = {
+              a["filename"]
+              for p in m["packages"]
+              for a in p["assets"]
+          }
+          for name in expected_files:
+              assert name in indexed_files, f"deps-manifest.json 缺少索引：{name}"
+              assert (deps_dir / name).is_file(), f"dist/deps/ 缺少文件：{name}"
+          print("全量 10 款软件包与 4 个自编译产物已全部就位并完成清单索引。")
+          PY
 
       - name: Sign deps-manifest.json with Ed25519
         if: ${{ !inputs.dry_run }}
@@ -111,15 +545,14 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag || 'deps-latest' }}
         run: |
           set -euo pipefail
-          # 仅创建或更新固定滚动 Release（不含草稿/预发布）
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" \
               --title "VPS Hub Dependencies (${RELEASE_TAG})" \
-              --notes "由 build-deps.yml 自动采集、静态验身并完成 Ed25519 签名。" \
+              --notes "由 build-deps.yml 自动采集/静态编译、验身并完成 Ed25519 签名。" \
               --latest=false
           fi
 
-          # 先上传全部软件包，再上传清单与签名
+          # 先上传全部软件包（含 PHP/Aria2 共 10 款），再上传清单与签名
           FILES=()
           while IFS= read -r name; do
             FILES+=("dist/deps/${name}")
