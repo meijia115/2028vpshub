@@ -29,7 +29,7 @@ export function renderCertsPage(container, { navigate } = {}) {
     <div class="page-header">
       <div>
         <h1>SSL 证书管理</h1>
-        <p class="page-desc">由 acme.sh 统一申请、安装到独立目录（/etc/ssl/vpshub/）并自动续签，Caddy 绝不参与证书申请。默认采用 Let's Encrypt 与 ec-256 椭圆曲线证书。</p>
+        <p class="page-desc">由 acme.sh 统一申请、安装到独立目录（/etc/ssl/vpshub/）并自动续签，Caddy 绝不参与证书申请。默认采用 Let's Encrypt 与 ec-384 椭圆曲线证书。</p>
       </div>
       <div class="header-actions">
         <button type="button" class="btn btn-sm" id="cert-refresh">↻ 刷新状态</button>
@@ -118,7 +118,7 @@ export function renderCertsPage(container, { navigate } = {}) {
           <div class="card-head">
             <div>
               <h2>已托管证书</h2>
-              <p>所有证书均使用 ec-256 申请并强制带 --ecc 安装到独立目录，避免引用 ~/.acme.sh/。</p>
+              <p>所有证书均使用 ec-384 申请并强制带 --ecc 安装到独立目录，避免引用 ~/.acme.sh/。</p>
             </div>
           </div>
           <div class="empty-box">还没有任何 SSL 证书。点击右上角「+ 申请新证书」即可为你的域名快速签发。</div>
@@ -163,7 +163,7 @@ export function renderCertsPage(container, { navigate } = {}) {
                       </td>
                       <td>
                         <span class="badge">${esc(methodText)}</span>
-                        <div class="td-muted" style="font-size:11.5px;margin-top:2px">${esc(c.key_type || "ec-256")} · ${esc(x.issuer || "Let's Encrypt")}</div>
+                        <div class="td-muted" style="font-size:11.5px;margin-top:2px">${esc(c.key_type || "ec-384")} · ${esc(x.issuer || "Let's Encrypt")}</div>
                       </td>
                       <td>${statusBadge(c)}</td>
                       <td class="td-muted" style="white-space:nowrap">${x.not_after ? esc(formatTime(x.not_after)) : "-"}</td>
@@ -399,7 +399,7 @@ export function renderCertsPage(container, { navigate } = {}) {
     let debounceTimer = null;
 
     const box = openModal({
-      title: "申请新的 SSL 证书（Let's Encrypt · ec-256）",
+      title: "申请新的 SSL 证书（Let's Encrypt · ec-384）",
       closeOnBackdrop: false,
       bodyHTML: `
         <div class="field">

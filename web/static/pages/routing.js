@@ -67,6 +67,7 @@ export function renderRoutingPage(container, { navigate } = {}) {
     const counts = listMeta.group_counts || {};
     const customList = Array.isArray(daeSnap.custom_cidrs) ? daeSnap.custom_cidrs : [];
     const coreProcs = Array.isArray(daeSnap.core_processes) ? daeSnap.core_processes : [];
+    const directTCPPorts = Array.isArray(daeSnap.direct_tcp_ports) ? daeSnap.direct_tcp_ports : [80, 443];
 
     const hyDesc = hy.configured
       ? hy.port_hopping
@@ -152,8 +153,9 @@ export function renderRoutingPage(container, { navigate } = {}) {
 
           <div class="alert" style="margin-bottom:14px;font-size:12.5px">
             <div><strong>自动防环路白名单（只读联动）：</strong></div>
-            <div class="td-muted" style="margin-top:4px">• 核心进程直连：<span class="mono">${esc(coreProcs.join(", "))}</span> → <span class="mono">must_direct</span></div>
-            <div class="td-muted">• Hysteria 2 联动：<span class="mono">${esc(hyDesc)}</span></div>
+            <div class="td-muted" style="margin-top:4px">• 系统/管理进程直连：<span class="mono">${esc(coreProcs.join(", "))}</span> → <span class="mono">must_direct</span>（不含 Xray / Hysteria 2，使代理访问 CDN 的出站流量正常命中 <span class="mono">cdn_out</span>）</div>
+            <div class="td-muted">• 入站 TCP 源端口防环路：<span class="mono">l4proto(tcp) &amp;&amp; sport(${esc(directTCPPorts.join(", "))})</span> → <span class="mono">must_direct</span>（80 / 443 / 面板端口 / SSH）</div>
+            <div class="td-muted">• Hysteria 2 UDP 联动：<span class="mono">${esc(hyDesc)}</span></div>
             <div class="td-muted">• 私有/保留/回环/组播：显式标准 CIDR 直连，<strong>无外部 geoip.dat 依赖</strong>；DNS <span class="mono">dport(53) → must_direct</span>；其余流量 <span class="mono">fallback: direct</span>。</div>
           </div>
 

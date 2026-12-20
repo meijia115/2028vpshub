@@ -45,6 +45,7 @@ func TestRenderDaeConfigNoGeoipAndHysteriaLinkage(t *testing.T) {
 			HopStart:    20000,
 			HopEnd:      50000,
 		},
+		[]int{18443, 2222, 443, 22, 2222, 80},
 		[]string{"cloudflare", "fastly", "custom"},
 	)
 	if err != nil {
@@ -55,8 +56,18 @@ func TestRenderDaeConfigNoGeoipAndHysteriaLinkage(t *testing.T) {
 	if strings.Contains(cfg, "geoip:private") {
 		t.Fatalf("config.dae must NOT contain geoip:private:\n%s", cfg)
 	}
+	// 不得把 xray / hysteria 写进 pname -> must_direct，避免代理转发的 CDN 出站无法命中 cdn_out
+	for _, line := range strings.Split(cfg, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "pname(") {
+			if strings.Contains(trim, "xray") || strings.Contains(trim, "hysteria") {
+				t.Fatalf("pname rule must NOT contain xray or hysteria: %s", trim)
+			}
+		}
+	}
 	mustContain := []string{
-		"pname(NetworkManager, systemd-resolved, xray, caddy, hysteria, vpshub) -> must_direct",
+		"pname(NetworkManager, systemd-resolved, caddy, vpshub) -> must_direct",
+		"l4proto(tcp) && sport(22, 80, 443, 2222, 18443) -> must_direct",
 		"l4proto(udp) && sport(4433, 20000-50000) -> must_direct",
 		"dip(10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, '::1/128', 'fc00::/7', 'fe80::/10') -> direct",
 		"dip(224.0.0.0/3, 'ff00::/8') -> direct",
@@ -80,7 +91,7 @@ func TestRenderDaeConfigNoGeoipAndHysteriaLinkage(t *testing.T) {
 		"socks5://a:b@host:1080\nbad",
 		"ftp://host:21",
 	} {
-		if _, err := RenderDaeConfig(bad, "info", HysteriaPortInfo{}, nil); err == nil {
+		if _, err := RenderDaeConfig(bad, "info", HysteriaPortInfo{}, nil, nil); err == nil {
 			t.Errorf("expected error for malicious/unsupported node link %q", bad)
 		}
 	}

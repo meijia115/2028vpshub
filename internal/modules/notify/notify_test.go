@@ -189,7 +189,9 @@ func TestSendMailSTARTTLSOrderAndAttachment(t *testing.T) {
 	err := SendMail(context.Background(), cfg, "测试告警：保活失败", "中文正文测试", []Attachment{
 		{Filename: "fail.png", ContentType: "image/png", Data: attPayload},
 	}, SendOptions{
-		TLSConfig: &tls.Config{RootCAs: pool, ServerName: "127.0.0.1"},
+		TLSConfig:   &tls.Config{RootCAs: pool, ServerName: "127.0.0.1"},
+		Event:       EventKeepaliveFailed,
+		TriggeredAt: time.Date(2026, 12, 20, 21, 0, 0, 0, time.UTC),
 	})
 	if err != nil {
 		t.Fatalf("SendMail STARTTLS failed: %v", err)
@@ -216,8 +218,61 @@ func TestSendMailSTARTTLSOrderAndAttachment(t *testing.T) {
 		t.Fatalf("expected STARTTLS before AUTH, commands=%v", rec.commands)
 	}
 	wantB64 := base64.StdEncoding.EncodeToString(attPayload)
-	if !strings.Contains(rec.data, "multipart/mixed") || !strings.Contains(rec.data, wantB64) {
-		t.Fatalf("expected MIME multipart/mixed with attachment base64 payload")
+	if !strings.Contains(rec.data, "multipart/mixed") || !strings.Contains(rec.data, "multipart/alternative") || !strings.Contains(rec.data, "text/html; charset=UTF-8") || !strings.Contains(rec.data, "text/plain; charset=UTF-8") || !strings.Contains(rec.data, wantB64) {
+		t.Fatalf("expected MIME multipart/mixed wrapping multipart/alternative (text+html) with attachment base64 payload")
+	}
+}
+
+func TestHTMLCardThemesAndXSSEscape(t *testing.T) {
+	ts := time.Date(2026, 12, 20, 21, 10, 0, 0, time.UTC)
+	cases := []struct {
+		event     string
+		subject   string
+		wantColor string
+	}{
+		{"test_mail", "[VPS Hub] SMTP 测试邮件", "#16a34a"},
+		{EventBackupSuccess, "[VPS Hub] 备份成功", "#16a34a"},
+		{EventTrafficWarning, "[VPS Hub 流量预警] 80%", "#d97706"},
+		{EventCertRenewFailed, "[VPS Hub] SSL 证书续签异常", "#d97706"},
+		{EventKeepaliveFailed, "[VPS Hub] 网站保活失败", "#dc2626"},
+		{EventBackupFailed, "[VPS Hub] 备份失败", "#dc2626"},
+		{EventServiceCrashed, "[VPS Hub] 服务崩溃", "#dc2626"},
+		{EventLoginBruteforce, "[VPS Hub] 登录爆破锁定", "#dc2626"},
+	}
+
+	for _, tc := range cases {
+		htmlOut := RenderHTMLEmail(tc.event, tc.subject, "第一行 <script>alert(1)</script>\n第二行 & OK", ts)
+		if !strings.Contains(htmlOut, tc.wantColor) {
+			t.Errorf("event %s expected color %s", tc.event, tc.wantColor)
+		}
+		if !strings.Contains(htmlOut, "max-width:600px") || !strings.Contains(htmlOut, "VPS Hub") {
+			t.Errorf("event %s missing responsive layout or footer", tc.event)
+		}
+		if strings.Contains(htmlOut, "<script>") {
+			t.Errorf("event %s failed XSS escape!", tc.event)
+		}
+		if !strings.Contains(htmlOut, "&lt;script&gt;alert(1)&lt;/script&gt;<br />第二行 &amp; OK") {
+			t.Errorf("event %s expected escaped HTML and <br /> newline", tc.event)
+		}
+	}
+
+	// 无附件时应为纯 multipart/alternative（含 text/plain + text/html）
+	msg, err := BuildMIMEMessageWithOptions(SMTPConfig{
+		From: "bot@example.com",
+		To:   "ops@example.com",
+	}, []string{"ops@example.com"}, "流量预警", "正文", nil, SendOptions{
+		Event:       EventTrafficWarning,
+		TriggeredAt: ts,
+	})
+	if err != nil {
+		t.Fatalf("BuildMIMEMessageWithOptions failed: %v", err)
+	}
+	raw := string(msg)
+	if !strings.Contains(raw, "Content-Type: multipart/alternative;") || strings.Contains(raw, "multipart/mixed") {
+		t.Fatalf("expected multipart/alternative without multipart/mixed when no attachments")
+	}
+	if !strings.Contains(raw, "text/plain; charset=UTF-8") || !strings.Contains(raw, "text/html; charset=UTF-8") {
+		t.Fatalf("expected both text/plain and text/html parts")
 	}
 }
 

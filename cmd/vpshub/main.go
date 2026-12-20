@@ -183,6 +183,9 @@ func cmdServe(args []string) error {
 	notifyHandler := notify.NewHandler(notifySvc, nil)
 
 	daeMgr := routing.NewDaeManager(st, aud, dl)
+	daeMgr.ProtectedPortsFn = func(ctx context.Context) firewall.ProtectedPorts {
+		return fwSvc.ProtectedPorts(ctx)
+	}
 	daeMgr.HysteriaInfoFn = func(ctx context.Context) routing.HysteriaPortInfo {
 		snap, err := hyMgr.Snapshot(ctx)
 		if err != nil || !snap.Configured || snap.Config == nil {

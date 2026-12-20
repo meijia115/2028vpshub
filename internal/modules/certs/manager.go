@@ -22,7 +22,7 @@ const (
 	DefaultAcmeScript  = "/root/.acme.sh/acme.sh"
 	DefaultAcmeWebroot = "/var/www/_acme"
 	DefaultCertDir     = "/etc/ssl/vpshub"
-	DefaultKeyLength   = "ec-256"
+	DefaultKeyLength   = "ec-384"
 	DefaultReloadCmd   = `/bin/sh -c 'chmod 644 /etc/ssl/vpshub/*.fullchain.pem 2>/dev/null || true; if getent group ssl-cert >/dev/null 2>&1; then chgrp ssl-cert /etc/ssl/vpshub/*.key.pem 2>/dev/null || true; fi; chmod 640 /etc/ssl/vpshub/*.key.pem 2>/dev/null || true; systemctl reload caddy 2>/dev/null || true; systemctl is-active --quiet xray && systemctl restart xray 2>/dev/null || true; systemctl is-active --quiet hysteria-server && systemctl restart hysteria-server 2>/dev/null || true'`
 )
 
@@ -424,7 +424,7 @@ func (m *Manager) GetCertificateLog(ctx context.Context, id int64) (string, stri
 	return rec.Domain, rec.LastLog, nil
 }
 
-// Issue 使用 acme.sh 申请 ec-256 证书，并以 --ecc 安装至 /etc/ssl/vpshub/。
+// Issue 使用 acme.sh 申请 ec-384 证书，并以 --ecc 安装至 /etc/ssl/vpshub/。
 func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error) {
 	installed, _ := m.IsAcmeInstalled()
 	if !installed {
@@ -506,7 +506,7 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 		return CertView{}, fmt.Errorf("设置 acme.sh 默认 CA 为 Let's Encrypt 失败: %v（输出：%s）", caRes.Err, tailString(caRes.Output, 300))
 	}
 
-	// 2. 执行证书签发（强制 ec-256）。
+	// 2. 执行证书签发（强制 ec-384，适配 acme.sh 3.1.8+）。
 	issueArgs := []string{"--issue"}
 	if method == MethodWebroot {
 		for _, d := range issueDomains {

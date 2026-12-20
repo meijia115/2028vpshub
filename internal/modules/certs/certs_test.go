@@ -174,7 +174,7 @@ func TestWebrootIssueAndInstallECC(t *testing.T) {
 		if strings.Contains(line, "--set-default-ca --server letsencrypt") {
 			sawCA = true
 		}
-		if strings.Contains(line, "--issue -d blog.example.com -w "+mgr.WebrootDir+" --keylength ec-256") {
+		if strings.Contains(line, "--issue -d blog.example.com -w "+mgr.WebrootDir+" --keylength ec-384") {
 			sawIssue = true
 		}
 		if strings.Contains(line, "--install-cert -d blog.example.com --ecc") && strings.Contains(line, "--reloadcmd") {

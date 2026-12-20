@@ -20,6 +20,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/core/store"
 	"github.com/meijia115/2028vpshub/internal/core/verify"
 	"github.com/meijia115/2028vpshub/internal/modules/appstore"
+	"github.com/meijia115/2028vpshub/internal/modules/firewall"
 )
 
 // CmdRunner 抽象系统命令执行，便于免 root 单元测试。
@@ -58,6 +59,7 @@ type DaeSnapshot struct {
 	Meta              DaeMeta                `json:"meta"`
 	Hysteria          HysteriaPortInfo       `json:"hysteria"`
 	CoreProcesses     []string               `json:"core_processes"`
+	DirectTCPPorts    []int                  `json:"direct_tcp_ports"`
 	PreferredSource   string                 `json:"preferred_source"`
 	CDNListMeta       CDNListMeta            `json:"cdn_list_meta"`
 	CustomCIDRs       []string               `json:"custom_cidrs"`
@@ -98,6 +100,7 @@ type DaeManager struct {
 	UnitName         string
 	HostProbe        appstore.HostProbe
 	HysteriaInfoFn   func(ctx context.Context) HysteriaPortInfo
+	ProtectedPortsFn func(ctx context.Context) firewall.ProtectedPorts
 	Run              CmdRunner
 	ServiceActiveFn  func() (bool, string)
 	DialTimeoutFn    func(network, address string, timeout time.Duration) (net.Conn, error)
@@ -199,6 +202,26 @@ func (m *DaeManager) hysteriaInfo(ctx context.Context) HysteriaPortInfo {
 		return m.HysteriaInfoFn(ctx)
 	}
 	return HysteriaPortInfo{}
+}
+
+func (m *DaeManager) directTCPPorts(ctx context.Context) []int {
+	var pp firewall.ProtectedPorts
+	if m.ProtectedPortsFn != nil {
+		pp = m.ProtectedPortsFn(ctx)
+	} else {
+		pp.SSHPorts = firewall.DetectSSHPorts(firewall.DefaultSSHDConfig, firewall.DefaultSSHDConfigDir)
+		if m.Store != nil {
+			if s, err := m.Store.LoadSettings(ctx); err == nil {
+				pp.PanelPort = s.Port
+			}
+		}
+	}
+	extra := make([]int, 0, 1+len(pp.SSHPorts))
+	if pp.PanelPort > 0 {
+		extra = append(extra, pp.PanelPort)
+	}
+	extra = append(extra, pp.SSHPorts...)
+	return NormalizeDirectTCPPorts(extra...)
 }
 
 func (m *DaeManager) loadMeta(ctx context.Context) DaeMeta {
@@ -320,6 +343,7 @@ func (m *DaeManager) Snapshot(ctx context.Context) (DaeSnapshot, error) {
 		Meta:            meta,
 		Hysteria:        hy,
 		CoreProcesses:   CoreDirectProcesses,
+		DirectTCPPorts:  m.directTCPPorts(ctx),
 		PreferredSource: prefSrc,
 		CDNListMeta:     listMeta,
 		CustomCIDRs:     customCIDRs,
@@ -411,7 +435,7 @@ func (m *DaeManager) SaveAndApply(ctx context.Context, req SaveDaeRequest) (DaeS
 	}
 
 	hy := m.hysteriaInfo(ctx)
-	cfgText, err := RenderDaeConfig(nodeLink, req.LogLevel, hy, activeTags)
+	cfgText, err := RenderDaeConfig(nodeLink, req.LogLevel, hy, m.directTCPPorts(ctx), activeTags)
 	if err != nil {
 		return DaeSnapshot{}, err
 	}
@@ -634,7 +658,7 @@ func (m *DaeManager) applyCDNDatAndConfigLocked(ctx context.Context, official ma
 	}
 
 	hy := m.hysteriaInfo(ctx)
-	cfgText, err := RenderDaeConfig(meta.NodeLink, meta.LogLevel, hy, activeTags)
+	cfgText, err := RenderDaeConfig(meta.NodeLink, meta.LogLevel, hy, m.directTCPPorts(ctx), activeTags)
 	if err != nil {
 		restoreDat()
 		return nil, err

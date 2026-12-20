@@ -185,8 +185,11 @@ func (s *Service) SendTest(ctx context.Context, overrideTo, actor, clientIP stri
 	}
 
 	subject := "[VPS Hub] SMTP 测试邮件"
+	now := time.Now()
 	body := fmt.Sprintf("您好，这是一封来自 VPS Hub 面板的测试邮件。\n\nSMTP 服务器：%s:%d（%s）\n发送时间：%s\n\n收到本邮件说明邮件告警通道已正常工作。",
-		cfg.Host, cfg.Port, strings.ToUpper(cfg.Encryption), time.Now().Format("2006-01-02 15:04:05 MST"))
+		cfg.Host, cfg.Port, strings.ToUpper(cfg.Encryption), now.Format("2006-01-02 15:04:05 MST"))
+	opts.Event = "test_mail"
+	opts.TriggeredAt = now
 
 	if err := s.sender()(ctx, cfg, subject, body, nil, opts); err != nil {
 		s.audit(ctx, actor, clientIP, "test_failed", "测试邮件发送失败："+err.Error())
@@ -217,7 +220,10 @@ func (s *Service) SendAlert(ctx context.Context, event, subject, body string, at
 	if strings.TrimSpace(subject) == "" {
 		subject = "[VPS Hub] 系统告警"
 	}
-	if err := s.sender()(ctx, cfg, subject, body, attachments, SendOptions{}); err != nil {
+	if err := s.sender()(ctx, cfg, subject, body, attachments, SendOptions{
+		Event:       event,
+		TriggeredAt: time.Now(),
+	}); err != nil {
 		s.audit(ctx, "system", "", "alert_failed", fmt.Sprintf("事件 %s 告警邮件发送失败：%s", event, err.Error()))
 		return err
 	}

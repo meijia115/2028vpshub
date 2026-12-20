@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -56,14 +57,34 @@ var (
 	privateCIDRBlockRe = regexp.MustCompile(`(?s)<!--\s*([A-Z]+):START\s*-->(.*?)<!--\s*([A-Z]+):END\s*-->`)
 )
 
-// CoreDirectProcesses 为必须直连放行的本机核心进程列表（防环路）。
+// CoreDirectProcesses 为必须直连放行的系统与管理进程列表。
+// 注意：故意不包含 xray 与 hysteria，使代理转发访问 CDN 的出站流量可命中 cdn_out；
+// 服务端入站回包防环路改由 TCP/UDP sport(...) -> must_direct 精准保障。
 var CoreDirectProcesses = []string{
 	"NetworkManager",
 	"systemd-resolved",
-	"xray",
 	"caddy",
-	"hysteria",
 	"vpshub",
+}
+
+// NormalizeDirectTCPPorts 生成去重升序排列的服务端 TCP 源端口防环路放行列表。
+// 固定包含 80、443，并合并当前面板端口与 SSH 端口列表。
+func NormalizeDirectTCPPorts(extra ...int) []int {
+	seen := map[int]bool{
+		80:  true,
+		443: true,
+	}
+	for _, p := range extra {
+		if p >= 1 && p <= 65535 {
+			seen[p] = true
+		}
+	}
+	out := make([]int, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	sort.Ints(out)
+	return out
 }
 
 // HysteriaPortInfo 描述从 Hysteria 2 模块动态读取的 UDP 监听与跳跃端口信息。
@@ -244,8 +265,9 @@ func parseAnyPort(v any) int {
 // 红线要求：
 //   - 严禁依赖外部 geoip.dat（不写 geoip:private），直接展开为标准私有/保留 CIDR，仅依赖 cdn.dat 即可零依赖启动。
 //   - 仅引用 cdn.dat 中实际存在且非空的分组标签，避免 dae validate 因缺失分组报错。
-//   - 放行本机核心进程、Hysteria 2 UDP 主端口与跳跃段、回环/私有/组播、dport(53)，其余全部 fallback: direct。
-func RenderDaeConfig(nodeLink string, logLevel string, hy HysteriaPortInfo, activeDatTags []string) (string, error) {
+//   - pname 仅放行系统与管理进程（NetworkManager/systemd-resolved/caddy/vpshub），不放行 xray/hysteria，
+//     使代理转发访问 CDN 的出站流量可命中 cdn_out；服务端回包防环路通过 TCP/UDP sport(...) -> must_direct 精准保障。
+func RenderDaeConfig(nodeLink string, logLevel string, hy HysteriaPortInfo, directTCPPorts []int, activeDatTags []string) (string, error) {
 	parsed, err := ParseNodeLink(nodeLink)
 	if err != nil {
 		return "", err
@@ -281,8 +303,14 @@ func RenderDaeConfig(nodeLink string, logLevel string, hy HysteriaPortInfo, acti
 	b.WriteString("}\n\n")
 
 	b.WriteString("routing {\n")
-	b.WriteString("  # 1. 放行本机核心进程与 UDP 服务端源端口（防止 Hysteria 2 回包死循环）\n")
+	b.WriteString("  # 1. 放行系统/管理进程与入站服务端源端口（放行 Xray/Hysteria 2 出站走前置节点，同时防回包死循环）\n")
 	fmt.Fprintf(&b, "  pname(%s) -> must_direct\n", strings.Join(CoreDirectProcesses, ", "))
+	tcpPorts := NormalizeDirectTCPPorts(directTCPPorts...)
+	tcpParts := make([]string, 0, len(tcpPorts))
+	for _, p := range tcpPorts {
+		tcpParts = append(tcpParts, strconv.Itoa(p))
+	}
+	fmt.Fprintf(&b, "  l4proto(tcp) && sport(%s) -> must_direct\n", strings.Join(tcpParts, ", "))
 	if hyRule := formatHysteriaDirectRule(hy); hyRule != "" {
 		fmt.Fprintf(&b, "  %s\n", hyRule)
 	}
