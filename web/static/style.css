@@ -1055,3 +1055,127 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     grid-template-columns: 1fr;
   }
 }
+
+/* M2.3 Proxy (Xray) */
+.px-section {
+  margin-bottom: 14px;
+}
+.px-links-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+.px-link-card {
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+}
+.px-link-meta {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.px-link-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 156px;
+  gap: 12px;
+  align-items: start;
+}
+.px-link-text {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.55;
+  word-break: break-all;
+  color: var(--accent);
+}
+.px-qr-box {
+  background: #ffffff;
+  color: #24292f;
+  border-radius: var(--radius-sm);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+}
+.px-qr-box img {
+  width: 140px;
+  height: 140px;
+  display: block;
+}
+.px-qr-empty {
+  background: var(--bg);
+  color: var(--text-muted);
+  border: 1px dashed var(--border);
+  min-height: 156px;
+  justify-content: center;
+  text-align: center;
+}
+.px-collapse {
+  padding: 0;
+  overflow: hidden;
+}
+.px-collapse > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 14px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--text);
+  user-select: none;
+}
+.px-collapse > summary::-webkit-details-marker {
+  display: none;
+}
+.px-collapse[open] > summary {
+  border-bottom: 1px solid var(--border);
+  background: rgba(88, 166, 255, 0.05);
+}
+.px-collapse-body {
+  padding: 16px 18px;
+}
+.px-clients-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.px-client-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) auto auto;
+  gap: 8px;
+  align-items: center;
+}
+.px-limit-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.px-raw-editor {
+  width: 100%;
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--bg-inset);
+}
+.px-pending-card {
+  opacity: 0.68;
+  border-style: dashed;
+}
+@media (max-width: 780px) {
+  .px-link-row,
+  .px-client-row,
+  .px-limit-row {
+    grid-template-columns: 1fr;
+  }
+}

@@ -5,6 +5,7 @@ import { renderDashboardPage } from "./pages/dashboard.js";
 import { renderAppstorePage } from "./pages/appstore.js";
 import { renderSitesPage } from "./pages/sites.js";
 import { renderCertsPage } from "./pages/certs.js";
+import { renderProxyPage } from "./pages/proxy.js";
 import { renderFirewallPage } from "./pages/firewall.js";
 import { renderSettingsPage } from "./pages/settings.js";
 
@@ -13,12 +14,12 @@ const NAV_ENABLED = [
   { id: "appstore", label: "软件商城", desc: "按需安装管理", icon: "store" },
   { id: "sites", label: "网站管理", desc: "Caddy/PHP/反代", icon: "globe" },
   { id: "certs", label: "SSL 证书", desc: "acme.sh 自动续签", icon: "cert" },
+  { id: "proxy", label: "代理服务", desc: "Xray 443 自偷", icon: "bolt" },
   { id: "firewall", label: "防火墙管理", desc: "端口防锁死", icon: "shield" },
   { id: "settings", label: "面板管理与安全", desc: "账密/2FA/日志", icon: "lock" },
 ];
 
 const NAV_PENDING = [
-  { label: "代理服务", phase: "M2.3/M3" },
   { label: "分流与防超额", phase: "M3" },
   { label: "邮件通知", phase: "M3" },
   { label: "网盘与离线下载", phase: "M4" },
@@ -32,6 +33,7 @@ const ICONS = {
   shield: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M7.467.133a1.748 1.748 0 0 1 1.066 0l5.25 1.68A1.75 1.75 0 0 1 15 3.48V7c0 1.566-.32 3.182-1.303 4.682-.983 1.498-2.585 2.813-5.032 3.855a1.697 1.697 0 0 1-1.33 0c-2.447-1.042-4.049-2.357-5.032-3.855C1.32 10.182 1 8.566 1 7V3.48a1.75 1.75 0 0 1 1.217-1.667Z"/></svg>`,
   globe: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM5.78 8.75a9.64 9.64 0 0 0 1.363 4.177c.255.426.542.832.857 1.215.245-.296.551-.705.857-1.215A9.64 9.64 0 0 0 10.22 8.75Zm4.44-1.5a9.64 9.64 0 0 0-1.363-4.177c-.307-.51-.612-.919-.857-1.215a9.927 9.927 0 0 0-.857 1.215A9.64 9.64 0 0 0 5.78 7.25Zm-5.944 1.5H1.543a6.507 6.507 0 0 0 4.666 5.5c-.123-.181-.24-.365-.352-.552-.715-1.192-1.437-2.874-1.581-4.948Zm-2.733-1.5h2.733c.144-2.074.866-3.756 1.58-4.948.12-.197.237-.381.353-.552a6.507 6.507 0 0 0-4.666 5.5Zm10.181 1.5c-.144 2.074-.866 3.756-1.58 4.948-.12.197-.237.381-.353.552a6.507 6.507 0 0 0 4.666-5.5Zm2.733-1.5a6.507 6.507 0 0 0-4.666-5.5c.123.181.24.365.353.552.714 1.192 1.436 2.874 1.58 4.948Z"/></svg>`,
   cert: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1a5 5 0 0 0-3.2 8.837V15l3.2-1.7 3.2 1.7V9.837A5 5 0 0 0 8 1Zm0 1.5a3.5 3.5 0 1 1 0 7 3.5 3.5 0 0 1 0-7Zm0 1.25a2.25 2.25 0 1 0 0 4.5 2.25 2.25 0 0 0 0-4.5Z"/></svg>`,
+  bolt: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M9.504.43a1.516 1.516 0 0 1 2.437 1.713L10.415 5.5h2.123c1.57 0 2.346 1.909 1.22 3.004l-7.34 7.142a1.249 1.249 0 0 1-.871.354h-.302a1.25 1.25 0 0 1-1.157-1.723L5.633 10.5H3.462c-1.57 0-2.346-1.909-1.22-3.004L9.504.429Z"/></svg>`,
   lock: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M4 4a4 4 0 0 1 8 0v2h.25c.966 0 1.75.784 1.75 1.75v5.5A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25v-5.5C2 6.784 2.784 6 3.75 6H4Zm8.25 3.5h-8.5a.25.25 0 0 0-.25.25v5.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25v-5.5a.25.25 0 0 0-.25-.25ZM10.5 6V4a2.5 2.5 0 1 0-5 0v2Z"/></svg>`,
   dot: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="8" r="3" opacity="0.55"/></svg>`,
 };
@@ -142,7 +144,7 @@ function renderShell() {
           <div class="brand-logo">VH</div>
           <div class="brand-meta">
             <div class="brand-title">VPS Hub</div>
-            <div class="brand-ver">${esc(state.version)} · M2.2</div>
+            <div class="brand-ver">${esc(state.version)} · M2.3</div>
           </div>
         </div>
 
@@ -249,6 +251,8 @@ function navigate(pageId) {
     state.cleanupPage = renderSitesPage(container, { navigate });
   } else if (pageId === "certs") {
     state.cleanupPage = renderCertsPage(container, { navigate });
+  } else if (pageId === "proxy") {
+    state.cleanupPage = renderProxyPage(container, { navigate });
   } else if (pageId === "firewall") {
     state.cleanupPage = renderFirewallPage(container);
   } else if (pageId === "settings") {

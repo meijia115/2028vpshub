@@ -17,6 +17,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/modules/certs"
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
+	"github.com/meijia115/2028vpshub/internal/modules/proxy"
 	"github.com/meijia115/2028vpshub/internal/modules/sites"
 )
 
@@ -51,6 +52,8 @@ type Options struct {
 	Certs *certs.Handler
 	// Sites 允许注入定制的网站管理 Handler（为空时自动创建默认实例）。
 	Sites *sites.Handler
+	// Proxy 允许注入定制的代理服务（Xray）Handler（为空时自动创建默认实例）。
+	Proxy *proxy.Handler
 	// FirewallPortSync 在修改面板端口前联动放行新端口；返回 (synced, notice, err)。
 	FirewallPortSync func(ctx context.Context, newPort int) (bool, string, error)
 }
@@ -69,6 +72,7 @@ type Server struct {
 	appstore         *appstore.Handler
 	certs            *certs.Handler
 	sites            *sites.Handler
+	proxy            *proxy.Handler
 	firewallPortSync func(ctx context.Context, newPort int) (bool, string, error)
 	mux              *http.ServeMux
 }
@@ -132,6 +136,12 @@ func NewServer(opts Options) (*Server, error) {
 	} else if sh.Identity == nil {
 		sh.Identity = identityFn
 	}
+	ph := opts.Proxy
+	if ph == nil {
+		ph = proxy.NewHandler(proxy.NewManager(opts.Store, aud), identityFn)
+	} else if ph.Identity == nil {
+		ph.Identity = identityFn
+	}
 
 	s := &Server{
 		store:            opts.Store,
@@ -146,6 +156,7 @@ func NewServer(opts Options) (*Server, error) {
 		appstore:         as,
 		certs:            ch,
 		sites:            sh,
+		proxy:            ph,
 		firewallPortSync: opts.FirewallPortSync,
 		mux:              http.NewServeMux(),
 	}
@@ -219,6 +230,13 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/certs/{id}/renew", s.requireAuth(http.HandlerFunc(s.certs.HandleRenew)))
 	s.mux.Handle("GET /api/certs/{id}/log", s.requireAuth(http.HandlerFunc(s.certs.HandleLog)))
 	s.mux.Handle("DELETE /api/certs/{id}", s.requireAuth(http.HandlerFunc(s.certs.HandleDelete)))
+
+	// 模块 5.1：代理服务 — Xray v26.11.9（独占 443，自偷本机公开站点，双模式 + 1.5s 延迟平滑重启）
+	s.mux.Handle("GET /api/proxy/xray", s.requireAuth(http.HandlerFunc(s.proxy.HandleStatus)))
+	s.mux.Handle("POST /api/proxy/xray/generate", s.requireAuth(http.HandlerFunc(s.proxy.HandleGenerate)))
+	s.mux.Handle("POST /api/proxy/xray/simple", s.requireAuth(http.HandlerFunc(s.proxy.HandleSaveSimple)))
+	s.mux.Handle("POST /api/proxy/xray/advanced", s.requireAuth(http.HandlerFunc(s.proxy.HandleSaveAdvanced)))
+	s.mux.Handle("POST /api/proxy/xray/raw", s.requireAuth(http.HandlerFunc(s.proxy.HandleSaveRaw)))
 
 	// 模块 10.1：防火墙管理（nftables 独立表 + SSH/面板端口硬锁定）
 	s.mux.Handle("GET /api/firewall/rules", s.requireAuth(http.HandlerFunc(s.firewall.HandleList)))

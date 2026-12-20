@@ -28,6 +28,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/modules/certs"
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
+	"github.com/meijia115/2028vpshub/internal/modules/proxy"
 	"github.com/meijia115/2028vpshub/internal/modules/sites"
 )
 
@@ -146,6 +147,8 @@ func cmdServe(args []string) error {
 	appHandler := appstore.NewHandler(appSvc, nil)
 	certHandler := certs.NewHandler(certs.NewManager(st, aud), nil)
 	siteHandler := sites.NewHandler(sites.NewManager(st, aud), nil)
+	proxyMgr := proxy.NewManager(st, aud)
+	proxyHandler := proxy.NewHandler(proxyMgr, nil)
 	apiSrv, err := api.NewServer(api.Options{
 		Store:     st,
 		Audit:     aud,
@@ -157,6 +160,7 @@ func cmdServe(args []string) error {
 		AppStore:  appHandler,
 		Certs:     certHandler,
 		Sites:     siteHandler,
+		Proxy:     proxyHandler,
 		FirewallPortSync: func(ctx context.Context, newPort int) (bool, string, error) {
 			if !fwSvc.CheckNFTAvailable() {
 				return false, "当前系统未安装 nftables，未执行防火墙规则联动（请在真机确认新端口已放行）", nil
@@ -208,7 +212,9 @@ func cmdServe(args []string) error {
 		fmt.Printf("收到信号 %s，正在优雅关闭...\n", sig)
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return httpSrv.Shutdown(shutCtx)
+		err := httpSrv.Shutdown(shutCtx)
+		proxyMgr.WaitPendingReload()
+		return err
 	}
 }
 
