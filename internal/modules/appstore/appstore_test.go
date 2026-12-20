@@ -546,3 +546,142 @@ func TestUninstallKeepDataAndLogsAllowlist(t *testing.T) {
 		t.Fatalf("unexpected logs result: unit=%s text=%s err=%v", unit, text, err)
 	}
 }
+
+func TestInstallChromiumDebianAndUbuntu(t *testing.T) {
+	healthyHost := func() HostFacts {
+		return HostFacts{
+			MemTotalMB:  2048,
+			SwapTotalMB: 2048,
+			DiskFreeMB:  10240,
+		}
+	}
+
+	t.Run("Debian_NativeAPTAndDpkgHeal", func(t *testing.T) {
+		st, aud := newTestStoreAndAudit(t)
+		svc := NewService(st, aud, nil)
+		svc.RootDir = t.TempDir()
+		svc.HostProbe = healthyHost
+		svc.OSIDProbe = func() string { return "debian" }
+
+		var cmds []string
+		svc.SysRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			line := name + " " + strings.Join(args, " ")
+			cmds = append(cmds, line)
+			if strings.Contains(line, "apt-get install") {
+				bin := svc.targetPath(chromiumBinPath)
+				_ = os.MkdirAll(filepath.Dir(bin), 0o755)
+				_ = os.WriteFile(bin, []byte("\x7fELF-native-chromium"), 0o755)
+			}
+			return []byte("ok"), nil
+		}
+
+		task, err := svc.InstallApp(context.Background(), "chromium", InstallOptions{Actor: "admin", ClientIP: "127.0.0.1"})
+		if err != nil || task.State != "succeeded" {
+			t.Fatalf("expected debian chromium install success, got err=%v task=%+v", err, task)
+		}
+
+		joined := strings.Join(cmds, "\n")
+		if !strings.Contains(joined, "DEBIAN_FRONTEND=noninteractive dpkg --configure -a") {
+			t.Fatalf("expected dpkg --configure -a self-heal, got cmds:\n%s", joined)
+		}
+		if strings.Contains(joined, "add-apt-repository") || strings.Contains(joined, "xtradeb") {
+			t.Fatalf("debian should NOT add ubuntu xtradeb PPA, got cmds:\n%s", joined)
+		}
+		if !strings.Contains(joined, "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=2 chromium") {
+			t.Fatalf("expected native debian chromium install, got cmds:\n%s", joined)
+		}
+		if _, err := os.Stat(svc.targetPath(chromiumPrefPath)); !os.IsNotExist(err) {
+			t.Fatalf("debian should NOT create ubuntu preference pinning file")
+		}
+	})
+
+	t.Run("Ubuntu_XtradebPPAAndPinning", func(t *testing.T) {
+		st, aud := newTestStoreAndAudit(t)
+		svc := NewService(st, aud, nil)
+		svc.RootDir = t.TempDir()
+		svc.HostProbe = healthyHost
+
+		// Verify /etc/os-release fallback parsing (no OSIDProbe override)
+		osRelPath := svc.targetPath("/etc/os-release")
+		_ = os.MkdirAll(filepath.Dir(osRelPath), 0o755)
+		_ = os.WriteFile(osRelPath, []byte("NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\n"), 0o644)
+
+		var cmds []string
+		svc.SysRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			line := name + " " + strings.Join(args, " ")
+			cmds = append(cmds, line)
+			// Simulate transitional package not installed (non-zero ignored cleanly)
+			if strings.Contains(line, "dpkg --remove --force-remove-reinstreq chromium-browser") {
+				return []byte("package is not installed"), errors.New("exit status 1")
+			}
+			if strings.Contains(line, "apt-get install") && strings.Contains(line, " chromium ") {
+				bin := svc.targetPath(chromiumBinPath)
+				_ = os.MkdirAll(filepath.Dir(bin), 0o755)
+				_ = os.WriteFile(bin, []byte("\x7fELF-native-xtradeb-chromium"), 0o755)
+			}
+			return []byte("ok"), nil
+		}
+
+		task, err := svc.InstallApp(context.Background(), "chromium", InstallOptions{Actor: "admin", ClientIP: "127.0.0.1"})
+		if err != nil || task.State != "succeeded" {
+			t.Fatalf("expected ubuntu chromium install success, got err=%v task=%+v", err, task)
+		}
+
+		// Verify command order
+		joined := strings.Join(cmds, "\n")
+		expectedSeq := []string{
+			"DEBIAN_FRONTEND=noninteractive dpkg --remove --force-remove-reinstreq chromium-browser",
+			"DEBIAN_FRONTEND=noninteractive dpkg --configure -a",
+			"DEBIAN_FRONTEND=noninteractive apt-get update",
+			"software-properties-common ca-certificates gnupg",
+			"DEBIAN_FRONTEND=noninteractive add-apt-repository -y ppa:xtradeb/apps",
+			"DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=2 chromium",
+		}
+		lastIdx := -1
+		for _, want := range expectedSeq {
+			idx := strings.Index(joined, want)
+			if idx < 0 {
+				t.Fatalf("missing expected command %q in:\n%s", want, joined)
+			}
+			if idx < lastIdx {
+				t.Fatalf("command %q ran out of order in:\n%s", want, joined)
+			}
+			lastIdx = idx
+		}
+
+		// Verify APT preference pinning file
+		prefBytes, err := os.ReadFile(svc.targetPath(chromiumPrefPath))
+		if err != nil {
+			t.Fatalf("expected preference pinning file %s: %v", chromiumPrefPath, err)
+		}
+		pref := string(prefBytes)
+		if !strings.Contains(pref, "Package: *") || !strings.Contains(pref, "Pin-Priority: 100") ||
+			!strings.Contains(pref, "Package: chromium*") || !strings.Contains(pref, "Pin: release o=LP-PPA-xtradeb-apps") ||
+			!strings.Contains(pref, "Pin-Priority: 700") {
+			t.Fatalf("unexpected preference pinning content:\n%s", pref)
+		}
+	})
+
+	t.Run("RejectSnapWrapperScript", func(t *testing.T) {
+		st, aud := newTestStoreAndAudit(t)
+		svc := NewService(st, aud, nil)
+		svc.RootDir = t.TempDir()
+		svc.HostProbe = healthyHost
+		svc.OSIDProbe = func() string { return "ubuntu" }
+
+		svc.SysRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			line := name + " " + strings.Join(args, " ")
+			if strings.Contains(line, "apt-get install") && strings.Contains(line, " chromium ") {
+				bin := svc.targetPath(chromiumBinPath)
+				_ = os.MkdirAll(filepath.Dir(bin), 0o755)
+				_ = os.WriteFile(bin, []byte("#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n"), 0o755)
+			}
+			return []byte("ok"), nil
+		}
+
+		task, err := svc.InstallApp(context.Background(), "chromium", InstallOptions{Actor: "admin", ClientIP: "127.0.0.1"})
+		if err == nil || task.State != "failed" || !strings.Contains(err.Error(), "Snap") {
+			t.Fatalf("expected Snap wrapper rejection error, got err=%v task=%+v", err, task)
+		}
+	})
+}

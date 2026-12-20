@@ -111,7 +111,8 @@ type Service struct {
 	Downloader  *verify.Downloader
 	SysRunner   sysops.Runner
 	HostProbe   HostProbe
-	RootDir     string // 生产环境为空；单元测试设为临时目录实现零侵入隔离
+	OSIDProbe   func() string // 可注入系统发行版 ID 探测（如 "debian" / "ubuntu"），方便单测
+	RootDir     string        // 生产环境为空；单元测试设为临时目录实现零侵入隔离
 	Arch        string
 	UserExists  func(name string) bool
 	Now         func() time.Time
@@ -520,34 +521,229 @@ func (s *Service) InstallApp(ctx context.Context, id string, opts InstallOptions
 	return final, nil
 }
 
-func (s *Service) installFromAPT(ctx context.Context, spec AppSpec, taskID string) error {
+const (
+	chromiumPrefPath    = "/etc/apt/preferences.d/vpshub-chromium.pref"
+	chromiumBinPath     = "/usr/bin/chromium"
+	chromiumPrefContent = `Package: *
+Pin: release o=LP-PPA-xtradeb-apps
+Pin-Priority: 100
+
+Package: chromium*
+Pin: release o=LP-PPA-xtradeb-apps
+Pin-Priority: 700
+`
+)
+
+// detectOSID 解析 /etc/os-release 中的发行版 ID（小写，例如 "debian" 或 "ubuntu"）。
+func (s *Service) detectOSID() string {
+	if s.OSIDProbe != nil {
+		return strings.ToLower(strings.TrimSpace(s.OSIDProbe()))
+	}
+	b, err := os.ReadFile(s.targetPath("/etc/os-release"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "ID=") {
+			val := strings.TrimPrefix(line, "ID=")
+			val = strings.Trim(val, `"'`)
+			return strings.ToLower(strings.TrimSpace(val))
+		}
+	}
+	return ""
+}
+
+// verifyNativeChromiumBinary 检查 /usr/bin/chromium 存在且不是 Snap 包装脚本。
+func (s *Service) verifyNativeChromiumBinary() error {
+	p := s.targetPath(chromiumBinPath)
+	fi, err := os.Stat(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("未检测到 %s，原生 .deb 版 Chromium 可能未正确安装", chromiumBinPath)
+		}
+		return fmt.Errorf("检查 %s 失败：%w", chromiumBinPath, err)
+	}
+	if fi.IsDir() {
+		return fmt.Errorf("%s 异常为目录而非可执行文件", chromiumBinPath)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return fmt.Errorf("无法读取 %s 以校验是否为 Snap 包装脚本：%w", chromiumBinPath, err)
+	}
+	defer f.Close()
+	buf := make([]byte, 1024)
+	n, _ := f.Read(buf)
+	head := string(buf[:n])
+	if strings.HasPrefix(head, "#!") {
+		lower := strings.ToLower(head)
+		if strings.Contains(lower, "/snap/") || strings.Contains(lower, "snap run") || strings.Contains(lower, "snap install") || strings.Contains(lower, "requires the chromium snap") {
+			return fmt.Errorf("检测到 %s 为 Snap 包装脚本而非原生 .deb 二进制，已拦截（Snap 沙盒会阻断保活隔离区访问）", chromiumBinPath)
+		}
+	}
+	return nil
+}
+
+func (s *Service) runDpkgConfigure(ctx context.Context, taskID string) {
 	s.updateTask(taskID, func(t *TaskStatus) {
-		t.Step = "正在更新 APT 软件索引"
-		t.Progress = 25
-		t.Message = fmt.Sprintf("正在通过系统 APT 官方源准备安装 %s...", spec.Name)
+		t.Step = "正在检查并修复 dpkg 状态"
+		t.Progress = 12
+		t.Message = "正在执行 dpkg --configure -a 自动兜底修复可能中断的安装状态..."
 	})
-	updateCtx, cancel1 := context.WithTimeout(ctx, 180*time.Second)
-	defer cancel1()
-	if out, err := s.runCmd(updateCtx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y", "-o", "Acquire::Retries=2"); err != nil {
+	cfgCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	_, _ = s.runCmd(cfgCtx, "env", "DEBIAN_FRONTEND=noninteractive", "dpkg", "--configure", "-a")
+}
+
+func (s *Service) installChromiumUbuntu(ctx context.Context, spec AppSpec, taskID string) error {
+	// a) 清理可能卡住的 chromium-browser 过渡包，并修复中断的 dpkg 状态
+	s.updateTask(taskID, func(t *TaskStatus) {
+		t.Step = "正在清理 Snap 过渡包"
+		t.Progress = 10
+		t.Message = "检测到 Ubuntu 系统，正在清理可能卡住的 chromium-browser 过渡包..."
+	})
+	rmCtx, cancelRm := context.WithTimeout(ctx, 120*time.Second)
+	_, _ = s.runCmd(rmCtx, "env", "DEBIAN_FRONTEND=noninteractive", "dpkg", "--remove", "--force-remove-reinstreq", "chromium-browser")
+	cancelRm()
+
+	s.runDpkgConfigure(ctx, taskID)
+
+	// b) 更新索引并安装 PPA 管理工具依赖
+	s.updateTask(taskID, func(t *TaskStatus) {
+		t.Step = "正在准备 PPA 添加工具"
+		t.Progress = 25
+		t.Message = "正在安装 software-properties-common、ca-certificates 与 gnupg..."
+	})
+	up1Ctx, cancelUp1 := context.WithTimeout(ctx, 180*time.Second)
+	out, err := s.runCmd(up1Ctx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y", "-o", "Acquire::Retries=2")
+	cancelUp1()
+	if err != nil {
 		return fmt.Errorf("APT 更新索引失败：%w (%s)", err, tailText(string(out), 300))
+	}
+	depCtx, cancelDep := context.WithTimeout(ctx, 300*time.Second)
+	out, err = s.runCmd(depCtx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "-o", "Acquire::Retries=2", "software-properties-common", "ca-certificates", "gnupg")
+	cancelDep()
+	if err != nil {
+		return fmt.Errorf("安装 PPA 工具依赖失败：%w (%s)", err, tailText(string(out), 300))
+	}
+
+	// c) 添加原生 .deb 版 Chromium PPA 源
+	s.updateTask(taskID, func(t *TaskStatus) {
+		t.Step = "正在添加 xtradeb 原生源"
+		t.Progress = 42
+		t.Message = "正在添加原生 .deb 软件源 ppa:xtradeb/apps（绕开 Ubuntu Snap 沙盒）..."
+	})
+	ppaCtx, cancelPPA := context.WithTimeout(ctx, 180*time.Second)
+	out, err = s.runCmd(ppaCtx, "env", "DEBIAN_FRONTEND=noninteractive", "add-apt-repository", "-y", "ppa:xtradeb/apps")
+	cancelPPA()
+	if err != nil {
+		return fmt.Errorf("添加 ppa:xtradeb/apps 失败：%w (%s)", err, tailText(string(out), 300))
+	}
+
+	// d) 写入 APT preference pinning：仅提升 chromium* 优先级，防止覆盖 Ubuntu 系统其他包
+	s.updateTask(taskID, func(t *TaskStatus) {
+		t.Step = "正在锁定软件源优先级"
+		t.Progress = 52
+		t.Message = "正在写入 /etc/apt/preferences.d/vpshub-chromium.pref（仅对 chromium* 提升 xtradeb 优先级）..."
+	})
+	prefDst := s.targetPath(chromiumPrefPath)
+	if err := os.MkdirAll(filepath.Dir(prefDst), 0o755); err != nil {
+		return fmt.Errorf("创建 APT preferences 目录失败：%w", err)
+	}
+	if err := atomic.AtomicWriteAndReload(atomic.WriteOptions{
+		Path:    prefDst,
+		Content: []byte(chromiumPrefContent),
+		Perm:    0o644,
+	}); err != nil {
+		return fmt.Errorf("写入 %s 失败：%w", chromiumPrefPath, err)
+	}
+
+	// 刷新索引并安装原生 .deb 版 Chromium 与中文字体运行库
+	s.updateTask(taskID, func(t *TaskStatus) {
+		t.Step = "正在更新 PPA 索引"
+		t.Progress = 62
+		t.Message = "正在刷新 APT 软件索引以拉取原生 .deb 版 Chromium..."
+	})
+	up2Ctx, cancelUp2 := context.WithTimeout(ctx, 180*time.Second)
+	out, err = s.runCmd(up2Ctx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y", "-o", "Acquire::Retries=2")
+	cancelUp2()
+	if err != nil {
+		return fmt.Errorf("添加 PPA 后更新 APT 索引失败：%w (%s)", err, tailText(string(out), 300))
 	}
 
 	s.updateTask(taskID, func(t *TaskStatus) {
-		t.Step = "正在安装系统软件包"
-		t.Progress = 65
+		t.Step = "正在安装原生 Chromium"
+		t.Progress = 78
 		t.Message = fmt.Sprintf("正在安装：%s", strings.Join(spec.APTPackages, " "))
 	})
-	args := append([]string{"DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "-o", "Acquire::Retries=2"}, spec.APTPackages...)
-	installCtx, cancel2 := context.WithTimeout(ctx, 600*time.Second)
-	defer cancel2()
-	if out, err := s.runCmd(installCtx, "env", args...); err != nil {
-		return fmt.Errorf("APT 安装 %s 失败：%w (%s)", spec.Name, err, tailText(string(out), 400))
+	installArgs := append([]string{"DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "-o", "Acquire::Retries=2"}, spec.APTPackages...)
+	instCtx, cancelInst := context.WithTimeout(ctx, 600*time.Second)
+	out, err = s.runCmd(instCtx, "env", installArgs...)
+	cancelInst()
+	if err != nil {
+		return fmt.Errorf("APT 安装原生 Chromium 失败：%w (%s)", err, tailText(string(out), 400))
+	}
+
+	// e) 校验 /usr/bin/chromium 存在且不是 Snap 包装脚本
+	s.updateTask(taskID, func(t *TaskStatus) {
+		t.Step = "正在校验原生 Chromium 二进制"
+		t.Progress = 92
+		t.Message = "正在校验 /usr/bin/chromium 存在且非 Snap 包装脚本..."
+	})
+	if err := s.verifyNativeChromiumBinary(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) installFromAPT(ctx context.Context, spec AppSpec, taskID string) error {
+	if spec.ID == "chromium" && s.detectOSID() == "ubuntu" {
+		if err := s.installChromiumUbuntu(ctx, spec, taskID); err != nil {
+			return err
+		}
+	} else {
+		// 安装前先兜底修复可能中断的 dpkg 状态
+		s.runDpkgConfigure(ctx, taskID)
+
+		s.updateTask(taskID, func(t *TaskStatus) {
+			t.Step = "正在更新 APT 软件索引"
+			t.Progress = 25
+			t.Message = fmt.Sprintf("正在通过系统 APT 官方源准备安装 %s...", spec.Name)
+		})
+		updateCtx, cancel1 := context.WithTimeout(ctx, 180*time.Second)
+		defer cancel1()
+		if out, err := s.runCmd(updateCtx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y", "-o", "Acquire::Retries=2"); err != nil {
+			return fmt.Errorf("APT 更新索引失败：%w (%s)", err, tailText(string(out), 300))
+		}
+
+		s.updateTask(taskID, func(t *TaskStatus) {
+			t.Step = "正在安装系统软件包"
+			t.Progress = 65
+			t.Message = fmt.Sprintf("正在安装：%s", strings.Join(spec.APTPackages, " "))
+		})
+		args := append([]string{"DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "-o", "Acquire::Retries=2"}, spec.APTPackages...)
+		installCtx, cancel2 := context.WithTimeout(ctx, 600*time.Second)
+		defer cancel2()
+		if out, err := s.runCmd(installCtx, "env", args...); err != nil {
+			return fmt.Errorf("APT 安装 %s 失败：%w (%s)", spec.Name, err, tailText(string(out), 400))
+		}
+
+		if spec.ID == "chromium" {
+			s.updateTask(taskID, func(t *TaskStatus) {
+				t.Step = "正在校验原生 Chromium 二进制"
+				t.Progress = 92
+				t.Message = "正在校验 /usr/bin/chromium 存在且非 Snap 包装脚本..."
+			})
+			if err := s.verifyNativeChromiumBinary(); err != nil {
+				return err
+			}
+		}
 	}
 
 	if spec.HasService && spec.Unit != "" {
 		s.updateTask(taskID, func(t *TaskStatus) {
 			t.Step = "正在启用服务"
-			t.Progress = 90
+			t.Progress = 94
 			t.Message = fmt.Sprintf("正在启动并设置 %s 开机自启...", spec.Unit)
 		})
 		_ = sysops.ControlUnitWithRunner(ctx, spec.Unit, "start", s.SysRunner)
@@ -565,7 +761,11 @@ func (s *Service) installFromAPT(ctx context.Context, spec AppSpec, taskID strin
 		t.Step = "安装完成"
 		t.Progress = 100
 		t.Version = ver
-		t.Message = fmt.Sprintf("%s 已通过系统 APT 安装完成。", spec.Name)
+		if spec.ID == "chromium" && s.detectOSID() == "ubuntu" {
+			t.Message = "Chromium 原生 .deb 版已通过 xtradeb PPA 安装并校验完成。"
+		} else {
+			t.Message = fmt.Sprintf("%s 已通过系统 APT 安装完成。", spec.Name)
+		}
 	})
 	return nil
 }
