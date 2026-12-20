@@ -673,7 +673,13 @@ func BuildXrayConfig(spec BuildXrayConfigSpec) ([]byte, error) {
 			},
 		},
 		Outbounds: []map[string]any{
-			{"tag": "direct", "protocol": "freedom"},
+			{
+				"tag":      "direct",
+				"protocol": "freedom",
+				"settings": map[string]any{
+					"domainStrategy": "UseIPv4v6",
+				},
+			},
 		},
 		Routing: spec.ExistingRouting,
 	}

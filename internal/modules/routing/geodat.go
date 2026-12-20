@@ -70,22 +70,70 @@ func NormalizeCIDRs(rawList []string) ([]string, error) {
 //	message GeoIPList { repeated GeoIP entry = 1; }
 //	message GeoIP     { string country_code = 1; repeated CIDR cidr = 2; bool reverse_match = 3; }
 //	message CIDR      { bytes ip = 1; uint32 prefix = 2; }
+//
+// 为彻底避免双栈 IPv6 黑洞且不泄漏 CDN 流量，每组会自动按地址族拆分为独立标签：
+//   - IPv4：保持原名（如 cloudflare / fastly / akamai / custom）
+//   - IPv6：追加 _v6 后缀（如 cloudflare_v6 / fastly_v6 / akamai_v6 / custom_v6）
+//
+// 仅编码非空分组，并返回实际写入 cdn.dat 的小写标签列表。
 func EncodeGeoIPList(groups map[string][]string) ([]byte, []string, error) {
-	// 固定顺序优先输出 cloudflare / fastly / akamai / custom，其余按字母序稳定排列。
-	order := []string{"cloudflare", "fastly", "akamai", "custom"}
-	seenKey := make(map[string]bool, len(groups))
-	orderedKeys := make([]string, 0, len(groups))
+	// 收集并按 IPv4 / IPv6 拆分规范化 CIDR。
+	split := make(map[string][]string, len(groups)*2)
+	for rawKey, rawCIDRs := range groups {
+		key := strings.ToLower(strings.TrimSpace(rawKey))
+		if key == "" || len(rawCIDRs) == 0 {
+			continue
+		}
+		norm, err := NormalizeCIDRs(rawCIDRs)
+		if err != nil {
+			return nil, nil, fmt.Errorf("分组 %s 存在非法网段：%w", key, err)
+		}
+		if len(norm) == 0 {
+			continue
+		}
+		if strings.HasSuffix(key, "_v6") {
+			split[key] = append(split[key], norm...)
+			continue
+		}
+		var v4List, v6List []string
+		for _, cidrStr := range norm {
+			p := netip.MustParsePrefix(cidrStr).Masked()
+			addr := p.Addr()
+			if addr.Is4In6() {
+				addr = addr.Unmap()
+			}
+			if addr.Is4() {
+				v4List = append(v4List, netip.PrefixFrom(addr, p.Bits()).String())
+			} else {
+				v6List = append(v6List, p.String())
+			}
+		}
+		if len(v4List) > 0 {
+			split[key] = append(split[key], v4List...)
+		}
+		if len(v6List) > 0 {
+			v6Key := key + "_v6"
+			split[v6Key] = append(split[v6Key], v6List...)
+		}
+	}
+
+	// 固定顺序优先输出 IPv4 四组，再输出 IPv6 四组，其余按字母序稳定排列。
+	order := []string{
+		"cloudflare", "fastly", "akamai", "custom",
+		"cloudflare_v6", "fastly_v6", "akamai_v6", "custom_v6",
+	}
+	seenKey := make(map[string]bool, len(split))
+	orderedKeys := make([]string, 0, len(split))
 	for _, k := range order {
-		if _, ok := groups[k]; ok {
+		if len(split[k]) > 0 {
 			orderedKeys = append(orderedKeys, k)
 			seenKey[k] = true
 		}
 	}
 	var extra []string
-	for k := range groups {
-		lk := strings.ToLower(strings.TrimSpace(k))
-		if lk != "" && !seenKey[lk] {
-			extra = append(extra, lk)
+	for k, v := range split {
+		if len(v) > 0 && !seenKey[k] {
+			extra = append(extra, k)
 		}
 	}
 	sort.Strings(extra)
@@ -97,11 +145,7 @@ func EncodeGeoIPList(groups map[string][]string) ([]byte, []string, error) {
 	)
 
 	for _, tag := range orderedKeys {
-		rawCIDRs := groups[tag]
-		if len(rawCIDRs) == 0 {
-			rawCIDRs = groups[strings.ToUpper(tag)]
-		}
-		norm, err := NormalizeCIDRs(rawCIDRs)
+		norm, err := NormalizeCIDRs(split[tag])
 		if err != nil {
 			return nil, nil, fmt.Errorf("分组 %s 存在非法网段：%w", tag, err)
 		}

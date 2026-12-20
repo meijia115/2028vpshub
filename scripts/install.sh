@@ -832,6 +832,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment="HOME=/root"
 ExecStart=${PANEL_BIN} serve --data-dir ${PANEL_DATA_DIR}
 Restart=always
 RestartSec=5s

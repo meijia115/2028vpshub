@@ -19,6 +19,7 @@ import (
 )
 
 const (
+	DefaultAcmeHome    = "/root/.acme.sh"
 	DefaultAcmeScript  = "/root/.acme.sh/acme.sh"
 	DefaultAcmeWebroot = "/var/www/_acme"
 	DefaultCertDir     = "/etc/ssl/vpshub"
@@ -169,6 +170,24 @@ func (m *Manager) acmeScript() string {
 	return DefaultAcmeScript
 }
 
+func (m *Manager) acmeHome() string {
+	if strings.TrimSpace(m.AcmeScript) != "" && m.AcmeScript != DefaultAcmeScript {
+		return filepath.Dir(m.AcmeScript)
+	}
+	return DefaultAcmeHome
+}
+
+// runAcme 统一注入 HOME=/root 与 --home 参数，防止 systemd 缺少 HOME 时 acme.sh 写入 /.acme.sh/。
+func (m *Manager) runAcme(ctx context.Context, extraEnv []string, args ...string) CmdResult {
+	env := make([]string, 0, len(extraEnv)+1)
+	env = append(env, "HOME=/root")
+	env = append(env, extraEnv...)
+	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs = append(fullArgs, "--home", m.acmeHome())
+	fullArgs = append(fullArgs, args...)
+	return m.runner().Run(ctx, env, m.acmeScript(), fullArgs...)
+}
+
 func (m *Manager) webrootDir() string {
 	if strings.TrimSpace(m.WebrootDir) != "" {
 		return m.WebrootDir
@@ -207,7 +226,7 @@ func (m *Manager) IsAcmeInstalled() (bool, string) {
 	// 读取版本（不阻断主流程）
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	res := m.runner().Run(ctx, nil, p, "--version")
+	res := m.runAcme(ctx, nil, "--version")
 	ver := ""
 	if res.Err == nil {
 		for _, line := range strings.Split(res.Output, "\n") {
@@ -500,7 +519,7 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 	var logBuf strings.Builder
 	// 1. 强制将 acme.sh 默认 CA 切换为 Let's Encrypt（避免 ZeroSSL 需要额外邮箱注册）。
 	logBuf.WriteString("[步骤 1/3] 初始化默认 CA 为 Let's Encrypt\n")
-	caRes := m.runner().Run(ctx, nil, m.acmeScript(), "--set-default-ca", "--server", "letsencrypt")
+	caRes := m.runAcme(ctx, nil, "--set-default-ca", "--server", "letsencrypt")
 	logBuf.WriteString(caRes.Output + "\n")
 	if caRes.Err != nil {
 		return CertView{}, fmt.Errorf("设置 acme.sh 默认 CA 为 Let's Encrypt 失败: %v（输出：%s）", caRes.Err, tailString(caRes.Output, 300))
@@ -524,7 +543,7 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 	}
 
 	certPath, keyPath := m.CertPathsForDomain(domain)
-	issueRes := m.runner().Run(ctx, env, m.acmeScript(), issueArgs...)
+	issueRes := m.runAcme(ctx, env, issueArgs...)
 	logBuf.WriteString(redactSecrets(issueRes.Output, env) + "\n")
 	if issueRes.Err != nil {
 		_, _ = m.Store.UpsertCertificate(ctx, store.CertificateRecord{
@@ -555,7 +574,7 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 		"--reloadcmd", m.reloadCmd(),
 	}
 	logBuf.WriteString(fmt.Sprintf("[步骤 3/3] 安装 ECC 证书至 %s 与 %s\n", certPath, keyPath))
-	instRes := m.runner().Run(ctx, nil, m.acmeScript(), installArgs...)
+	instRes := m.runAcme(ctx, nil, installArgs...)
 	logBuf.WriteString(instRes.Output + "\n")
 	if instRes.Err != nil {
 		_, _ = m.Store.UpsertCertificate(ctx, store.CertificateRecord{
@@ -652,7 +671,7 @@ func (m *Manager) Renew(ctx context.Context, id int64, actor, clientIP string) (
 
 	var logBuf strings.Builder
 	logBuf.WriteString(fmt.Sprintf("[手动续签] %s — %s\n", m.now().UTC().Format(time.RFC3339), targetDomain))
-	res := m.runner().Run(ctx, env, m.acmeScript(), "--renew", "-d", targetDomain, "--ecc", "--force")
+	res := m.runAcme(ctx, env, "--renew", "-d", targetDomain, "--ecc", "--force")
 	logBuf.WriteString(redactSecrets(res.Output, env) + "\n")
 	if res.Err != nil {
 		_ = m.Store.UpdateCertificateLog(ctx, rec.ID, "error", logBuf.String(), "")
@@ -661,7 +680,7 @@ func (m *Manager) Renew(ctx context.Context, id int64, actor, clientIP string) (
 	}
 
 	// 续签后再次执行 --install-cert --ecc 保证落盘路径与重载命令一致。
-	instRes := m.runner().Run(ctx, nil, m.acmeScript(),
+	instRes := m.runAcme(ctx, nil,
 		"--install-cert", "-d", targetDomain, "--ecc",
 		"--key-file", rec.KeyPath,
 		"--fullchain-file", rec.CertPath,

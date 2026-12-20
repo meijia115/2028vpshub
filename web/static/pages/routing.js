@@ -151,6 +151,17 @@ export function renderRoutingPage(container, { navigate } = {}) {
             </select>
           </div>
 
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;margin-bottom:12px;flex-wrap:wrap">
+            <div style="flex:1;min-width:220px">
+              <div style="font-weight:600">上游前置节点支持 IPv6</div>
+              <div class="td-muted" style="font-size:12px">GCP 等多数前置节点仅支持 IPv4 出口，保持关闭可防止访问双栈 CDN 网站时触发 IPv6 超时黑洞，同时绝不直连泄漏 CDN 流量（非空 <span class="mono">*_v6</span> CDN 分组设为 <span class="mono">block</span>，促成应用层瞬间回退 IPv4）。非 CDN 网站仍走 <span class="mono">fallback: direct</span>，原生 IPv6 不受影响。</div>
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600">
+              <input type="checkbox" id="dae-upstream-v6" ${meta.upstream_supports_ipv6 ? "checked" : ""} ${preBlocked ? "disabled" : ""} />
+              <span>${meta.upstream_supports_ipv6 ? "已开启" : "已关闭（推荐）"}</span>
+            </label>
+          </div>
+
           <div class="alert" style="margin-bottom:14px;font-size:12.5px">
             <div><strong>自动防环路白名单（只读联动）：</strong></div>
             <div class="td-muted" style="margin-top:4px">• 系统/管理进程直连：<span class="mono">${esc(coreProcs.join(", "))}</span> → <span class="mono">must_direct</span>（不含 Xray / Hysteria 2，使代理访问 CDN 的出站流量正常命中 <span class="mono">cdn_out</span>）</div>
@@ -317,6 +328,10 @@ export function renderRoutingPage(container, { navigate } = {}) {
       const span = e.target.nextElementSibling;
       if (span) span.textContent = e.target.checked ? "已开启" : "已关闭";
     });
+    document.getElementById("dae-upstream-v6")?.addEventListener("change", (e) => {
+      const span = e.target.nextElementSibling;
+      if (span) span.textContent = e.target.checked ? "已开启" : "已关闭（推荐）";
+    });
 
     document.getElementById("dae-test-node")?.addEventListener("click", async () => {
       const link = document.getElementById("dae-node-link")?.value.trim() || "";
@@ -345,12 +360,14 @@ export function renderRoutingPage(container, { navigate } = {}) {
       const enabled = Boolean(document.getElementById("dae-enabled")?.checked);
       const nodeLink = document.getElementById("dae-node-link")?.value.trim() || "";
       const logLevel = document.getElementById("dae-log-level")?.value || "info";
+      const upstreamSupportsIPv6 = Boolean(document.getElementById("dae-upstream-v6")?.checked);
       if (btn) btn.disabled = true;
       try {
         const res = await apiPost("/api/routing/dae/save", {
           enabled,
           node_link: nodeLink,
           log_level: logLevel,
+          upstream_supports_ipv6: upstreamSupportsIPv6,
         });
         daeSnap = res.data || daeSnap;
         render();

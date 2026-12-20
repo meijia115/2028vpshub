@@ -98,10 +98,11 @@ type HysteriaPortInfo struct {
 
 // DaeMeta 持久化在 SQLite settings 中的 dae 配置元数据。
 type DaeMeta struct {
-	Enabled   bool   `json:"enabled"`
-	NodeLink  string `json:"node_link"`
-	LogLevel  string `json:"log_level"`
-	UpdatedAt string `json:"updated_at"`
+	Enabled              bool   `json:"enabled"`
+	NodeLink             string `json:"node_link"`
+	LogLevel             string `json:"log_level"`
+	UpstreamSupportsIPv6 bool   `json:"upstream_supports_ipv6"`
+	UpdatedAt            string `json:"updated_at"`
 }
 
 // CDNListMeta 记录最近一次成功更新的 CDN IP 清单来源与统计。
@@ -267,7 +268,9 @@ func parseAnyPort(v any) int {
 //   - 仅引用 cdn.dat 中实际存在且非空的分组标签，避免 dae validate 因缺失分组报错。
 //   - pname 仅放行系统与管理进程（NetworkManager/systemd-resolved/caddy/vpshub），不放行 xray/hysteria，
 //     使代理转发访问 CDN 的出站流量可命中 cdn_out；服务端回包防环路通过 TCP/UDP sport(...) -> must_direct 精准保障。
-func RenderDaeConfig(nodeLink string, logLevel string, hy HysteriaPortInfo, directTCPPorts []int, activeDatTags []string) (string, error) {
+//   - 当 upstreamSupportsIPv6 == false 时，所有非空 *_v6 CDN 分组设为 -> block（瞬时阻断促成应用层/Happy Eyeballs
+//     立刻回退 IPv4，绝不直连泄漏 CDN 流量），IPv4 CDN 分组走 -> cdn_out；非 CDN 流量仍走 fallback: direct。
+func RenderDaeConfig(nodeLink string, logLevel string, hy HysteriaPortInfo, directTCPPorts []int, activeDatTags []string, upstreamSupportsIPv6 bool) (string, error) {
 	parsed, err := ParseNodeLink(nodeLink)
 	if err != nil {
 		return "", err
@@ -324,20 +327,33 @@ func RenderDaeConfig(nodeLink string, logLevel string, hy HysteriaPortInfo, dire
 	b.WriteString("  dport(53) -> must_direct\n\n")
 
 	b.WriteString("  # 4. 精准白名单：仅命中自定义 cdn.dat（/usr/local/share/dae/cdn.dat）的 CDN 出站走前置节点\n")
-	if len(activeDatTags) > 0 {
-		parts := make([]string, 0, len(activeDatTags))
-		for _, tag := range activeDatTags {
-			clean := strings.ToLower(strings.TrimSpace(tag))
-			if clean == "" {
-				continue
-			}
-			parts = append(parts, fmt.Sprintf(`ext:"cdn.dat:%s"`, clean))
+	var v4Parts, v6Parts []string
+	for _, tag := range activeDatTags {
+		clean := strings.ToLower(strings.TrimSpace(tag))
+		if clean == "" {
+			continue
 		}
-		if len(parts) > 0 {
-			fmt.Fprintf(&b, "  dip(%s) -> cdn_out\n", strings.Join(parts, ", "))
+		expr := fmt.Sprintf(`ext:"cdn.dat:%s"`, clean)
+		if strings.HasSuffix(clean, "_v6") {
+			v6Parts = append(v6Parts, expr)
+		} else {
+			v4Parts = append(v4Parts, expr)
 		}
-	} else {
+	}
+	switch {
+	case len(v4Parts) == 0 && len(v6Parts) == 0:
 		b.WriteString("  # 当前 cdn.dat 暂无有效网段，请先更新 CDN IP 列表或添加自定义 CIDR\n")
+	case upstreamSupportsIPv6:
+		allParts := append(append([]string(nil), v4Parts...), v6Parts...)
+		fmt.Fprintf(&b, "  dip(%s) -> cdn_out\n", strings.Join(allParts, ", "))
+	default:
+		if len(v6Parts) > 0 {
+			b.WriteString("  # 上游前置节点未开启 IPv6 支持：瞬时阻断 IPv6 CDN 触发回退 IPv4，绝不直连泄漏\n")
+			fmt.Fprintf(&b, "  dip(%s) -> block\n", strings.Join(v6Parts, ", "))
+		}
+		if len(v4Parts) > 0 {
+			fmt.Fprintf(&b, "  dip(%s) -> cdn_out\n", strings.Join(v4Parts, ", "))
+		}
 	}
 
 	b.WriteString("\n  # 5. 其余所有流量一律直连\n")

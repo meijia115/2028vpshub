@@ -70,11 +70,12 @@ type DaeSnapshot struct {
 
 // SaveDaeRequest 保存并启停 dae 分流请求。
 type SaveDaeRequest struct {
-	Enabled  bool   `json:"enabled"`
-	NodeLink string `json:"node_link"`
-	LogLevel string `json:"log_level"`
-	Actor    string `json:"-"`
-	ClientIP string `json:"-"`
+	Enabled              bool   `json:"enabled"`
+	NodeLink             string `json:"node_link"`
+	LogLevel             string `json:"log_level"`
+	UpstreamSupportsIPv6 bool   `json:"upstream_supports_ipv6"`
+	Actor                string `json:"-"`
+	ClientIP             string `json:"-"`
 }
 
 // NodeTestResult 返回前置节点连通性测试结论。
@@ -393,6 +394,7 @@ func (m *DaeManager) SaveAndApply(ctx context.Context, req SaveDaeRequest) (DaeS
 		if strings.TrimSpace(req.LogLevel) != "" {
 			meta.LogLevel = strings.TrimSpace(req.LogLevel)
 		}
+		meta.UpstreamSupportsIPv6 = req.UpstreamSupportsIPv6
 		if m.isInstalled() {
 			cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
@@ -420,7 +422,7 @@ func (m *DaeManager) SaveAndApply(ctx context.Context, req SaveDaeRequest) (DaeS
 		return DaeSnapshot{}, err
 	}
 
-	// 若尚未生成 cdn.dat，先用当前已知分组+自定义 CIDR 编出一份合法的空/初始 cdn.dat，确保零依赖启动。
+	// 每次启用/保存均按当前 IPv4/IPv6 分组规则重编 cdn.dat，确保旧版本升级后立即具备 *_v6 标签。
 	official := m.loadOfficialGroups(ctx)
 	custom := m.loadCustomCIDRs(ctx)
 	allGroups := mergeCDNGroups(official, custom)
@@ -428,14 +430,12 @@ func (m *DaeManager) SaveAndApply(ctx context.Context, req SaveDaeRequest) (DaeS
 	if err != nil {
 		return DaeSnapshot{}, err
 	}
-	if _, err := os.Stat(m.cdnDatPath()); os.IsNotExist(err) {
-		if err := writeFileAtomic(m.cdnDatPath(), datBytes, 0o644); err != nil {
-			return DaeSnapshot{}, fmt.Errorf("初始化 cdn.dat 失败：%w", err)
-		}
+	if err := writeFileAtomic(m.cdnDatPath(), datBytes, 0o644); err != nil {
+		return DaeSnapshot{}, fmt.Errorf("写入 cdn.dat 失败：%w", err)
 	}
 
 	hy := m.hysteriaInfo(ctx)
-	cfgText, err := RenderDaeConfig(nodeLink, req.LogLevel, hy, m.directTCPPorts(ctx), activeTags)
+	cfgText, err := RenderDaeConfig(nodeLink, req.LogLevel, hy, m.directTCPPorts(ctx), activeTags, req.UpstreamSupportsIPv6)
 	if err != nil {
 		return DaeSnapshot{}, err
 	}
@@ -486,9 +486,10 @@ func (m *DaeManager) SaveAndApply(ctx context.Context, req SaveDaeRequest) (DaeS
 	_ = os.Chmod(m.configPath(), 0o600)
 
 	meta := DaeMeta{
-		Enabled:  true,
-		NodeLink: nodeLink,
-		LogLevel: strings.TrimSpace(req.LogLevel),
+		Enabled:              true,
+		NodeLink:             nodeLink,
+		LogLevel:             strings.TrimSpace(req.LogLevel),
+		UpstreamSupportsIPv6: req.UpstreamSupportsIPv6,
 	}
 	if meta.LogLevel == "" {
 		meta.LogLevel = "info"
@@ -658,7 +659,7 @@ func (m *DaeManager) applyCDNDatAndConfigLocked(ctx context.Context, official ma
 	}
 
 	hy := m.hysteriaInfo(ctx)
-	cfgText, err := RenderDaeConfig(meta.NodeLink, meta.LogLevel, hy, m.directTCPPorts(ctx), activeTags)
+	cfgText, err := RenderDaeConfig(meta.NodeLink, meta.LogLevel, hy, m.directTCPPorts(ctx), activeTags, meta.UpstreamSupportsIPv6)
 	if err != nil {
 		restoreDat()
 		return nil, err

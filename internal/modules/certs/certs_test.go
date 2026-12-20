@@ -122,24 +122,32 @@ func TestAcmeNotInstalledGuidance(t *testing.T) {
 	}
 }
 
+func stripHomeArgs(args []string) []string {
+	if len(args) >= 2 && args[0] == "--home" {
+		return args[2:]
+	}
+	return args
+}
+
 func TestWebrootIssueAndInstallECC(t *testing.T) {
 	mgr, _, runner, _ := newTestCertEnv(t, true)
 	now := mgr.Now()
 	certPEM, keyPEM := generateTestCertPEM(t, "blog.example.com", []string{"blog.example.com"}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
 
 	runner.onCall = func(c recordedCall) CmdResult {
-		if len(c.args) > 0 && c.args[0] == "--install-cert" {
-			for i := 0; i < len(c.args)-1; i++ {
-				if c.args[i] == "--fullchain-file" {
-					_ = os.WriteFile(c.args[i+1], certPEM, 0o644)
+		args := stripHomeArgs(c.args)
+		if len(args) > 0 && args[0] == "--install-cert" {
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--fullchain-file" {
+					_ = os.WriteFile(args[i+1], certPEM, 0o644)
 				}
-				if c.args[i] == "--key-file" {
-					_ = os.WriteFile(c.args[i+1], keyPEM, 0o600)
+				if args[i] == "--key-file" {
+					_ = os.WriteFile(args[i+1], keyPEM, 0o600)
 				}
 			}
 			return CmdResult{Output: "installed"}
 		}
-		if len(c.args) > 0 && c.args[0] == "--version" {
+		if len(args) > 0 && args[0] == "--version" {
 			return CmdResult{Output: "v3.1.8\n"}
 		}
 		return CmdResult{Output: "issued"}
@@ -167,10 +175,23 @@ func TestWebrootIssueAndInstallECC(t *testing.T) {
 		t.Fatalf("expected status=valid, got %s", view.Status)
 	}
 
-	// Verify exact acme.sh command sequence
+	// Verify exact acme.sh command sequence, HOME=/root env and --home argument
 	var sawCA, sawIssue, sawInstallECC bool
 	for _, c := range runner.calls {
+		hasHomeEnv := false
+		for _, kv := range c.env {
+			if kv == "HOME=/root" {
+				hasHomeEnv = true
+				break
+			}
+		}
+		if !hasHomeEnv {
+			t.Fatalf("acme.sh call missing HOME=/root env: args=%v env=%v", c.args, c.env)
+		}
 		line := strings.Join(c.args, " ")
+		if !strings.Contains(line, "--home "+filepath.Dir(mgr.AcmeScript)) {
+			t.Fatalf("acme.sh call missing --home %s: %s", filepath.Dir(mgr.AcmeScript), line)
+		}
 		if strings.Contains(line, "--set-default-ca --server letsencrypt") {
 			sawCA = true
 		}
@@ -199,7 +220,8 @@ func TestDNSWildcardCredentialVaultMaskAndSubdomainReuse(t *testing.T) {
 
 	secretVal := "cf_super_secret_token_987654321"
 	runner.onCall = func(c recordedCall) CmdResult {
-		if len(c.args) > 0 && c.args[0] == "--issue" {
+		args := stripHomeArgs(c.args)
+		if len(args) > 0 && args[0] == "--issue" {
 			// Verify secret passed via env, and print secret in output to ensure redaction
 			foundEnv := false
 			for _, kv := range c.env {
@@ -212,13 +234,13 @@ func TestDNSWildcardCredentialVaultMaskAndSubdomainReuse(t *testing.T) {
 			}
 			return CmdResult{Output: "issued with token " + secretVal}
 		}
-		if len(c.args) > 0 && c.args[0] == "--install-cert" {
-			for i := 0; i < len(c.args)-1; i++ {
-				if c.args[i] == "--fullchain-file" {
-					_ = os.WriteFile(c.args[i+1], certPEM, 0o644)
+		if len(args) > 0 && args[0] == "--install-cert" {
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--fullchain-file" {
+					_ = os.WriteFile(args[i+1], certPEM, 0o644)
 				}
-				if c.args[i] == "--key-file" {
-					_ = os.WriteFile(c.args[i+1], keyPEM, 0o600)
+				if args[i] == "--key-file" {
+					_ = os.WriteFile(args[i+1], keyPEM, 0o600)
 				}
 			}
 			return CmdResult{Output: "installed"}

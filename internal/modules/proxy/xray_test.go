@@ -218,7 +218,8 @@ func TestSimpleModeVisionAndXHTTP(t *testing.T) {
 	if !strings.Contains(rawStr, `"method": "raw"`) ||
 		!strings.Contains(rawStr, `"flow": "xtls-rprx-vision"`) ||
 		!strings.Contains(rawStr, `"target": "127.0.0.1:8443"`) ||
-		!strings.Contains(rawStr, `"xver": 1`) {
+		!strings.Contains(rawStr, `"xver": 1`) ||
+		!strings.Contains(rawStr, `"domainStrategy": "UseIPv4v6"`) {
 		t.Fatalf("Vision 自偷配置字段不符合规范:\n%s", rawStr)
 	}
 	if !res.Snapshot.Configured || len(res.Snapshot.ShareLinks) != 1 || !strings.HasPrefix(res.Snapshot.ShareLinks[0].QRDataURL, "data:image/png;base64,") {

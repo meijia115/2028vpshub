@@ -35,6 +35,7 @@ func openTestStore(t *testing.T) *store.Store {
 }
 
 func TestRenderDaeConfigNoGeoipAndHysteriaLinkage(t *testing.T) {
+	// 1) 默认 upstream_supports_ipv6 = false：*_v6 -> block，IPv4 -> cdn_out
 	cfg, err := RenderDaeConfig(
 		"socks5://user:pass@1.2.3.4:1080",
 		"info",
@@ -46,7 +47,8 @@ func TestRenderDaeConfigNoGeoipAndHysteriaLinkage(t *testing.T) {
 			HopEnd:      50000,
 		},
 		[]int{18443, 2222, 443, 22, 2222, 80},
-		[]string{"cloudflare", "fastly", "custom"},
+		[]string{"cloudflare", "fastly", "custom", "cloudflare_v6", "fastly_v6", "custom_v6"},
+		false,
 	)
 	if err != nil {
 		t.Fatalf("RenderDaeConfig failed: %v", err)
@@ -72,6 +74,7 @@ func TestRenderDaeConfigNoGeoipAndHysteriaLinkage(t *testing.T) {
 		"dip(10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, '::1/128', 'fc00::/7', 'fe80::/10') -> direct",
 		"dip(224.0.0.0/3, 'ff00::/8') -> direct",
 		"dport(53) -> must_direct",
+		`dip(ext:"cdn.dat:cloudflare_v6", ext:"cdn.dat:fastly_v6", ext:"cdn.dat:custom_v6") -> block`,
 		`dip(ext:"cdn.dat:cloudflare", ext:"cdn.dat:fastly", ext:"cdn.dat:custom") -> cdn_out`,
 		"fallback: direct",
 	}
@@ -85,13 +88,33 @@ func TestRenderDaeConfigNoGeoipAndHysteriaLinkage(t *testing.T) {
 		t.Errorf("empty akamai tag should not be referenced:\n%s", cfg)
 	}
 
+	// 2) 开启 upstream_supports_ipv6 = true：IPv4 与 *_v6 统一走 cdn_out，不出现 block
+	cfgV6, err := RenderDaeConfig(
+		"socks5://user:pass@1.2.3.4:1080",
+		"info",
+		HysteriaPortInfo{},
+		[]int{18443, 22},
+		[]string{"cloudflare", "fastly", "cloudflare_v6", "fastly_v6"},
+		true,
+	)
+	if err != nil {
+		t.Fatalf("RenderDaeConfig v6 enabled failed: %v", err)
+	}
+	if strings.Contains(cfgV6, "-> block") {
+		t.Fatalf("should NOT block ipv6 cdn when upstream_supports_ipv6=true:\n%s", cfgV6)
+	}
+	wantUnified := `dip(ext:"cdn.dat:cloudflare", ext:"cdn.dat:fastly", ext:"cdn.dat:cloudflare_v6", ext:"cdn.dat:fastly_v6") -> cdn_out`
+	if !strings.Contains(cfgV6, wantUnified) {
+		t.Fatalf("expected unified v4+v6 cdn_out rule, got:\n%s", cfgV6)
+	}
+
 	// 拒绝注入字符
 	for _, bad := range []string{
 		"socks5://a:b@host:1080'\nrouting{}",
 		"socks5://a:b@host:1080\nbad",
 		"ftp://host:21",
 	} {
-		if _, err := RenderDaeConfig(bad, "info", HysteriaPortInfo{}, nil, nil); err == nil {
+		if _, err := RenderDaeConfig(bad, "info", HysteriaPortInfo{}, nil, nil, false); err == nil {
 			t.Errorf("expected error for malicious/unsupported node link %q", bad)
 		}
 	}
@@ -107,29 +130,33 @@ func TestGeoIPListProtobufRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeGeoIPList failed: %v", err)
 	}
-	if strings.Join(tags, ",") != "cloudflare,fastly,custom" {
-		t.Fatalf("unexpected active tags: %v", tags)
+	wantTags := "cloudflare,fastly,custom,cloudflare_v6"
+	if strings.Join(tags, ",") != wantTags {
+		t.Fatalf("unexpected active tags: got %v want %s", tags, wantTags)
 	}
 
 	groups, err := DecodeGeoIPList(data)
 	if err != nil {
 		t.Fatalf("DecodeGeoIPList failed: %v", err)
 	}
-	if len(groups) != 3 {
-		t.Fatalf("expected 3 groups, got %d", len(groups))
+	if len(groups) != 4 {
+		t.Fatalf("expected 4 split v4/v6 groups, got %d", len(groups))
 	}
-	if groups[0].CountryCode != "CLOUDFLARE" || len(groups[0].CIDRs) != 2 {
-		t.Fatalf("unexpected CLOUDFLARE group: %+v", groups[0])
+	if groups[0].CountryCode != "CLOUDFLARE" || len(groups[0].CIDRs) != 1 {
+		t.Fatalf("unexpected CLOUDFLARE v4 group: %+v", groups[0])
 	}
 	// 主机位须已被清零为 104.16.0.0/13
 	if got := net.IP(groups[0].CIDRs[0].IP).String(); got != "104.16.0.0" || groups[0].CIDRs[0].Prefix != 13 {
 		t.Fatalf("expected masked 104.16.0.0/13, got %s/%d", got, groups[0].CIDRs[0].Prefix)
 	}
-	if len(groups[0].CIDRs[1].IP) != 16 || groups[0].CIDRs[1].Prefix != 32 {
-		t.Fatalf("expected IPv6 16-byte /32 CIDR, got len=%d prefix=%d", len(groups[0].CIDRs[1].IP), groups[0].CIDRs[1].Prefix)
-	}
 	if groups[2].CountryCode != "CUSTOM" || len(groups[2].CIDRs) != 1 {
-		t.Fatalf("unexpected CUSTOM group: %+v", groups[2])
+		t.Fatalf("unexpected CUSTOM v4 group: %+v", groups[2])
+	}
+	if groups[3].CountryCode != "CLOUDFLARE_V6" || len(groups[3].CIDRs) != 1 {
+		t.Fatalf("unexpected CLOUDFLARE_V6 group: %+v", groups[3])
+	}
+	if len(groups[3].CIDRs[0].IP) != 16 || groups[3].CIDRs[0].Prefix != 32 {
+		t.Fatalf("expected IPv6 16-byte /32 CIDR, got len=%d prefix=%d", len(groups[3].CIDRs[0].IP), groups[3].CIDRs[0].Prefix)
 	}
 }
 
@@ -306,8 +333,8 @@ func TestUpdateCDNListsNoSilentFallbackAndRollback(t *testing.T) {
 	}
 	goodDatBytes, _ := os.ReadFile(datPath)
 	groups, err := DecodeGeoIPList(goodDatBytes)
-	if err != nil || len(groups) != 3 {
-		t.Fatalf("expected 3 non-empty groups in cdn.dat, got len=%d err=%v", len(groups), err)
+	if err != nil || len(groups) != 4 {
+		t.Fatalf("expected 4 non-empty split v4/v6 groups in cdn.dat, got len=%d err=%v", len(groups), err)
 	}
 
 	// 4) 启用配置后，如果后续更新触发 validate 失败，必须双文件回滚
