@@ -17,6 +17,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/modules/certs"
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
+	"github.com/meijia115/2028vpshub/internal/modules/notify"
 	"github.com/meijia115/2028vpshub/internal/modules/proxy"
 	"github.com/meijia115/2028vpshub/internal/modules/sites"
 )
@@ -54,27 +55,36 @@ type Options struct {
 	Sites *sites.Handler
 	// Proxy 允许注入定制的代理服务（Xray）Handler（为空时自动创建默认实例）。
 	Proxy *proxy.Handler
+	// Hysteria 允许注入定制的 Hysteria 2 Handler（为空时自动创建默认实例）。
+	Hysteria *proxy.HysteriaHandler
+	// Notify 允许注入定制的邮件通知 Handler（为空时自动创建默认实例）。
+	Notify *notify.Handler
+	// OnLoginBruteforce 在同一 IP 触发防爆破锁定时异步触发告警（可选）。
+	OnLoginBruteforce func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int)
 	// FirewallPortSync 在修改面板端口前联动放行新端口；返回 (synced, notice, err)。
 	FirewallPortSync func(ctx context.Context, newPort int) (bool, string, error)
 }
 
 // Server 提供入口路径隔离、登录鉴权、2FA、人机验证、仪表盘、软件商城、防火墙、设置与审计日志 API。
 type Server struct {
-	store            *store.Store
-	audit            *audit.Logger
-	webSubFS         fs.FS
-	version          string
-	commit           string
-	captchaVerifier  CaptchaVerifier
-	portChecker      func(host string, port int) error
-	dashboard        *dashboard.Handler
-	firewall         *firewall.Handler
-	appstore         *appstore.Handler
-	certs            *certs.Handler
-	sites            *sites.Handler
-	proxy            *proxy.Handler
-	firewallPortSync func(ctx context.Context, newPort int) (bool, string, error)
-	mux              *http.ServeMux
+	store             *store.Store
+	audit             *audit.Logger
+	webSubFS          fs.FS
+	version           string
+	commit            string
+	captchaVerifier   CaptchaVerifier
+	portChecker       func(host string, port int) error
+	dashboard         *dashboard.Handler
+	firewall          *firewall.Handler
+	appstore          *appstore.Handler
+	certs             *certs.Handler
+	sites             *sites.Handler
+	proxy             *proxy.Handler
+	hysteria          *proxy.HysteriaHandler
+	notify            *notify.Handler
+	onLoginBruteforce func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int)
+	firewallPortSync  func(ctx context.Context, newPort int) (bool, string, error)
+	mux               *http.ServeMux
 }
 
 // NewServer 创建并装配全部 M1.1 HTTP 路由。
@@ -142,23 +152,38 @@ func NewServer(opts Options) (*Server, error) {
 	} else if ph.Identity == nil {
 		ph.Identity = identityFn
 	}
+	hh := opts.Hysteria
+	if hh == nil {
+		hh = proxy.NewHysteriaHandler(proxy.NewHysteriaManager(opts.Store, aud), identityFn)
+	} else if hh.Identity == nil {
+		hh.Identity = identityFn
+	}
+	nh := opts.Notify
+	if nh == nil {
+		nh = notify.NewHandler(notify.NewService(opts.Store, aud), identityFn)
+	} else if nh.Identity == nil {
+		nh.Identity = identityFn
+	}
 
 	s := &Server{
-		store:            opts.Store,
-		audit:            aud,
-		webSubFS:         subFS,
-		version:          opts.Version,
-		commit:           opts.Commit,
-		captchaVerifier:  cv,
-		portChecker:      pc,
-		dashboard:        dash,
-		firewall:         fw,
-		appstore:         as,
-		certs:            ch,
-		sites:            sh,
-		proxy:            ph,
-		firewallPortSync: opts.FirewallPortSync,
-		mux:              http.NewServeMux(),
+		store:             opts.Store,
+		audit:             aud,
+		webSubFS:          subFS,
+		version:           opts.Version,
+		commit:            opts.Commit,
+		captchaVerifier:   cv,
+		portChecker:       pc,
+		dashboard:         dash,
+		firewall:          fw,
+		appstore:          as,
+		certs:             ch,
+		sites:             sh,
+		proxy:             ph,
+		hysteria:          hh,
+		notify:            nh,
+		onLoginBruteforce: opts.OnLoginBruteforce,
+		firewallPortSync:  opts.FirewallPortSync,
+		mux:               http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -238,10 +263,22 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/proxy/xray/advanced", s.requireAuth(http.HandlerFunc(s.proxy.HandleSaveAdvanced)))
 	s.mux.Handle("POST /api/proxy/xray/raw", s.requireAuth(http.HandlerFunc(s.proxy.HandleSaveRaw)))
 
+	// 模块 5.2：代理服务 — Hysteria 2（app/v2.14.1，双模式 + 端口跳跃 + 防火墙联动）
+	s.mux.Handle("GET /api/proxy/hysteria", s.requireAuth(http.HandlerFunc(s.hysteria.HandleStatus)))
+	s.mux.Handle("POST /api/proxy/hysteria/generate", s.requireAuth(http.HandlerFunc(s.hysteria.HandleGenerate)))
+	s.mux.Handle("POST /api/proxy/hysteria/simple", s.requireAuth(http.HandlerFunc(s.hysteria.HandleSaveSimple)))
+	s.mux.Handle("POST /api/proxy/hysteria/advanced", s.requireAuth(http.HandlerFunc(s.hysteria.HandleSaveAdvanced)))
+	s.mux.Handle("POST /api/proxy/hysteria/raw", s.requireAuth(http.HandlerFunc(s.hysteria.HandleSaveRaw)))
+
 	// 模块 10.1：防火墙管理（nftables 独立表 + SSH/面板端口硬锁定）
 	s.mux.Handle("GET /api/firewall/rules", s.requireAuth(http.HandlerFunc(s.firewall.HandleList)))
 	s.mux.Handle("POST /api/firewall/rules", s.requireAuth(http.HandlerFunc(s.firewall.HandleAdd)))
 	s.mux.Handle("DELETE /api/firewall/rules/{id}", s.requireAuth(http.HandlerFunc(s.firewall.HandleDelete)))
+
+	// 模块 10.2：邮件通知（纯 Go SMTP + 附件 + 7 类独立告警事件）
+	s.mux.Handle("GET /api/notify/config", s.requireAuth(http.HandlerFunc(s.notify.HandleGetConfig)))
+	s.mux.Handle("PUT /api/notify/config", s.requireAuth(http.HandlerFunc(s.notify.HandleSaveConfig)))
+	s.mux.Handle("POST /api/notify/test", s.requireAuth(http.HandlerFunc(s.notify.HandleSendTest)))
 
 	// 原生零构建静态前端（全部内嵌进 embed.FS）
 	if s.webSubFS != nil {

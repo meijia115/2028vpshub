@@ -1,5 +1,6 @@
 import { apiGet, apiPost } from "../api.js";
 import { copyText, esc, toast } from "../ui.js";
+import { mountHysteriaSection } from "./proxy_hysteria.js";
 
 function splitLines(text) {
   return String(text || "")
@@ -28,6 +29,7 @@ export function renderProxyPage(container, { navigate } = {}) {
   let snap = null;
   let draftSecrets = null; // 仅点击“生成新密钥”后暂存在前端，保存才落盘
   let reloadRefreshTimer = null;
+  let cleanupHysteria = null;
 
   container.innerHTML = `
     <div class="page-header">
@@ -428,20 +430,18 @@ export function renderProxyPage(container, { navigate } = {}) {
         </div>
       </details>
 
-      <div class="card px-section px-pending-card">
-        <div class="card-head" style="margin-bottom:0">
-          <div>
-            <h2 style="display:flex;align-items:center;gap:8px">
-              Hysteria 2（高速 UDP / 端口跳跃抗审查）
-              <span class="badge warn">待 M3 阶段开放</span>
-            </h2>
-            <p class="card-sub" style="margin-bottom:0">本阶段（M2.3）严格聚焦 Xray v26.11.9。Hysteria 2 配置、Salamander 混淆、一键端口跳跃与防火墙联动将在 M3 阶段开放，此处不提供未实现的假按钮。</p>
-          </div>
-        </div>
-      </div>
+      <div id="px-hysteria-slot"></div>
     `;
 
     bindEvents();
+    if (typeof cleanupHysteria === "function") {
+      cleanupHysteria();
+      cleanupHysteria = null;
+    }
+    const hySlot = document.getElementById("px-hysteria-slot");
+    if (hySlot) {
+      cleanupHysteria = mountHysteriaSection(hySlot, { navigate });
+    }
   }
 
   function renderClientRow(c, idx) {
@@ -679,5 +679,6 @@ export function renderProxyPage(container, { navigate } = {}) {
   return () => {
     disposed = true;
     if (reloadRefreshTimer) window.clearTimeout(reloadRefreshTimer);
+    if (typeof cleanupHysteria === "function") cleanupHysteria();
   };
 }

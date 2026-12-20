@@ -262,6 +262,114 @@ func (s *Service) run() Runner {
 	return defaultRunner
 }
 
+// ManagedUDPRule 描述由业务模块（如 Hysteria 2）自动联动的 UDP 放行规则。
+type ManagedUDPRule struct {
+	PortSpec string
+	Comment  string
+}
+
+// SyncManagedUDPRules 幂等同步某业务模块自动管理的 UDP accept 规则：
+// - 仅清理 oldSpecs 中且备注前缀匹配 commentPrefix 的旧规则（绝不误删用户手工规则与受保护端口）。
+// - 缺失的 newRules 自动补齐；变更时通过 AtomicWriteAndReload + `nft -c -f` 原子应用，失败自动回滚。
+func (s *Service) SyncManagedUDPRules(ctx context.Context, oldSpecs []string, newRules []ManagedUDPRule, commentPrefix string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.Store == nil {
+		return errors.New("防火墙服务缺少有效的 Store")
+	}
+
+	prefix := strings.TrimSpace(commentPrefix)
+	desired := map[string]string{}
+	var desiredOrder []string
+	for _, r := range newRules {
+		_, norm, err := ParsePortSpec(r.PortSpec)
+		if err != nil {
+			return fmt.Errorf("联动放行端口格式不合法：%w", err)
+		}
+		if _, exists := desired[norm]; !exists {
+			desiredOrder = append(desiredOrder, norm)
+		}
+		comment := SanitizeComment(r.Comment)
+		if prefix != "" && !strings.HasPrefix(comment, prefix) {
+			comment = SanitizeComment(prefix + " " + comment)
+		}
+		desired[norm] = comment
+	}
+
+	oldSet := map[string]bool{}
+	for _, spec := range oldSpecs {
+		if _, norm, err := ParsePortSpec(spec); err == nil {
+			oldSet[norm] = true
+		}
+	}
+
+	existing, err := s.Store.ListFirewallRules(ctx)
+	if err != nil {
+		return err
+	}
+
+	existingAcceptUDP := map[string]store.FirewallRule{}
+	var toDelete []store.FirewallRule
+	for _, r := range existing {
+		if r.Protocol != "udp" || r.Action != "accept" {
+			continue
+		}
+		existingAcceptUDP[r.PortSpec] = r
+		_, stillWanted := desired[r.PortSpec]
+		if !stillWanted && oldSet[r.PortSpec] {
+			if prefix == "" || strings.HasPrefix(r.Comment, prefix) {
+				toDelete = append(toDelete, r)
+			}
+		}
+	}
+
+	var toAdd []ManagedUDPRule
+	for _, norm := range desiredOrder {
+		if _, exists := existingAcceptUDP[norm]; !exists {
+			toAdd = append(toAdd, ManagedUDPRule{PortSpec: norm, Comment: desired[norm]})
+		}
+	}
+
+	if len(toDelete) == 0 && len(toAdd) == 0 {
+		return nil
+	}
+
+	var addedIDs []int64
+	var deletedRules []store.FirewallRule
+	rollbackDB := func() {
+		for _, id := range addedIDs {
+			_ = s.Store.DeleteFirewallRule(ctx, id)
+		}
+		for _, r := range deletedRules {
+			_, _ = s.Store.AddFirewallRule(ctx, r.Protocol, r.PortSpec, r.Action, r.Comment)
+		}
+	}
+
+	for _, r := range toDelete {
+		if err := s.Store.DeleteFirewallRule(ctx, r.ID); err != nil {
+			rollbackDB()
+			return err
+		}
+		deletedRules = append(deletedRules, r)
+	}
+	for _, r := range toAdd {
+		created, err := s.Store.AddFirewallRule(ctx, "udp", r.PortSpec, "accept", r.Comment)
+		if err != nil {
+			rollbackDB()
+			return err
+		}
+		addedIDs = append(addedIDs, created.ID)
+	}
+
+	pp := s.ProtectedPorts(ctx)
+	if err := s.applyLocked(ctx, pp); err != nil {
+		rollbackDB()
+		return err
+	}
+	return nil
+}
+
 // CheckNFTAvailable 检测本机是否安装 nft 命令（供前端状态提示）。
 func (s *Service) CheckNFTAvailable() bool {
 	_, err := exec.LookPath("nft")

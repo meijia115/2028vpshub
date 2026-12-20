@@ -157,6 +157,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.audit.Log(r.Context(), req.Username, clientIP, "auth", "login_failed", detail)
 		if nextLock.Locked {
+			if s.onLoginBruteforce != nil {
+				go s.onLoginBruteforce(context.Background(), clientIP, req.Username, nextLock.FailCount, settings.LockoutMinutes)
+			}
 			remainSec := int(math.Ceil(time.Until(nextLock.LockedUntil).Seconds()))
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
 				"ok":                  false,

@@ -28,6 +28,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/modules/certs"
 	"github.com/meijia115/2028vpshub/internal/modules/dashboard"
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
+	"github.com/meijia115/2028vpshub/internal/modules/notify"
 	"github.com/meijia115/2028vpshub/internal/modules/proxy"
 	"github.com/meijia115/2028vpshub/internal/modules/sites"
 )
@@ -149,6 +150,36 @@ func cmdServe(args []string) error {
 	siteHandler := sites.NewHandler(sites.NewManager(st, aud), nil)
 	proxyMgr := proxy.NewManager(st, aud)
 	proxyHandler := proxy.NewHandler(proxyMgr, nil)
+	hyMgr := proxy.NewHysteriaManager(st, aud)
+	hyMgr.FirewallSyncFn = func(ctx context.Context, oldSpecs []string, newMainPort int, newHopSpec string) (bool, string, error) {
+		if !fwSvc.CheckNFTAvailable() {
+			return false, "当前系统未安装 nftables，未执行防火墙 UDP 端口联动", nil
+		}
+		desired := []firewall.ManagedUDPRule{
+			{PortSpec: strconv.Itoa(newMainPort), Comment: "Hysteria 2 主端口（自动联动）"},
+		}
+		if newHopSpec != "" {
+			desired = append(desired, firewall.ManagedUDPRule{
+				PortSpec: newHopSpec,
+				Comment:  "Hysteria 2 端口跳跃（自动联动）",
+			})
+		}
+		if err := fwSvc.SyncManagedUDPRules(ctx, oldSpecs, desired, "Hysteria 2"); err != nil {
+			return false, "", err
+		}
+		if newHopSpec != "" {
+			return true, fmt.Sprintf("已在防火墙放行 UDP %d 与跳跃段 %s（并持久化至 %s）", newMainPort, newHopSpec, hyMgr.NFTPath), nil
+		}
+		return true, fmt.Sprintf("已在防火墙放行 UDP %d（已清理旧端口跳跃规则）", newMainPort), nil
+	}
+	if fwSvc.CheckNFTAvailable() {
+		if err := hyMgr.EnsurePortHoppingOnStartup(context.Background()); err != nil {
+			fmt.Fprintf(os.Stderr, "[WARN] 启动自动重载 Hysteria 2 端口跳跃表失败: %v\n", err)
+		}
+	}
+	hyHandler := proxy.NewHysteriaHandler(hyMgr, nil)
+	notifySvc := notify.NewService(st, aud)
+	notifyHandler := notify.NewHandler(notifySvc, nil)
 	apiSrv, err := api.NewServer(api.Options{
 		Store:     st,
 		Audit:     aud,
@@ -161,6 +192,16 @@ func cmdServe(args []string) error {
 		Certs:     certHandler,
 		Sites:     siteHandler,
 		Proxy:     proxyHandler,
+		Hysteria:  hyHandler,
+		Notify:    notifyHandler,
+		OnLoginBruteforce: func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int) {
+			subj := "[VPS Hub 安全告警] 检测到面板登录爆破并已临时锁定"
+			body := fmt.Sprintf("来源 IP：%s\n尝试用户名：%s\n连续失败次数：%d 次\n临时锁定时长：%d 分钟\n触发时间：%s\n\n如非本人操作，建议检查入口路径与 2FA 设置。",
+				clientIP, username, failCount, lockoutMinutes, time.Now().Format("2006-01-02 15:04:05 MST"))
+			if err := notifySvc.SendAlert(ctx, notify.EventLoginBruteforce, subj, body); err != nil {
+				fmt.Fprintf(os.Stderr, "[WARN] 发送登录爆破告警邮件失败: %v\n", err)
+			}
+		},
 		FirewallPortSync: func(ctx context.Context, newPort int) (bool, string, error) {
 			if !fwSvc.CheckNFTAvailable() {
 				return false, "当前系统未安装 nftables，未执行防火墙规则联动（请在真机确认新端口已放行）", nil

@@ -7,6 +7,7 @@ import { renderSitesPage } from "./pages/sites.js";
 import { renderCertsPage } from "./pages/certs.js";
 import { renderProxyPage } from "./pages/proxy.js";
 import { renderFirewallPage } from "./pages/firewall.js";
+import { renderNotifyPage } from "./pages/notify.js";
 import { renderSettingsPage } from "./pages/settings.js";
 
 const NAV_ENABLED = [
@@ -14,14 +15,14 @@ const NAV_ENABLED = [
   { id: "appstore", label: "软件商城", desc: "按需安装管理", icon: "store" },
   { id: "sites", label: "网站管理", desc: "Caddy/PHP/反代", icon: "globe" },
   { id: "certs", label: "SSL 证书", desc: "acme.sh 自动续签", icon: "cert" },
-  { id: "proxy", label: "代理服务", desc: "Xray 443 自偷", icon: "bolt" },
+  { id: "proxy", label: "代理服务", desc: "Xray / Hysteria 2", icon: "bolt" },
   { id: "firewall", label: "防火墙管理", desc: "端口防锁死", icon: "shield" },
+  { id: "notify", label: "邮件通知", desc: "SMTP 与告警", icon: "mail" },
   { id: "settings", label: "面板管理与安全", desc: "账密/2FA/日志", icon: "lock" },
 ];
 
 const NAV_PENDING = [
-  { label: "分流与防超额", phase: "M3" },
-  { label: "邮件通知", phase: "M3" },
+  { label: "分流与防超额", phase: "M3.2" },
   { label: "网盘与离线下载", phase: "M4" },
   { label: "网站自动保活", phase: "M5" },
   { label: "加密备份", phase: "M5" },
@@ -35,6 +36,7 @@ const ICONS = {
   cert: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1a5 5 0 0 0-3.2 8.837V15l3.2-1.7 3.2 1.7V9.837A5 5 0 0 0 8 1Zm0 1.5a3.5 3.5 0 1 1 0 7 3.5 3.5 0 0 1 0-7Zm0 1.25a2.25 2.25 0 1 0 0 4.5 2.25 2.25 0 0 0 0-4.5Z"/></svg>`,
   bolt: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M9.504.43a1.516 1.516 0 0 1 2.437 1.713L10.415 5.5h2.123c1.57 0 2.346 1.909 1.22 3.004l-7.34 7.142a1.249 1.249 0 0 1-.871.354h-.302a1.25 1.25 0 0 1-1.157-1.723L5.633 10.5H3.462c-1.57 0-2.346-1.909-1.22-3.004L9.504.429Z"/></svg>`,
   lock: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M4 4a4 4 0 0 1 8 0v2h.25c.966 0 1.75.784 1.75 1.75v5.5A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25v-5.5C2 6.784 2.784 6 3.75 6H4Zm8.25 3.5h-8.5a.25.25 0 0 0-.25.25v5.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25v-5.5a.25.25 0 0 0-.25-.25ZM10.5 6V4a2.5 2.5 0 1 0-5 0v2Z"/></svg>`,
+  mail: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M1.75 2h12.5c.966 0 1.75.784 1.75 1.75v8.5A1.75 1.75 0 0 1 14.25 14H1.75A1.75 1.75 0 0 1 0 12.25v-8.5C0 2.784.784 2 1.75 2ZM1.5 12.251c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25V5.809L8.38 9.397a.75.75 0 0 1-.76 0L1.5 5.809v6.442Zm13-8.181v-.32a.25.25 0 0 0-.25-.25H1.75a.25.25 0 0 0-.25.25v.32L8 7.88Z"/></svg>`,
   dot: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="8" r="3" opacity="0.55"/></svg>`,
 };
 
@@ -144,7 +146,7 @@ function renderShell() {
           <div class="brand-logo">VH</div>
           <div class="brand-meta">
             <div class="brand-title">VPS Hub</div>
-            <div class="brand-ver">${esc(state.version)} · M2.3</div>
+            <div class="brand-ver">${esc(state.version)} · M3.1</div>
           </div>
         </div>
 
@@ -255,6 +257,8 @@ function navigate(pageId) {
     state.cleanupPage = renderProxyPage(container, { navigate });
   } else if (pageId === "firewall") {
     state.cleanupPage = renderFirewallPage(container);
+  } else if (pageId === "notify") {
+    state.cleanupPage = renderNotifyPage(container);
   } else if (pageId === "settings") {
     state.cleanupPage = renderSettingsPage(container, {
       onUsernameChanged: (name) => {
