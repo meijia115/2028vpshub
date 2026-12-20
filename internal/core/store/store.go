@@ -219,6 +219,17 @@ func (s *Store) migrate(ctx context.Context) error {
 			updated_at TEXT NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_sites_is_panel ON sites(is_panel);`,
+		`CREATE TABLE IF NOT EXISTS traffic_cycles (
+			cycle_key TEXT PRIMARY KEY,
+			iface TEXT NOT NULL DEFAULT '',
+			accumulated_tx_bytes INTEGER NOT NULL DEFAULT 0,
+			last_kernel_tx_bytes INTEGER NOT NULL DEFAULT 0,
+			last_sampled_at TEXT NOT NULL DEFAULT '',
+			alerted_thresholds TEXT NOT NULL DEFAULT '[]',
+			guard_triggered INTEGER NOT NULL DEFAULT 0,
+			guard_action TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {

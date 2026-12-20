@@ -19,6 +19,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
 	"github.com/meijia115/2028vpshub/internal/modules/notify"
 	"github.com/meijia115/2028vpshub/internal/modules/proxy"
+	"github.com/meijia115/2028vpshub/internal/modules/routing"
 	"github.com/meijia115/2028vpshub/internal/modules/sites"
 )
 
@@ -59,6 +60,8 @@ type Options struct {
 	Hysteria *proxy.HysteriaHandler
 	// Notify 允许注入定制的邮件通知 Handler（为空时自动创建默认实例）。
 	Notify *notify.Handler
+	// Routing 允许注入定制的分流与防超额 Handler（为空时自动创建默认实例）。
+	Routing *routing.Handler
 	// OnLoginBruteforce 在同一 IP 触发防爆破锁定时异步触发告警（可选）。
 	OnLoginBruteforce func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int)
 	// FirewallPortSync 在修改面板端口前联动放行新端口；返回 (synced, notice, err)。
@@ -82,6 +85,7 @@ type Server struct {
 	proxy             *proxy.Handler
 	hysteria          *proxy.HysteriaHandler
 	notify            *notify.Handler
+	routing           *routing.Handler
 	onLoginBruteforce func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int)
 	firewallPortSync  func(ctx context.Context, newPort int) (bool, string, error)
 	mux               *http.ServeMux
@@ -164,6 +168,12 @@ func NewServer(opts Options) (*Server, error) {
 	} else if nh.Identity == nil {
 		nh.Identity = identityFn
 	}
+	rh := opts.Routing
+	if rh == nil {
+		rh = routing.NewHandler(routing.NewDaeManager(opts.Store, aud, nil), routing.NewTrafficGuard(opts.Store, aud), identityFn)
+	} else if rh.Identity == nil {
+		rh.Identity = identityFn
+	}
 
 	s := &Server{
 		store:             opts.Store,
@@ -181,6 +191,7 @@ func NewServer(opts Options) (*Server, error) {
 		proxy:             ph,
 		hysteria:          hh,
 		notify:            nh,
+		routing:           rh,
 		onLoginBruteforce: opts.OnLoginBruteforce,
 		firewallPortSync:  opts.FirewallPortSync,
 		mux:               http.NewServeMux(),
@@ -269,6 +280,17 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/proxy/hysteria/simple", s.requireAuth(http.HandlerFunc(s.hysteria.HandleSaveSimple)))
 	s.mux.Handle("POST /api/proxy/hysteria/advanced", s.requireAuth(http.HandlerFunc(s.hysteria.HandleSaveAdvanced)))
 	s.mux.Handle("POST /api/proxy/hysteria/raw", s.requireAuth(http.HandlerFunc(s.hysteria.HandleSaveRaw)))
+
+	// 模块 6：分流与防超额专区（dae v1.1.0 CDN 白名单分流 + 月流量统计与防超额保护）
+	s.mux.Handle("GET /api/routing/dae", s.requireAuth(http.HandlerFunc(s.routing.HandleDaeStatus)))
+	s.mux.Handle("POST /api/routing/dae/save", s.requireAuth(http.HandlerFunc(s.routing.HandleDaeSave)))
+	s.mux.Handle("POST /api/routing/dae/test-node", s.requireAuth(http.HandlerFunc(s.routing.HandleDaeTestNode)))
+	s.mux.Handle("POST /api/routing/dae/update-lists", s.requireAuth(http.HandlerFunc(s.routing.HandleDaeUpdateLists)))
+	s.mux.Handle("POST /api/routing/dae/custom-cidrs", s.requireAuth(http.HandlerFunc(s.routing.HandleDaeSaveCustomCIDRs)))
+	s.mux.Handle("GET /api/routing/traffic", s.requireAuth(http.HandlerFunc(s.routing.HandleTrafficStatus)))
+	s.mux.Handle("PUT /api/routing/traffic/config", s.requireAuth(http.HandlerFunc(s.routing.HandleTrafficSaveConfig)))
+	s.mux.Handle("POST /api/routing/traffic/sample", s.requireAuth(http.HandlerFunc(s.routing.HandleTrafficSample)))
+	s.mux.Handle("POST /api/routing/traffic/release", s.requireAuth(http.HandlerFunc(s.routing.HandleTrafficRelease)))
 
 	// 模块 10.1：防火墙管理（nftables 独立表 + SSH/面板端口硬锁定）
 	s.mux.Handle("GET /api/firewall/rules", s.requireAuth(http.HandlerFunc(s.firewall.HandleList)))

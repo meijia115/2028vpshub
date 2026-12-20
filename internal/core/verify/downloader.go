@@ -170,6 +170,20 @@ func (d *Downloader) fetchBytes(ctx context.Context, source, url string, maxByte
 	return data, nil
 }
 
+// FetchListFile 按指定源拉取 lists/ 目录下的文本清单或校验文件（如 dae-cdn-ips.md、lists-sha256.txt）。
+// 严格只请求指定源，失败时返回 *SourceError 供上层弹窗征求用户同意，绝不静默切源。
+func (d *Downloader) FetchListFile(ctx context.Context, source, filename string) ([]byte, error) {
+	name := strings.TrimSpace(filename)
+	if name == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+		return nil, fmt.Errorf("非法的清单文件名: %q", filename)
+	}
+	src, url, err := d.resolveURL(source, "lists/"+name, "raw/main/lists/"+name)
+	if err != nil {
+		return nil, err
+	}
+	return d.fetchBytes(ctx, src, url, maxManifestSizeBytes)
+}
+
 // FetchAndVerifyDepsManifest 按指定源拉取并验签 deps-manifest.json（绝不静默切源）。
 func (d *Downloader) FetchAndVerifyDepsManifest(ctx context.Context, source string) (*DepsManifest, []byte, error) {
 	raw, err := d.fetchAndVerifyManifestRaw(ctx, "deps", source)

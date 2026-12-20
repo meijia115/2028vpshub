@@ -30,6 +30,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/modules/firewall"
 	"github.com/meijia115/2028vpshub/internal/modules/notify"
 	"github.com/meijia115/2028vpshub/internal/modules/proxy"
+	"github.com/meijia115/2028vpshub/internal/modules/routing"
 	"github.com/meijia115/2028vpshub/internal/modules/sites"
 )
 
@@ -180,6 +181,39 @@ func cmdServe(args []string) error {
 	hyHandler := proxy.NewHysteriaHandler(hyMgr, nil)
 	notifySvc := notify.NewService(st, aud)
 	notifyHandler := notify.NewHandler(notifySvc, nil)
+
+	daeMgr := routing.NewDaeManager(st, aud, dl)
+	daeMgr.HysteriaInfoFn = func(ctx context.Context) routing.HysteriaPortInfo {
+		snap, err := hyMgr.Snapshot(ctx)
+		if err != nil || !snap.Configured || snap.Config == nil {
+			return routing.HysteriaPortInfo{}
+		}
+		port, perr := proxy.ParseListenPort(snap.Config.Listen)
+		if perr != nil {
+			return routing.HysteriaPortInfo{}
+		}
+		return routing.HysteriaPortInfo{
+			Configured:  true,
+			MainPort:    port,
+			PortHopping: snap.Meta.PortHopping,
+			HopStart:    snap.Meta.HopStart,
+			HopEnd:      snap.Meta.HopEnd,
+		}
+	}
+	trafficGuard := routing.NewTrafficGuard(st, aud)
+	trafficGuard.ProtectedPortsFn = func(ctx context.Context) firewall.ProtectedPorts {
+		return fwSvc.ProtectedPorts(ctx)
+	}
+	trafficGuard.AlertFn = notifySvc.SendAlert
+	if fwSvc.CheckNFTAvailable() {
+		if err := trafficGuard.EnsureGuardOnStartup(context.Background()); err != nil {
+			fmt.Fprintf(os.Stderr, "[WARN] 启动自动重载月流量防超额阻断表失败: %v\n", err)
+		}
+	}
+	trafficGuard.Start()
+	defer trafficGuard.Stop()
+	routingHandler := routing.NewHandler(daeMgr, trafficGuard, nil)
+
 	apiSrv, err := api.NewServer(api.Options{
 		Store:     st,
 		Audit:     aud,
@@ -194,6 +228,7 @@ func cmdServe(args []string) error {
 		Proxy:     proxyHandler,
 		Hysteria:  hyHandler,
 		Notify:    notifyHandler,
+		Routing:   routingHandler,
 		OnLoginBruteforce: func(ctx context.Context, clientIP, username string, failCount, lockoutMinutes int) {
 			subj := "[VPS Hub 安全告警] 检测到面板登录爆破并已临时锁定"
 			body := fmt.Sprintf("来源 IP：%s\n尝试用户名：%s\n连续失败次数：%d 次\n临时锁定时长：%d 分钟\n触发时间：%s\n\n如非本人操作，建议检查入口路径与 2FA 设置。",
