@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "[ERROR] 请使用 root 或 sudo 运行 vps_uninstall。" >&2
+  exit 1
+fi
+
+CLI_CMDS=(vps_info vps_restart vps_reset vps_update vps_restore vps_uninstall)
+
+echo "============================================================"
+echo "  VPS Hub 安全卸载向导"
+echo "============================================================"
+echo "1) 仅卸载面板主程序，保留面板数据（/var/lib/vpshub）、Xray、Caddy 与网站数据（推荐）"
+echo "2) 彻底清理面板及底座组件（Xray / Caddy / 防火墙独立表 / 面板数据）"
+echo "3) 取消退出"
+echo ""
+read -r -p "请选择操作编号 [1-3，默认 3]: " choice
+
+case "${choice:-3}" in
+  1)
+    echo "正在停用并移除 vpshub 面板服务与主程序..."
+    systemctl disable --now vpshub >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/vpshub.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    rm -f /usr/local/bin/vpshub
+    for cmd in "${CLI_CMDS[@]}"; do
+      rm -f "/usr/local/bin/${cmd}"
+    done
+    echo ""
+    echo "[OK] 已仅卸载 VPS Hub 面板。"
+    echo "已保留：/var/lib/vpshub、Xray、Caddy、/etc/nftables.d/vpshub.nft 及 /var/www 网站数据。"
+    ;;
+  2)
+    echo ""
+    echo "[警告] 彻底清理将删除："
+    echo "  - vpshub、xray、caddy 的 systemd 服务与二进制文件"
+    echo "  - /var/lib/vpshub（面板数据库、账号、自签证书）"
+    echo "  - /usr/local/etc/xray、/etc/caddy、/etc/nftables.d/vpshub.nft"
+    echo "  - 独立防火墙表 table inet vpshub（不清空系统其他防火墙表）"
+    echo "  - 全部 6 个 vps_* 快捷命令"
+    echo "  （为防误删业务文件，/var/www 目录不会被自动删除，如需删除请手动确认）"
+    echo ""
+    read -r -p "如确认彻底清理，请输入大写 DELETE: " confirm
+    if [ "${confirm}" != "DELETE" ]; then
+      echo "未输入 DELETE，已取消卸载。"
+      exit 0
+    fi
+
+    for svc in vpshub xray caddy; do
+      systemctl disable --now "${svc}" >/dev/null 2>&1 || true
+      rm -f "/etc/systemd/system/${svc}.service"
+    done
+    systemctl daemon-reload >/dev/null 2>&1 || true
+
+    if command -v nft >/dev/null 2>&1; then
+      nft delete table inet vpshub >/dev/null 2>&1 || true
+    fi
+    rm -f /etc/nftables.d/vpshub.nft
+
+    rm -f /usr/local/bin/vpshub /usr/local/bin/xray /usr/local/bin/caddy
+    rm -rf /var/lib/vpshub /usr/local/etc/xray /etc/caddy /usr/local/share/xray
+    for cmd in "${CLI_CMDS[@]}"; do
+      rm -f "/usr/local/bin/${cmd}"
+    done
+    echo ""
+    echo "[OK] 彻底清理完成。请手动检查 /var/www 网站目录（如不再需要可自行删除）。"
+    ;;
+  *)
+    echo "已取消卸载。"
+    exit 0
+    ;;
+esac

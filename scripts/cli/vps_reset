@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BIN="/usr/local/bin/vpshub"
+if [ ! -x "${BIN}" ]; then
+  echo "[ERROR] 未找到面板主程序：${BIN}" >&2
+  exit 1
+fi
+
+"${BIN}" reset "$@"
+rc=$?
+if [ ${rc} -eq 0 ]; then
+  echo ""
+  echo "提示：如修改了监听端口、入口路径或关闭了 2FA/IP 限制，请执行 vps_restart 使新配置立即生效。"
+fi
+exit ${rc}

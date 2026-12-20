@@ -59,6 +59,56 @@ func TestEnsureSelfSignedCertIncludesSAN(t *testing.T) {
 	}
 }
 
+func TestInitSubcommand(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("VPSHUB_INIT_PASSWORD", "InitSubCmdPass88!")
+
+	if err := run([]string{
+		"init",
+		"--data-dir", dataDir,
+		"--port", "20443",
+		"--entry-path", "/safe-entry",
+		"--source", "github",
+		"--username", "boss",
+		"--tls-san", "203.0.113.10",
+	}); err != nil {
+		t.Fatalf("init subcommand failed: %v", err)
+	}
+
+	paths := config.ResolvePaths(dataDir)
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	s, err := st.LoadSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Port != 20443 || s.EntryPath != "/safe-entry" || s.PreferredSource != config.SourceGitHub || s.AdminUsername != "boss" {
+		t.Fatalf("unexpected settings after init: %+v", s)
+	}
+	_, h, err := st.GetAdminAuth(ctx)
+	if err != nil || !store.VerifyPassword("InitSubCmdPass88!", h) {
+		t.Fatal("password was not persisted by init subcommand")
+	}
+
+	// 二次执行 init 不应覆盖现有配置
+	t.Setenv("VPSHUB_INIT_PASSWORD", "ShouldNotOverride99!")
+	if err := run([]string{"init", "--data-dir", dataDir, "--port", "21443", "--source", "alwaysdata"}); err != nil {
+		t.Fatalf("second init failed: %v", err)
+	}
+	s2, err := st.LoadSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.Port != 20443 || s2.PreferredSource != config.SourceGitHub {
+		t.Fatalf("second init overwrote existing settings: %+v", s2)
+	}
+}
+
 func TestVersionInfoAndResetCommands(t *testing.T) {
 	if err := run([]string{"--version"}); err != nil {
 		t.Fatalf("--version failed: %v", err)

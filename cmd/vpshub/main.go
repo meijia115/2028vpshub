@@ -49,6 +49,8 @@ func run(args []string) error {
 			return nil
 		case "info":
 			return cmdInfo(args[1:])
+		case "init":
+			return cmdInit(args[1:])
 		case "reset":
 			return cmdReset(args[1:])
 		case "serve":
@@ -195,6 +197,85 @@ func cmdServe(args []string) error {
 		defer cancel()
 		return httpSrv.Shutdown(shutCtx)
 	}
+}
+
+func cmdInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	dataDir := fs.String("data-dir", "/var/lib/vpshub", "面板数据目录（SQLite 与自签 TLS 证书）")
+	port := fs.Int("port", 0, "首次初始化数据库时的面板端口")
+	entryPath := fs.String("entry-path", "", "首次初始化数据库时的入口路径")
+	source := fs.String("source", "", "首次初始化数据库时的首选下载源（alwaysdata/github）")
+	username := fs.String("username", "", "首次初始化数据库时的管理员用户名")
+	password := fs.String("password", "", "首次初始化数据库时的管理员密码（推荐改用环境变量 VPSHUB_INIT_PASSWORD）")
+	tlsSAN := fs.String("tls-san", "", "附加写入自签证书 SAN 的 IP 或域名（多个用逗号分隔）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if _, err := verify.ParsePublicKeyBase64(vpshub.PublicKeyBytes); err != nil {
+		return fmt.Errorf("内嵌 Ed25519 公钥校验失败: %w", err)
+	}
+
+	initPass := *password
+	if initPass == "" {
+		initPass = os.Getenv("VPSHUB_INIT_PASSWORD")
+	}
+	if initPass != "" {
+		if err := config.ValidatePassword(initPass); err != nil {
+			return err
+		}
+	}
+
+	paths := config.ResolvePaths(*dataDir)
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	initialized, genPass, err := st.EnsureDefaults(ctx, store.Defaults{
+		Port:            *port,
+		EntryPath:       *entryPath,
+		PreferredSource: *source,
+		AdminUsername:   *username,
+		AdminPassword:   initPass,
+	})
+	if err != nil {
+		return fmt.Errorf("初始化数据库默认值失败: %w", err)
+	}
+
+	settings, err := st.LoadSettings(ctx)
+	if err != nil {
+		return fmt.Errorf("加载面板配置失败: %w", err)
+	}
+
+	var extraSANs []string
+	if strings.TrimSpace(*tlsSAN) != "" {
+		extraSANs = append(extraSANs, *tlsSAN)
+	}
+	if settings.BoundDomain != "" {
+		extraSANs = append(extraSANs, settings.BoundDomain)
+	}
+	_, created, err := EnsureSelfSignedCert(paths.TLSCertPath, paths.TLSKeyPath, extraSANs)
+	if err != nil {
+		return fmt.Errorf("准备自签 TLS 证书失败: %w", err)
+	}
+
+	if initialized {
+		fmt.Printf("已完成初始化：端口=%d，入口路径=%s，用户=%s，首选源=%s\n",
+			settings.Port, settings.EntryPath, settings.AdminUsername, settings.PreferredSource)
+		if genPass != "" {
+			fmt.Printf("自动生成的初始管理员密码：%s\n", genPass)
+		}
+	} else {
+		fmt.Printf("检测到已有数据库，已保留现有配置：端口=%d，入口路径=%s，用户=%s，首选源=%s\n",
+			settings.Port, settings.EntryPath, settings.AdminUsername, settings.PreferredSource)
+	}
+	if created {
+		fmt.Printf("已生成自签 ECDSA TLS 证书：%s\n", paths.TLSCertPath)
+	}
+	return nil
 }
 
 func cmdInfo(args []string) error {

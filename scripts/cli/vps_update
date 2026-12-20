@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 与仓库 keys/ed25519_public.key 完全一致的 Ed25519 公钥（单行 Base64，解码后 32 字节）
+VPSHUB_ED25519_PUB_B64="NEA/mAdSr5Q+cR8N/XIgthwAqpLkbcJU/3uEdT5Qdoc="
+# RFC 8410 Ed25519 SubjectPublicKeyInfo 固定 12 字节 DER 前缀
+VPSHUB_ED25519_SPKI_PREFIX_HEX="302a300506032b6570032100"
+
+ALWAYSDATA_BASE="https://guitu.alwaysdata.net"
+GITHUB_REPO="meijia115/2028vpshub"
+BIN="/usr/local/bin/vpshub"
+DATA_DIR="/var/lib/vpshub"
+OVERRIDE_SOURCE=""
+FORCE_REINSTALL=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --source)
+      OVERRIDE_SOURCE="${2:-}"
+      shift 2
+      ;;
+    --data-dir)
+      DATA_DIR="${2:-/var/lib/vpshub}"
+      shift 2
+      ;;
+    --force)
+      FORCE_REINSTALL=1
+      shift
+      ;;
+    -h|--help)
+      echo "用法: vps_update [--source alwaysdata|github] [--data-dir /var/lib/vpshub] [--force]"
+      exit 0
+      ;;
+    *)
+      echo "[ERROR] 未知参数：$1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "[ERROR] 请使用 root 或 sudo 运行 vps_update。" >&2
+  exit 1
+fi
+
+for cmd in curl openssl python3 sha256sum; do
+  if ! command -v "${cmd}" >/dev/null 2>&1; then
+    echo "[ERROR] 缺少基础命令 ${cmd}，请先执行 apt-get update && apt-get install -y curl openssl python3 coreutils。" >&2
+    exit 1
+  fi
+done
+
+if [ ! -x "${BIN}" ]; then
+  echo "[ERROR] 未找到已安装的面板主程序：${BIN}" >&2
+  exit 1
+fi
+
+detect_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo "amd64" ;;
+    aarch64|arm64) echo "arm64" ;;
+    *)
+      echo "[ERROR] 不支持的 CPU 架构：$(uname -m)（仅支持 amd64 / arm64）" >&2
+      exit 1
+      ;;
+  esac
+}
+
+verify_ed25519_sig() {
+  local data_file="$1"
+  local sig_file="$2"
+  local workdir="$3"
+  local pub_der="${workdir}/vpshub_pub.der"
+  local sig_bin="${workdir}/manifest_sig.bin"
+
+  rm -f "${pub_der}" "${sig_bin}"
+  if ! python3 - "$VPSHUB_ED25519_PUB_B64" "$VPSHUB_ED25519_SPKI_PREFIX_HEX" "$sig_file" "$pub_der" "$sig_bin" <<'PY'
+import base64
+import binascii
+import sys
+from pathlib import Path
+
+pub_b64, prefix_hex, sig_path, out_pub, out_sig = sys.argv[1:6]
+pub_raw = base64.b64decode("".join(pub_b64.split()), validate=True)
+if len(pub_raw) != 32:
+    raise SystemExit("内置 Ed25519 公钥长度异常")
+prefix = bytes.fromhex(prefix_hex)
+if len(prefix) != 12:
+    raise SystemExit("Ed25519 SPKI DER 前缀长度异常")
+sig_text = Path(sig_path).read_text(encoding="utf-8")
+sig_clean = "".join(sig_text.strip().split())
+try:
+    sig_raw = base64.b64decode(sig_clean, validate=True)
+except (binascii.Error, ValueError) as exc:
+    raise SystemExit(f"签名文件 Base64 格式无效: {exc}")
+if len(sig_raw) != 64:
+    raise SystemExit(f"签名长度异常：预期 64 字节，实际 {len(sig_raw)} 字节")
+Path(out_pub).write_bytes(prefix + pub_raw)
+Path(out_sig).write_bytes(sig_raw)
+PY
+  then
+    rm -f "${pub_der}" "${sig_bin}"
+    return 1
+  fi
+
+  if ! openssl pkeyutl -verify -pubin -inkey "${pub_der}" -keyform DER -rawin -in "${data_file}" -sigfile "${sig_bin}" >/dev/null 2>&1; then
+    rm -f "${pub_der}" "${sig_bin}"
+    echo "[ERROR] Ed25519 签名校验失败！清单文件可能被篡改或密钥不匹配。" >&2
+    return 1
+  fi
+  rm -f "${pub_der}" "${sig_bin}"
+  return 0
+}
+
+verify_sha256() {
+  local target_file="$1"
+  local expected="$2"
+  local actual
+  actual="$(sha256sum "${target_file}" | awk '{print $1}')"
+  if [ "${actual}" != "${expected}" ]; then
+    echo "[ERROR] 文件 SHA-256 校验失败：预期 ${expected}，实际 ${actual}" >&2
+    return 1
+  fi
+  return 0
+}
+
+other_source() {
+  if [ "$1" = "alwaysdata" ]; then
+    echo "github"
+  else
+    echo "alwaysdata"
+  fi
+}
+
+source_label() {
+  if [ "$1" = "alwaysdata" ]; then
+    echo "Alwaysdata（${ALWAYSDATA_BASE}/）"
+  else
+    echo "GitHub Releases（${GITHUB_REPO}）"
+  fi
+}
+
+ask_switch_source() {
+  local failed_src="$1"
+  local reason="$2"
+  local fallback_src
+  fallback_src="$(other_source "${failed_src}")"
+
+  echo ""
+  echo "[WARN] 从 $(source_label "${failed_src}") 拉取失败：${reason}" >&2
+  echo "遵循安全原则，不会静默切换下载源。" >&2
+  if [ -r /dev/tty ]; then
+    read -r -p "是否临时切换到另一源 $(source_label "${fallback_src}") 重试？[y/N] " ans </dev/tty
+    case "${ans:-N}" in
+      [Yy]|[Yy][Ee][Ss]) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+manifest_url() {
+  local src="$1"
+  local name="$2"
+  if [ "${src}" = "alwaysdata" ]; then
+    echo "${ALWAYSDATA_BASE}/panel/${name}"
+  else
+    echo "https://github.com/${GITHUB_REPO}/releases/latest/download/${name}"
+  fi
+}
+
+download_asset_url() {
+  local src="$1"
+  local ad_path="$2"
+  local gh_path="$3"
+  if [ "${src}" = "alwaysdata" ]; then
+    echo "${ALWAYSDATA_BASE}/${ad_path}"
+  else
+    echo "https://github.com/${GITHUB_REPO}/${gh_path}"
+  fi
+}
+
+ARCH="$(detect_arch)"
+INFO_JSON="$("${BIN}" info --data-dir "${DATA_DIR}" --json 2>/dev/null || echo '{}')"
+CURRENT_VER="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("version","unknown"))' <<<"${INFO_JSON}")"
+SAVED_SRC="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("preferred_source","alwaysdata"))' <<<"${INFO_JSON}")"
+
+ACTIVE_SRC="${OVERRIDE_SOURCE:-${SAVED_SRC}}"
+if [ "${ACTIVE_SRC}" != "alwaysdata" ] && [ "${ACTIVE_SRC}" != "github" ]; then
+  ACTIVE_SRC="alwaysdata"
+fi
+
+WORKDIR="$(mktemp -d -t vpshub_update_XXXXXX)"
+cleanup() {
+  rm -rf "${WORKDIR}"
+}
+trap cleanup EXIT
+
+echo "当前面板版本：${CURRENT_VER} | 架构：${ARCH} | 首选源：$(source_label "${ACTIVE_SRC}")"
+
+fetch_manifest_with_confirm() {
+  local src="$1"
+  local m_url s_url
+  m_url="$(manifest_url "${src}" "panel-manifest.json")"
+  s_url="$(manifest_url "${src}" "panel-manifest.sig")"
+
+  if ! curl -fsSL --connect-timeout 15 --max-time 60 -o "${WORKDIR}/panel-manifest.json" "${m_url}"; then
+    return 1
+  fi
+  if ! curl -fsSL --connect-timeout 15 --max-time 60 -o "${WORKDIR}/panel-manifest.sig" "${s_url}"; then
+    return 2
+  fi
+  if ! verify_ed25519_sig "${WORKDIR}/panel-manifest.json" "${WORKDIR}/panel-manifest.sig" "${WORKDIR}"; then
+    return 3
+  fi
+  return 0
+}
+
+if ! fetch_manifest_with_confirm "${ACTIVE_SRC}"; then
+  rc=$?
+  case "${rc}" in
+    1) reason="下载 panel-manifest.json 失败" ;;
+    2) reason="下载 panel-manifest.sig 失败" ;;
+    *) reason="panel-manifest Ed25519 签名校验失败" ;;
+  esac
+  if [ "${rc}" -eq 3 ]; then
+    echo "[ERROR] 已拦截不安全的清单：${reason}。" >&2
+    exit 1
+  fi
+  if ask_switch_source "${ACTIVE_SRC}" "${reason}"; then
+    ACTIVE_SRC="$(other_source "${ACTIVE_SRC}")"
+    if ! fetch_manifest_with_confirm "${ACTIVE_SRC}"; then
+      echo "[ERROR] 切换至 $(source_label "${ACTIVE_SRC}") 后仍然失败，升级已中止。" >&2
+      exit 1
+    fi
+  else
+    echo "已取消升级。"
+    exit 1
+  fi
+fi
+
+echo "[OK] panel-manifest.json Ed25519 验签通过（来源：${ACTIVE_SRC}）。"
+
+PARSED="$(python3 - "${WORKDIR}/panel-manifest.json" "${ARCH}" <<'PY'
+import json
+import sys
+
+manifest_path, arch = sys.argv[1:3]
+with open(manifest_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+version = data.get("version", "")
+for b in data.get("binaries", []):
+    if b.get("arch") == arch:
+        print(version)
+        print(b["filename"])
+        print(b["sha256"])
+        print(b["alwaysdata_path"])
+        print(b["github_path"])
+        raise SystemExit(0)
+raise SystemExit(f"清单中未找到架构 {arch} 的面板二进制")
+PY
+)"
+
+LATEST_VER="$(sed -n '1p' <<<"${PARSED}")"
+BIN_NAME="$(sed -n '2p' <<<"${PARSED}")"
+BIN_SHA="$(sed -n '3p' <<<"${PARSED}")"
+BIN_AD_PATH="$(sed -n '4p' <<<"${PARSED}")"
+BIN_GH_PATH="$(sed -n '5p' <<<"${PARSED}")"
+
+echo "远端最新版本：${LATEST_VER} | 目标包：${BIN_NAME}"
+
+if [ "${LATEST_VER}" = "${CURRENT_VER}" ] && [ "${FORCE_REINSTALL}" -ne 1 ]; then
+  echo "[OK] 当前已是最新版本（${CURRENT_VER}），无需升级。如需强制重装请加 --force。"
+  exit 0
+fi
+
+fetch_binary() {
+  local src="$1"
+  local url
+  url="$(download_asset_url "${src}" "${BIN_AD_PATH}" "${BIN_GH_PATH}")"
+  echo "正在下载：${url}"
+  curl -fsSL --connect-timeout 15 --max-time 300 -o "${WORKDIR}/${BIN_NAME}" "${url}"
+}
+
+if ! fetch_binary "${ACTIVE_SRC}"; then
+  if ask_switch_source "${ACTIVE_SRC}" "下载 ${BIN_NAME} 失败"; then
+    ACTIVE_SRC="$(other_source "${ACTIVE_SRC}")"
+    if ! fetch_binary "${ACTIVE_SRC}"; then
+      echo "[ERROR] 切换至 $(source_label "${ACTIVE_SRC}") 下载仍然失败，升级已中止。" >&2
+      exit 1
+    fi
+  else
+    echo "已取消升级。"
+    exit 1
+  fi
+fi
+
+verify_sha256 "${WORKDIR}/${BIN_NAME}" "${BIN_SHA}"
+echo "[OK] ${BIN_NAME} SHA-256 校验通过。"
+
+BACKUP_BIN="${WORKDIR}/vpshub.bak"
+cp -a "${BIN}" "${BACKUP_BIN}"
+install -m 0755 "${WORKDIR}/${BIN_NAME}" "${BIN}.new"
+mv -f "${BIN}.new" "${BIN}"
+
+echo "正在重启 vpshub 服务以应用新版本..."
+systemctl restart vpshub
+sleep 1
+if systemctl is-active --quiet vpshub; then
+  echo "[OK] 面板已成功升级至 ${LATEST_VER}，所有数据与配置均已保留。"
+  exit 0
+else
+  echo "[ERROR] 新版本启动失败，正在自动回滚至旧版本..." >&2
+  install -m 0755 "${BACKUP_BIN}" "${BIN}.rollback"
+  mv -f "${BIN}.rollback" "${BIN}"
+  systemctl restart vpshub || true
+  echo "[WARN] 已回滚至旧版本，请检查日志：journalctl -u vpshub -n 50 --no-pager" >&2
+  exit 1
+fi

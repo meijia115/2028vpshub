@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BIN="/usr/local/bin/vpshub"
+if [ ! -x "${BIN}" ]; then
+  echo "[ERROR] 未找到面板主程序：${BIN}" >&2
+  exit 1
+fi
+
+# 若显式要求 --json，直接透传确保脚本解析纯净
+for arg in "$@"; do
+  if [ "${arg}" = "--json" ]; then
+    exec "${BIN}" info "$@"
+  fi
+done
+
+"${BIN}" info "$@"
+
+echo ""
+echo "=== 底座服务状态 ==="
+if command -v systemctl >/dev/null 2>&1; then
+  for svc in vpshub xray caddy; do
+    if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1 && systemctl list-unit-files "${svc}.service" | grep -q "^${svc}.service"; then
+      state="$(systemctl is-active "${svc}" 2>/dev/null || true)"
+      enabled="$(systemctl is-enabled "${svc}" 2>/dev/null || true)"
+      printf "  %-8s : %s (开机自启: %s)\n" "${svc}" "${state:-unknown}" "${enabled:-unknown}"
+    else
+      printf "  %-8s : 未注册 systemd 服务\n" "${svc}"
+    fi
+  done
+else
+  echo "  当前环境无 systemctl，跳过服务状态检测。"
+fi
+
+echo ""
+echo "=== 系统资源摘要 ==="
+if [ -r /proc/uptime ]; then
+  uptime_str="$(uptime -p 2>/dev/null || uptime 2>/dev/null || echo '未知')"
+  echo "  运行时长 : ${uptime_str}"
+fi
+if command -v free >/dev/null 2>&1; then
+  mem_line="$(free -h | awk '/^Mem:/ {print "已用 "$3" / 总计 "$2" (可用 "$7")"}')"
+  swap_line="$(free -h | awk '/^Swap:/ {print "已用 "$3" / 总计 "$2}')"
+  echo "  物理内存 : ${mem_line:-未知}"
+  echo "  Swap 空间: ${swap_line:-未启用}"
+fi
+if command -v df >/dev/null 2>&1; then
+  disk_line="$(df -h / | awk 'NR==2 {print "已用 "$3" / 总计 "$2" ("$5")"}')"
+  echo "  根分区 / : ${disk_line:-未知}"
+fi

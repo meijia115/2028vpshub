@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "[ERROR] 请使用 root 或 sudo 运行 vps_restart。" >&2
+  exit 1
+fi
+
+DO_ALL=0
+DO_XRAY=0
+DO_CADDY=0
+PANEL_ONLY=0
+
+for arg in "$@"; do
+  case "${arg}" in
+    --all|-a) DO_ALL=1 ;;
+    --xray) DO_XRAY=1 ;;
+    --caddy) DO_CADDY=1 ;;
+    --panel-only) PANEL_ONLY=1 ;;
+    -h|--help)
+      echo "用法: vps_restart [--panel-only | --all | --xray | --caddy]"
+      exit 0
+      ;;
+    *)
+      echo "[ERROR] 未知参数：${arg}" >&2
+      echo "用法: vps_restart [--panel-only | --all | --xray | --caddy]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+echo "正在重启 VPS Hub 面板服务（vpshub）..."
+systemctl restart vpshub
+sleep 1
+if systemctl is-active --quiet vpshub; then
+  echo "[OK] vpshub 已成功重启并运行中。"
+else
+  echo "[ERROR] vpshub 重启后未处于运行状态，请查看日志：journalctl -u vpshub -n 50 --no-pager" >&2
+  exit 1
+fi
+
+if [ "${DO_ALL}" -eq 1 ]; then
+  DO_XRAY=1
+  DO_CADDY=1
+elif [ "${PANEL_ONLY}" -eq 0 ] && [ "${DO_XRAY}" -eq 0 ] && [ "${DO_CADDY}" -eq 0 ] && [ -t 0 ]; then
+  echo ""
+  read -r -p "是否同时重载/重启 Xray 与 Caddy？[y/N] " ans
+  case "${ans:-N}" in
+    [Yy]|[Yy][Ee][Ss])
+      DO_XRAY=1
+      DO_CADDY=1
+      ;;
+  esac
+fi
+
+if [ "${DO_XRAY}" -eq 1 ]; then
+  if systemctl list-unit-files xray.service >/dev/null 2>&1 && systemctl list-unit-files xray.service | grep -q "^xray.service"; then
+    if [ -x /usr/local/bin/xray ] && [ -f /usr/local/etc/xray/config.json ]; then
+      echo "正在校验并重启 Xray..."
+      if /usr/local/bin/xray run -test -config /usr/local/etc/xray/config.json >/dev/null 2>&1; then
+        systemctl restart xray
+        echo "[OK] Xray 已重启（状态：$(systemctl is-active xray 2>/dev/null || echo unknown)）。"
+      else
+        echo "[WARN] Xray 配置校验失败，已跳过重启以免中断现有服务。" >&2
+      fi
+    else
+      systemctl restart xray
+      echo "[OK] Xray 已重启。"
+    fi
+  else
+    echo "[WARN] 未检测到 xray.service，已跳过。"
+  fi
+fi
+
+if [ "${DO_CADDY}" -eq 1 ]; then
+  if systemctl list-unit-files caddy.service >/dev/null 2>&1 && systemctl list-unit-files caddy.service | grep -q "^caddy.service"; then
+    if [ -x /usr/local/bin/caddy ] && [ -f /etc/caddy/Caddyfile ]; then
+      echo "正在校验并重载 Caddy..."
+      if /usr/local/bin/caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1; then
+        systemctl reload caddy || systemctl restart caddy
+        echo "[OK] Caddy 已重载（状态：$(systemctl is-active caddy 2>/dev/null || echo unknown)）。"
+      else
+        echo "[WARN] Caddyfile 校验失败，已跳过重载以免影响线上站点。" >&2
+      fi
+    else
+      systemctl reload caddy || systemctl restart caddy
+      echo "[OK] Caddy 已重载。"
+    fi
+  else
+    echo "[WARN] 未检测到 caddy.service，已跳过。"
+  fi
+fi
