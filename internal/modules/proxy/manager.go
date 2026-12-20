@@ -917,7 +917,8 @@ func (m *Manager) validateFile(tmpPath string) error {
 	if m.ValidateFn != nil {
 		return m.ValidateFn(tmpPath)
 	}
-	cmd := exec.Command(m.xrayBin(), "run", "-test", "-config", tmpPath)
+	// 双保险：AtomicWriteAndReload 已保留 .json 后缀，同时显式指定 -format json，彻底杜绝 Failed to get format。
+	cmd := exec.Command(m.xrayBin(), "run", "-test", "-format", "json", "-c", tmpPath)
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf

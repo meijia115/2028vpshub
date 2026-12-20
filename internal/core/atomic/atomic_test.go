@@ -131,3 +131,40 @@ func TestAtomicWriteNewFileReloadFailureRemovesFile(t *testing.T) {
 		t.Fatalf("expected newly created file to be removed on rollback, statErr=%v", statErr)
 	}
 }
+
+func TestAtomicWritePreservesFileExtension(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		filename string
+		wantExt  string
+	}{
+		{"config.json", ".tmp.json"},
+		{"config.yaml", ".tmp.yaml"},
+		{"config.dae", ".tmp.dae"},
+		{"config.toml", ".tmp.toml"},
+		{"Caddyfile", ".tmp"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.filename, func(t *testing.T) {
+			target := filepath.Join(dir, tc.filename)
+			var seenTmp string
+			err := AtomicWriteAndReload(WriteOptions{
+				Path:    target,
+				Content: []byte("ok\n"),
+				Validate: func(tmpPath string) error {
+					seenTmp = tmpPath
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("AtomicWriteAndReload(%s) 失败: %v", tc.filename, err)
+			}
+			base := filepath.Base(seenTmp)
+			wantPrefix := "." + tc.filename + "."
+			if len(base) <= len(wantPrefix)+len(tc.wantExt) || base[:len(wantPrefix)] != wantPrefix || base[len(base)-len(tc.wantExt):] != tc.wantExt {
+				t.Fatalf("临时文件名 %q 不符合前缀 %q 与后缀 %q 约定", base, wantPrefix, tc.wantExt)
+			}
+		})
+	}
+}

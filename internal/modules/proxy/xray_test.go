@@ -570,3 +570,53 @@ func TestProxyHTTPRoutes(t *testing.T) {
 		t.Fatalf("POST raw validate_only 异常: code=%d body=%s", w.Code, w.Body.String())
 	}
 }
+
+func TestValidateCommandPassesFormatJSON(t *testing.T) {
+	_, _, mgr, _ := newTestEnv(t)
+	defer mgr.WaitPendingReload()
+
+	fakeXray := filepath.Join(t.TempDir(), "fake-xray")
+	argsFile := filepath.Join(t.TempDir(), "args.txt")
+	// 模拟真实 Xray：必须同时具备 -format json 且配置路径以 .json 结尾，否则模拟 Failed to get format 报错退出。
+	script := `#!/bin/sh
+printf '%s\n' "$@" > "` + argsFile + `"
+fmt=""
+cfg=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -format) fmt="$2"; shift 2 ;;
+    -c|-config) cfg="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$fmt" != "json" ]; then
+  echo "core: missing -format json" >&2
+  exit 1
+fi
+case "$cfg" in
+  *.json) exit 0 ;;
+  *) echo "core: Failed to get format of $cfg" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(fakeXray, []byte(script), 0o755); err != nil {
+		t.Fatalf("写入 fake-xray 失败: %v", err)
+	}
+	mgr.XrayBin = fakeXray
+	mgr.ValidateFn = nil
+
+	if _, err := mgr.SaveSimple(context.Background(), proxy.SimpleSaveRequest{
+		Scheme:         proxy.SchemeVision,
+		TargetType:     proxy.TargetExternal,
+		ExternalTarget: "www.microsoft.com:443",
+	}); err != nil {
+		t.Fatalf("SaveSimple 通过 fake-xray 校验失败: %v", err)
+	}
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("读取 fake-xray 参数失败: %v", err)
+	}
+	got := strings.Fields(string(rawArgs))
+	if len(got) != 6 || got[0] != "run" || got[1] != "-test" || got[2] != "-format" || got[3] != "json" || got[4] != "-c" || !strings.HasSuffix(got[5], ".tmp.json") {
+		t.Fatalf("xray 校验命令参数不符合预期（必须带 -format json -c *.tmp.json），实际 args=%q", got)
+	}
+}

@@ -61,8 +61,12 @@ func AtomicWriteAndReload(opts WriteOptions) error {
 		return fmt.Errorf("读取目标文件状态 %s 失败: %w", target, err)
 	}
 
-	// 1. 写入同目录临时文件
-	tmpFile, err := os.CreateTemp(dir, "."+base+".*.tmp")
+	// 1. 写入同目录临时文件（保留目标原始扩展名，兼容 Xray/yaml/dae/toml 等按后缀识别格式的校验器）
+	tmpPattern := "." + base + ".*.tmp"
+	if ext := filepath.Ext(base); ext != "" {
+		tmpPattern += ext
+	}
+	tmpFile, err := os.CreateTemp(dir, tmpPattern)
 	if err != nil {
 		return fmt.Errorf("创建临时文件失败: %w", err)
 	}
