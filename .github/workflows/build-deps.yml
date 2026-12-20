@@ -1,0 +1,169 @@
+name: Build & Publish Dependencies
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '目标 GitHub Release 标签（默认 deps-latest）'
+        required: false
+        default: 'deps-latest'
+        type: string
+      dry_run:
+        description: '仅核对 8 款官方包 Tag 与资产名（不下载/不签名/不发布）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-deps
+  cancel-in-progress: false
+
+jobs:
+  # =========================================================================
+  # [M0.3 预留扩展点] 后续在此处插入自编译并行 Job：
+  #   - build-php:   使用 crazywhalecc/static-php-cli 3.0.1 静态编译 PHP 8.3.38
+  #                  （含 libwebp,libjpeg,libpng,freetype + exif 验收）
+  #   - build-aria2: 从 aria2-1.37.0.tar.gz 静态编译 Aria2 1.37.0 (amd64/arm64)
+  # 并在下方 build-and-publish 的 needs 中加入 [build-php, build-aria2]，
+  # 通过 --extra-manifest 将自编译产物的清单合入 deps-manifest.json 一并签名发布。
+  # =========================================================================
+
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check verification toolchain
+        run: |
+          set -euo pipefail
+          openssl version
+          readelf --version | head -n 1
+          file --version | head -n 1
+          command -v ldd >/dev/null && echo "ldd: available"
+
+      - name: Fetch, verify static binaries and build manifest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'deps-latest' }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          ARGS=(--output-dir dist/deps --release-tag "$RELEASE_TAG" --source-commit "$GITHUB_SHA")
+          # [M0.3 预留] 若存在扩展清单文件（如 PHP / Aria2），自动传入 --extra-manifest
+          if [ -d dist/deps/extra ]; then
+            for mf in dist/deps/extra/*.json; do
+              [ -f "$mf" ] && ARGS+=(--extra-manifest "$mf")
+            done
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python3 scripts/ci/build_deps.py "${ARGS[@]}"
+
+      - name: Sign deps-manifest.json with Ed25519
+        if: ${{ !inputs.dry_run }}
+        env:
+          ED25519_PRIVATE_KEY: ${{ secrets.ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ED25519_PRIVATE_KEY:-}" ]; then
+            echo "::error::缺少必需的 GitHub Secret: ED25519_PRIVATE_KEY"
+            exit 1
+          fi
+          python3 scripts/ci/ed25519_tool.py sign \
+            --input dist/deps/deps-manifest.json \
+            --output dist/deps/deps-manifest.sig \
+            --private-key-env ED25519_PRIVATE_KEY
+
+      - name: Self-verify signature with repository public key
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/ed25519_tool.py verify \
+            --input dist/deps/deps-manifest.json \
+            --sig dist/deps/deps-manifest.sig \
+            --public-key-file keys/ed25519_public.key
+
+      - name: Validate local bundle & 800 MiB capacity guard
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/sync_alwaysdata_deps.py \
+            --deps-dir dist/deps \
+            --max-mb 800 \
+            --dry-run
+
+      - name: Publish assets to GitHub Releases
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'deps-latest' }}
+        run: |
+          set -euo pipefail
+          # 仅创建或更新固定滚动 Release（不含草稿/预发布）
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --title "VPS Hub Dependencies (${RELEASE_TAG})" \
+              --notes "由 build-deps.yml 自动采集、静态验身并完成 Ed25519 签名。" \
+              --latest=false
+          fi
+
+          # 先上传全部软件包，再上传清单与签名
+          FILES=()
+          while IFS= read -r name; do
+            FILES+=("dist/deps/${name}")
+          done < <(python3 -c '
+          import json
+          m = json.load(open("dist/deps/deps-manifest.json", encoding="utf-8"))
+          for p in m["packages"]:
+              for a in p["assets"]:
+                  print(a["filename"])
+          ')
+          FILES+=("dist/deps/deps-manifest.json" "dist/deps/deps-manifest.sig")
+
+          gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber
+
+          # 清理该 Release 下已不在本次清单里的过期资产
+          python3 - "$RELEASE_TAG" <<'PY'
+          import json, subprocess, sys
+          tag = sys.argv[1]
+          m = json.load(open("dist/deps/deps-manifest.json", encoding="utf-8"))
+          allowed = {"deps-manifest.json", "deps-manifest.sig"}
+          for p in m["packages"]:
+              for a in p["assets"]:
+                  allowed.add(a["filename"])
+          out = subprocess.check_output(
+              ["gh", "release", "view", tag, "--json", "assets"],
+              text=True,
+          )
+          assets = json.loads(out).get("assets") or []
+          for asset in assets:
+              name = asset.get("name", "")
+              if name and name not in allowed:
+                  print(f"删除 GitHub Release 过期资产：{name}")
+                  subprocess.check_call(["gh", "release", "delete-asset", tag, name, "--yes"])
+          PY
+
+      - name: Sync packages to Alwaysdata via FTPS & prune obsolete files
+        if: ${{ !inputs.dry_run }}
+        env:
+          ALWAYSDATA_FTP_HOST: ${{ secrets.ALWAYSDATA_FTP_HOST }}
+          ALWAYSDATA_FTP_USER: ${{ secrets.ALWAYSDATA_FTP_USER }}
+          ALWAYSDATA_FTP_PASS: ${{ secrets.ALWAYSDATA_FTP_PASS }}
+          ALWAYSDATA_FTP_ROOT: ${{ secrets.ALWAYSDATA_FTP_ROOT }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/sync_alwaysdata_deps.py \
+            --deps-dir dist/deps \
+            --max-mb 800
