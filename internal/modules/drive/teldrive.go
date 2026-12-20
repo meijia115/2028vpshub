@@ -175,6 +175,8 @@ type SaveTeldriveRequest struct {
 	TGChannelPartLimit     int      `json:"tg_channel_part_limit"`
 	TGChannelNamePrefix    string   `json:"tg_channel_name_prefix"`
 	SecurityIssuer         string   `json:"security_issuer"`
+	SigningKey             string   `json:"signing_key"` // 可选：手动导入已有 signing-key（留空则保留原值或首次自动生成）
+	DataKey                string   `json:"data_key"`    // 可选：手动导入已有 data-key（留空则保留原值或首次自动生成）
 	AllowedUsers           []string `json:"allowed_users"`
 	AccessTokenTTL         string   `json:"access_token_ttl"`
 	RefreshTokenTTL        string   `json:"refresh_token_ttl"`
@@ -1049,8 +1051,19 @@ func (m *Manager) SaveTeldrive(ctx context.Context, req SaveTeldriveRequest) (Te
 		cfg.TGChannelNamePrefix = strings.TrimSpace(req.TGChannelNamePrefix)
 	}
 
-	// [security] 密钥保护：默认保留旧值，仅缺失或明确二次确认轮换时生成
-	if req.RotateKeys && req.ConfirmRotateKeys {
+	// [security] 密钥保护：支持手动导入已有密钥；留空默认保留旧值，仅缺失或明确二次确认轮换时生成
+	customSK := strings.TrimSpace(req.SigningKey)
+	customDK := strings.TrimSpace(req.DataKey)
+	if customSK != "" {
+		if len(customSK) < 32 {
+			return TeldriveView{}, errors.New("自定义 signing-key 长度必须至少为 32 个字符")
+		}
+		cfg.SigningKey = customSK
+	}
+	if customDK != "" {
+		cfg.DataKey = customDK
+	}
+	if req.RotateKeys && req.ConfirmRotateKeys && customSK == "" && customDK == "" {
 		cfg.SigningKey = ""
 		cfg.DataKey = ""
 	}

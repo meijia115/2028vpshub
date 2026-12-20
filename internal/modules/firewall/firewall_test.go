@@ -178,4 +178,21 @@ func TestServiceAddDeleteRollbackAndPanelSync(t *testing.T) {
 	if _, err := svc.DeleteRule(ctx, r443.ID); err != nil {
 		t.Fatalf("DeleteRule 443 failed: %v", err)
 	}
+
+	// 7. 验证 Hysteria 2 联动 SyncManagedUDPRules 后，生成的 nftables 规则仍保留 TCP 80 与 TCP 443
+	err = svc.SyncManagedUDPRules(ctx, nil, []ManagedUDPRule{
+		{PortSpec: "443", Comment: "Hysteria 2 主端口（自动联动）"},
+		{PortSpec: "20000-50000", Comment: "Hysteria 2 端口跳跃（自动联动）"},
+	}, "Hysteria 2")
+	if err != nil {
+		t.Fatalf("SyncManagedUDPRules failed: %v", err)
+	}
+	bAfterHy2, _ := os.ReadFile(nftPath)
+	outHy2 := string(bAfterHy2)
+	if !strings.Contains(outHy2, "tcp dport 80 accept") || !strings.Contains(outHy2, "tcp dport 443 accept") {
+		t.Fatalf("SyncManagedUDPRules dropped core TCP 80/443:\n%s", outHy2)
+	}
+	if !strings.Contains(outHy2, "udp dport 443 accept") || !strings.Contains(outHy2, "udp dport 20000-50000 accept") {
+		t.Fatalf("SyncManagedUDPRules missing Hysteria 2 UDP rules:\n%s", outHy2)
+	}
 }

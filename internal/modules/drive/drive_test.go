@@ -161,6 +161,32 @@ func TestTeldriveSavePreservesKeysAndPerm(t *testing.T) {
 	if sec3["signing_key"] == sec1["signing_key"] || sec3["data_key"] == sec1["data_key"] {
 		t.Fatal("expected new keys after confirmed rotate")
 	}
+
+	// 自定义导入 signing-key 过短时必须拦截
+	if _, err := mgr.SaveTeldrive(ctx, SaveTeldriveRequest{SigningKey: "too-short-key"}); err == nil {
+		t.Fatal("expected short custom signing-key to be rejected")
+	}
+	// 自定义导入合法 signing-key 与 data-key 写入 config.toml，随后留空保存须保留
+	customSK := "custom_imported_signing_key_0123456789abcdef"
+	customDK := "custom_imported_data_key_xyz987654321"
+	if _, err := mgr.SaveTeldrive(ctx, SaveTeldriveRequest{SigningKey: customSK, DataKey: customDK, Actor: "admin"}); err != nil {
+		t.Fatalf("custom key save failed: %v", err)
+	}
+	secCustom, _ := mgr.RevealTeldriveSecrets(ctx, "admin", "127.0.0.1")
+	if secCustom["signing_key"] != customSK || secCustom["data_key"] != customDK {
+		t.Fatalf("expected custom keys persisted, got %+v", secCustom)
+	}
+	if _, err := mgr.SaveTeldrive(ctx, SaveTeldriveRequest{SigningKey: "", DataKey: "", AllowedUsers: []string{"@owner"}, Actor: "admin"}); err != nil {
+		t.Fatalf("blank key save failed: %v", err)
+	}
+	secKeep, _ := mgr.RevealTeldriveSecrets(ctx, "admin", "127.0.0.1")
+	if secKeep["signing_key"] != customSK || secKeep["data_key"] != customDK {
+		t.Fatalf("expected blank save to preserve custom keys, got %+v", secKeep)
+	}
+	tomlBytes, _ := os.ReadFile(tdConf)
+	if !strings.Contains(string(tomlBytes), `signing-key = "`+customSK+`"`) || !strings.Contains(string(tomlBytes), `data-key = "`+customDK+`"`) {
+		t.Fatalf("expected custom keys written to config.toml:\n%s", string(tomlBytes))
+	}
 	if len(unitActions) == 0 {
 		t.Fatal("expected restart action on teldrive.service")
 	}

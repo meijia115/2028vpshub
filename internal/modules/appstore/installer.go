@@ -983,16 +983,17 @@ func (s *Service) configureAndRegister(ctx context.Context, spec AppSpec) (strin
 		return "待在「分流与防超额」完成配置后启动（配置目录已准备，config.dae 将锁定 0600）。", nil
 	case "hysteria":
 		if err := s.writeServiceUnit(ctx, spec, sysops.UnitTemplate{
-			Description:    "Hysteria 2 Server (VPS Hub)",
-			ExecStart:      spec.BinaryPath + " server -c /etc/hysteria/config.yaml",
-			Environment:    []string{"HYSTERIA_DISABLE_UPDATE_CHECK=1"},
-			OOMScoreAdjust: spec.OOMScore,
-			Restart:        "on-failure",
-			LimitNOFILE:    65536,
+			Description:         "Hysteria 2 Server (VPS Hub)",
+			ConditionPathExists: "/etc/hysteria/config.yaml",
+			ExecStart:           spec.BinaryPath + " server -c /etc/hysteria/config.yaml",
+			Environment:         []string{"HYSTERIA_DISABLE_UPDATE_CHECK=1"},
+			OOMScoreAdjust:      spec.OOMScore,
+			Restart:             "on-failure",
+			LimitNOFILE:         65536,
 		}); err != nil {
 			return "", err
 		}
-		return "待在「代理服务」绑定证书与节点参数后启动。", nil
+		return "待在「代理服务」绑定证书与节点参数后启动（已加 ConditionPathExists 防空配置重启风暴）。", nil
 	case "teldrive":
 		if err := s.writeServiceUnit(ctx, spec, sysops.UnitTemplate{
 			Description:    "Teldrive 2.0 (VPS Hub 2.0.17)",
@@ -1165,7 +1166,12 @@ func (s *Service) writeServiceUnit(ctx context.Context, spec AppSpec, tmpl sysop
 		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		_, _ = s.runCmd(rctx, "systemctl", "daemon-reload")
-		_, _ = s.runCmd(rctx, "systemctl", "enable", spec.Unit)
+		// Hysteria 2 若尚未生成配置文件，仅执行 daemon-reload，避免无配置时开机自启/立即启动触发崩溃重启风暴
+		if spec.ID != "hysteria" {
+			_, _ = s.runCmd(rctx, "systemctl", "enable", spec.Unit)
+		} else if _, statErr := os.Stat("/etc/hysteria/config.yaml"); statErr == nil {
+			_, _ = s.runCmd(rctx, "systemctl", "enable", spec.Unit)
+		}
 	}
 	return nil
 }

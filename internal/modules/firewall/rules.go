@@ -233,6 +233,9 @@ func RenderNFTables(protected ProtectedPorts, rules []store.FirewallRule) string
 	if protected.PanelPort > 0 {
 		fmt.Fprintf(&b, "        tcp dport %d accept comment \"vpshub-locked-panel\"\n", protected.PanelPort)
 	}
+	b.WriteString("\n        # 核心 Web 与代理端口（与 install.sh 保持一致，防重写规则时误删断网）\n")
+	b.WriteString("        tcp dport 80 accept comment \"vpshub-http-acme\"\n")
+	b.WriteString("        tcp dport 443 accept comment \"vpshub-xray-443\"\n")
 	b.WriteString("\n        # 自定义规则\n")
 
 	// 过滤掉任何可能尝试封禁 SSH/面板 TCP 端口的异常记录（规则生成层最后一道防线）
@@ -264,7 +267,7 @@ func RenderNFTables(protected ProtectedPorts, rules []store.FirewallRule) string
 					break
 				}
 			}
-			if pr.Start == protected.PanelPort {
+			if pr.Start == protected.PanelPort || pr.Start == 80 || pr.Start == 443 {
 				isSys = true
 			}
 			if isSys {

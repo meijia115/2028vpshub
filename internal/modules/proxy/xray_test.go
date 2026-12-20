@@ -219,6 +219,7 @@ func TestSimpleModeVisionAndXHTTP(t *testing.T) {
 		!strings.Contains(rawStr, `"flow": "xtls-rprx-vision"`) ||
 		!strings.Contains(rawStr, `"target": "127.0.0.1:8443"`) ||
 		!strings.Contains(rawStr, `"xver": 1`) ||
+		!strings.Contains(rawStr, `"sockopt"`) ||
 		!strings.Contains(rawStr, `"domainStrategy": "UseIPv4v6"`) {
 		t.Fatalf("Vision 自偷配置字段不符合规范:\n%s", rawStr)
 	}

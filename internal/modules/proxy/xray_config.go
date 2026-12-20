@@ -676,8 +676,10 @@ func BuildXrayConfig(spec BuildXrayConfigSpec) ([]byte, error) {
 			{
 				"tag":      "direct",
 				"protocol": "freedom",
-				"settings": map[string]any{
-					"domainStrategy": "UseIPv4v6",
+				"streamSettings": map[string]any{
+					"sockopt": map[string]any{
+						"domainStrategy": "UseIPv4v6",
+					},
 				},
 			},
 		},

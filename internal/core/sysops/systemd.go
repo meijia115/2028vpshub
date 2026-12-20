@@ -60,7 +60,8 @@ type UnitTemplate struct {
 	ProtectSystem    string
 	PrivateTmp       bool
 	NoNewPrivileges  bool
-	ExtraService     []string
+	ExtraService        []string
+	ConditionPathExists string
 }
 
 // ValidateUnitName 校验 systemd 单元名，防止命令注入。
@@ -225,6 +226,13 @@ func RenderUnitTemplate(t UnitTemplate) (string, error) {
 	fmt.Fprintf(&b, "After=%s\n", strings.Join(after, " "))
 	if len(t.Wants) > 0 {
 		fmt.Fprintf(&b, "Wants=%s\n", strings.Join(t.Wants, " "))
+	}
+
+	if t.ConditionPathExists != "" {
+		if err := noNewline("ConditionPathExists", t.ConditionPathExists); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "ConditionPathExists=%s\n", strings.TrimSpace(t.ConditionPathExists))
 	}
 
 	b.WriteString("\n[Service]\n")

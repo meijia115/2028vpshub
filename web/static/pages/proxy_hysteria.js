@@ -243,6 +243,7 @@ export function mountHysteriaSection(container, { navigate } = {}) {
               </div>
             </div>
             <p class="field-hint" style="margin-top:6px">开启后自动写入独立表 <span class="mono">table inet hysteria_porthopping</span> 并持久化到 <span class="mono">/etc/nftables.conf</span>（重启不丢失），同时联动防火墙放行主 UDP 端口与跳跃端口段。</p>
+            <p class="field-hint" style="margin-top:4px;color:var(--warn, #d29922)">重要提醒：甲骨文云（OCI）/ AWS / GCP 等云主机还需同时在<strong>云控制台安全组 / 安全列表</strong>中放行入站 <strong>UDP 443</strong> 及上述跳跃端口段，否则客户端 UDP 包会被云防火墙拦截。</p>
           </div>
 
           <div class="field field-full" style="display:flex;gap:10px;align-items:center">

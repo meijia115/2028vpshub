@@ -300,16 +300,18 @@ export function renderDrivePage(container, { navigate } = {}) {
         <details class="drv-details" style="margin-top:12px">
           <summary>安全密钥（<span class="mono">[security] signing-key / data-key</span>，保存默认保留不覆盖）</summary>
           <div class="alert danger" style="margin-top:10px">
-            <strong>重要提醒：</strong><span class="mono">data-key</span> 用于加密数据库中的 Telegram 登录态。<strong>一旦丢失或强行更换，原数据库中已保存的 Telegram 会话将无法解密！</strong>后续修改表单保存时系统会自动保留原有密钥。
+            <strong>重要提醒：</strong><span class="mono">data-key</span> 用于加密数据库中的 Telegram 登录态。<strong>首次新装留空自动生成；若对接已有 Supabase/Neon 云端数据库，请填入原有密钥以解密 Telegram 登录态。一旦丢失或强行更换，原数据库中已保存的 Telegram 会话将无法解密！</strong>后续修改表单留空保存时系统会自动保留原有密钥。
           </div>
           <div class="grid-2" style="margin-top:10px">
             <div class="field">
-              <label>signing-key（≥ 32 位）</label>
-              <div class="mono" style="padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg)">${esc(revealCache?.signing_key || (td.has_signing_key ? td.masked_signing_key : "保存时自动生成 64 位强随机密钥"))}</div>
+              <label for="td-signing-key">signing-key（≥ 32 位，可选手动导入）</label>
+              <div class="mono" style="padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);margin-bottom:6px">${esc(revealCache?.signing_key || (td.has_signing_key ? td.masked_signing_key : "保存时自动生成 64 位强随机密钥"))}</div>
+              <input type="password" id="td-signing-key" class="mono" autocomplete="new-password" placeholder="首次新装留空自动生成；对接旧库请粘贴原 signing-key（≥32 位）">
             </div>
             <div class="field">
-              <label>data-key（数据加密主密钥）</label>
-              <div class="mono" style="padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg)">${esc(revealCache?.data_key || (td.has_data_key ? td.masked_data_key : "保存时自动生成 64 位强随机密钥"))}</div>
+              <label for="td-data-key">data-key（数据加密主密钥，可选手动导入）</label>
+              <div class="mono" style="padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);margin-bottom:6px">${esc(revealCache?.data_key || (td.has_data_key ? td.masked_data_key : "保存时自动生成 64 位强随机密钥"))}</div>
+              <input type="password" id="td-data-key" class="mono" autocomplete="new-password" placeholder="首次新装留空自动生成；对接旧库请粘贴原 data-key">
             </div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center">
@@ -502,6 +504,8 @@ export function renderDrivePage(container, { navigate } = {}) {
         tg_auto_channel_create: Boolean(document.getElementById("td-auto-ch")?.checked),
         tg_channel_name_prefix: document.getElementById("td-ch-prefix")?.value.trim() || "teldrive",
         allowed_users: allowed,
+        signing_key: document.getElementById("td-signing-key")?.value.trim() || "",
+        data_key: document.getElementById("td-data-key")?.value.trim() || "",
         rotate_keys: rotate,
         confirm_rotate_keys: confirmRotate,
       };
