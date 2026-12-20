@@ -1,0 +1,120 @@
+name: Update Dynamic Lists
+
+on:
+  schedule:
+    # 每日 UTC 03:17（北京时间 11:17）自动运行
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-lists
+  cancel-in-progress: false
+
+jobs:
+  update-and-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch, validate and update lists
+        run: python3 scripts/ci/update_lists.py --lists-dir lists
+
+      - name: Verify SHA-256 checksums
+        working-directory: lists
+        run: sha256sum -c lists-sha256.txt
+
+      - name: Detect list changes
+        id: changes
+        run: |
+          if [ -n "$(git status --porcelain lists/)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git status -s lists/
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "清单无变更。"
+          fi
+
+      - name: Commit and push updated lists
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add lists/dae-cdn-ips.md lists/aria2-trackers.md lists/lists-sha256.txt
+          git commit -m "chore(lists): auto-update cdn ips and aria2 trackers"
+          git push
+
+      - name: Upload lists to Alwaysdata via FTPS
+        if: steps.changes.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        env:
+          ALWAYSDATA_FTP_HOST: ${{ secrets.ALWAYSDATA_FTP_HOST }}
+          ALWAYSDATA_FTP_USER: ${{ secrets.ALWAYSDATA_FTP_USER }}
+          ALWAYSDATA_FTP_PASS: ${{ secrets.ALWAYSDATA_FTP_PASS }}
+          ALWAYSDATA_FTP_ROOT: ${{ secrets.ALWAYSDATA_FTP_ROOT }}
+        run: |
+          set -euo pipefail
+
+          for var in ALWAYSDATA_FTP_HOST ALWAYSDATA_FTP_USER ALWAYSDATA_FTP_PASS; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::缺少必需的 GitHub Secret: ${var}"
+              exit 1
+            fi
+          done
+
+          HOST="${ALWAYSDATA_FTP_HOST#ftp://}"
+          HOST="${HOST#ftps://}"
+          HOST="${HOST%/}"
+
+          ROOT="${ALWAYSDATA_FTP_ROOT:-/www}"
+          if [[ "$ROOT" != /* ]]; then
+            ROOT="/${ROOT}"
+          fi
+          ROOT="${ROOT%/}"
+          if [ -z "$ROOT" ]; then
+            REMOTE_DIR="/lists"
+          else
+            REMOTE_DIR="${ROOT}/lists"
+          fi
+
+          # 通过 stdin 传入 curl --config，避免密码出现在命令行或临时文件中
+          esc_user="${ALWAYSDATA_FTP_USER//\\/\\\\}"
+          esc_user="${esc_user//\"/\\\"}"
+          esc_pass="${ALWAYSDATA_FTP_PASS//\\/\\\\}"
+          esc_pass="${esc_pass//\"/\\\"}"
+
+          upload_file() {
+            local local_path="$1"
+            local filename
+            filename="$(basename "$local_path")"
+            echo "Uploading ${filename} -> ftps://${HOST}${REMOTE_DIR}/${filename}"
+            printf 'user = "%s:%s"\n' "$esc_user" "$esc_pass" | \
+              curl --config - \
+                --ssl-reqd \
+                --tlsv1.2 \
+                --ftp-create-dirs \
+                --fail \
+                --show-error \
+                --silent \
+                --retry 3 \
+                --retry-delay 5 \
+                -T "$local_path" \
+                "ftp://${HOST}${REMOTE_DIR}/${filename}"
+          }
+
+          # 先上传清单正文，最后上传校验文件，防止读取端拿到新旧不匹配的哈希
+          upload_file "lists/dae-cdn-ips.md"
+          upload_file "lists/aria2-trackers.md"
+          upload_file "lists/lists-sha256.txt"
+          echo "FTPS 同步完成 -> ${REMOTE_DIR}/"

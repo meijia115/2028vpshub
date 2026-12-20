@@ -1,0 +1,73 @@
+# 系统临时文件
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+
+# 编辑器与临时备份
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+*.swp
+*.swo
+*~
+*.tmp
+*.bak
+*.log
+
+# 编译产物与测试缓存
+/bin/
+/dist/
+/build/
+/vpshub
+/vpshub-*
+*.exe
+*.out
+*.test
+coverage.out
+coverage.html
+
+# 私钥、证书私钥与环境变量（严禁提交进仓库）
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.secret
+*.secrets
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+.env
+.env.*
+!.env.example
+secrets/
+credentials.json
+*private*key*
+
+# 运行时本地数据与会话文件
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.session
+*.pid
+
+# Python / 工具缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+node_modules/
+
+# 忽略本地文档
+AGENTS.md
+PROJECT_STATE.md
+README.md
+docs/
