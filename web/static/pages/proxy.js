@@ -54,7 +54,7 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
     ]);
   }
 
-  async function generateSecrets() {
+  async function generateSecrets(targetMode = "simple") {
     try {
       const res = await apiPost("/api/proxy/xray/generate", {});
       draftSecrets = res.data;
@@ -70,10 +70,28 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
           </div>
         `;
       }
-      toast("已生成新的 X25519 密钥、UUID 与 ShortID 预览", "ok");
+      if (targetMode === "adv_key") {
+        const privInp = container.querySelector("#px-adv-priv");
+        const pubEl = container.querySelector("#px-adv-pub-preview");
+        if (privInp && draftSecrets.private_key) privInp.value = draftSecrets.private_key;
+        if (pubEl && draftSecrets.public_key) pubEl.textContent = draftSecrets.public_key;
+        toast("已生成新的 X25519 密钥对并填入专业表单（点击保存后生效）", "ok");
+      } else {
+        toast("已生成新的 X25519 密钥、UUID 与 ShortID 预览", "ok");
+      }
     } catch (err) {
       toast(`生成密钥失败：${err.message}`, "danger");
     }
+  }
+
+  function randomShortIDHex(len = 12) {
+    const bytes = new Uint8Array(Math.floor(len / 2));
+    if (crypto && typeof crypto.getRandomValues === "function") {
+      crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
   }
 
   async function loadStatus(showToast = false) {
@@ -98,10 +116,16 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
   }
 
   function renderClientRow(c, idx) {
+    const flowVal = c.flow || "";
     return `
-      <div class="px-client-row" data-client-row>
+      <div class="px-client-row" data-client-row style="display:grid;grid-template-columns:1.5fr 1fr 1fr auto auto;gap:8px;align-items:center">
         <input type="text" class="mono" data-client-uuid placeholder="UUID（留空点右侧按钮生成）" value="${esc(c.id || "")}" />
         <input type="text" data-client-email placeholder="用户备注（选填）" value="${esc(c.email || "")}" />
+        <select data-client-flow title="Vision 模式下流控选项；XHTTP 模式下自动留空">
+          <option value="" ${flowVal === "" ? "selected" : ""}>flow: 自动</option>
+          <option value="xtls-rprx-vision" ${flowVal === "xtls-rprx-vision" ? "selected" : ""}>xtls-rprx-vision</option>
+          <option value="none" ${flowVal === "none" ? "selected" : ""}>禁用 flow（空）</option>
+        </select>
         <button type="button" class="btn btn-sm" data-client-gen title="生成随机 UUID">生成</button>
         <button type="button" class="btn btn-sm btn-danger" data-client-del ${idx === 0 ? 'title="移除此行"' : ""}>删除</button>
       </div>
@@ -127,6 +151,8 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
     const decoys = snap.recommended_decoys || [];
     const fps = snap.allowed_fingerprints || ["chrome"];
     const xModes = snap.allowed_xhttp_modes || ["auto"];
+    const domStrategies = snap.allowed_domain_strategies || ["AsIs", "UseIP", "UseIPv4", "UseIPv6", "UseIPv4v6", "UseIPv6v4"];
+    const sniffProtos = snap.allowed_sniff_dest_override || ["http", "tls", "quic", "fakedns"];
     const links = snap.share_links || [];
 
     const activeScheme = st.configured ? (st.scheme || "vision") : (meta.scheme || "vision");
@@ -142,7 +168,12 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
       meta.external_target ||
       (decoys[0]?.target || "www.microsoft.com:443");
     const activeFP = meta.fingerprint || "chrome";
-    const activeClients = st.clients && st.clients.length ? st.clients : [{ id: draftSecrets?.uuid || "", email: "" }];
+    const activeSpiderX = meta.spider_x || "";
+    const activeXver = st.configured ? Number(st.xver ?? (defaultTargetType === "self_steal" ? 1 : 0)) : (defaultTargetType === "self_steal" ? 1 : 0);
+    const activeDomStrategy = st.domain_strategy || "UseIPv4v6";
+    const activeSniff = st.sniffing || { enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true };
+    const activeSniffProtos = new Set((activeSniff.destOverride || []).map((x) => String(x).toLowerCase()));
+    const activeClients = st.clients && st.clients.length ? st.clients : [{ id: draftSecrets?.uuid || "", email: "", flow: "" }];
     const activeServerNames = (st.server_names && st.server_names.length)
       ? st.server_names
       : (defaultSelfSteal ? [defaultSelfSteal] : ["www.microsoft.com"]);
@@ -337,10 +368,11 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
 
       <details class="adv-box" style="margin-top:16px">
         <summary>
-          <span class="adv-summary-label">专业化配置模式（多用户 / 多 SNI / XHTTP 子模式 / 防探测与后量子）</span>
+          <span class="adv-summary-label">专业化配置模式（dest / SNI / ShortID / 指纹 / spiderX / flow / xver / sniffing / domainStrategy / 后量子）</span>
           <span class="badge">进阶</span>
         </summary>
         <div class="adv-box-body">
+          <p class="field-hint" style="margin:0 0 12px">以下共享字段（传输方案、伪装目标、连接地址、指纹、备注）与上方精简表单<strong>双向实时同步</strong>；从上方保存时不会覆盖下方已设置的多用户与专业参数。</p>
           <form id="px-adv-form">
             <div class="form-row">
               <div class="form-group">
@@ -359,6 +391,61 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
               </div>
             </div>
 
+            <div class="form-row">
+              <div class="form-group">
+                <label for="px-adv-self-domain">本机自偷站点（仅 self_steal 生效）</label>
+                <select id="px-adv-self-domain">
+                  ${candidates.length === 0
+                    ? `<option value="">暂无已启用且有证书的公开站点</option>`
+                    : candidates.map((c) => `<option value="${esc(c.domain)}" ${c.domain === defaultSelfSteal ? "selected" : ""}>${esc(c.domain)}</option>`).join("")}
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="px-adv-ext">外部伪装目标 target / dest（仅 external 生效）</label>
+                <input id="px-adv-ext" class="mono" type="text" value="${esc(defaultExternal)}" placeholder="www.microsoft.com:443" />
+                ${st.dest ? `<div class="field-hint">当前配置兼容读取旧字段 dest：<span class="mono">${esc(st.dest)}</span>（保存时将规范化为 target）</div>` : ""}
+              </div>
+            </div>
+
+            <div class="form-row-3">
+              <div class="form-group">
+                <label for="px-adv-server-addr">客户端连接地址</label>
+                <input id="px-adv-server-addr" class="mono" type="text" value="${esc(meta.server_address || "")}" placeholder="自偷时留空自动用域名" />
+              </div>
+              <div class="form-group">
+                <label for="px-adv-fp">客户端 uTLS 指纹（fp）</label>
+                <select id="px-adv-fp">
+                  ${fps.map((f) => `<option value="${esc(f)}" ${f === activeFP ? "selected" : ""}>${esc(f)}${f === "chrome" ? "（推荐）" : ""}</option>`).join("")}
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="px-adv-remark">节点备注名称</label>
+                <input id="px-adv-remark" type="text" value="${esc(meta.remark || "")}" placeholder="VPSHub-REALITY" />
+              </div>
+            </div>
+
+            <div class="form-row-3">
+              <div class="form-group">
+                <label for="px-adv-spx">spiderX（分享链接 spx，选填）</label>
+                <input id="px-adv-spx" class="mono" type="text" value="${esc(activeSpiderX)}" placeholder="如 / 或 /assets" />
+              </div>
+              <div class="form-group">
+                <label for="px-adv-xver">Proxy Protocol 版本（xver）</label>
+                <select id="px-adv-xver">
+                  <option value="0" ${activeXver === 0 ? "selected" : ""}>0（外部伪装目标）</option>
+                  <option value="1" ${activeXver === 1 ? "selected" : ""}>1（本机 Caddy 自偷推荐）</option>
+                  <option value="2" ${activeXver === 2 ? "selected" : ""}>2（Proxy Protocol v2）</option>
+                </select>
+                <div class="field-hint">自偷 127.0.0.1:8443 必须为 1，否则 Caddy 无法解析真实 IP。</div>
+              </div>
+              <div class="form-group">
+                <label for="px-adv-dom-strategy">出站 domainStrategy</label>
+                <select id="px-adv-dom-strategy">
+                  ${domStrategies.map((ds) => `<option value="${esc(ds)}" ${ds === activeDomStrategy ? "selected" : ""}>${esc(ds)}</option>`).join("")}
+                </select>
+              </div>
+            </div>
+
             <div class="form-row" id="px-adv-xhttp-row">
               <div class="form-group">
                 <label for="px-adv-xmode">XHTTP 子模式</label>
@@ -372,9 +459,30 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
               </div>
             </div>
 
+            <div class="form-group" style="padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset)">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:14px">
+                <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;font-weight:600">
+                  <input type="checkbox" id="px-adv-sniff-enabled" style="width:auto" ${activeSniff.enabled !== false ? "checked" : ""} />
+                  <span>启用流量嗅探（sniffing.enabled）</span>
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer">
+                  <input type="checkbox" id="px-adv-sniff-routeonly" style="width:auto" ${activeSniff.routeOnly !== false ? "checked" : ""} />
+                  <span>仅用于路由（routeOnly）</span>
+                </label>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:8px">
+                ${sniffProtos.map((p) => `
+                  <label style="display:flex;align-items:center;gap:5px;margin:0;cursor:pointer;font-size:12.5px">
+                    <input type="checkbox" data-sniff-proto="${esc(p)}" style="width:auto" ${activeSniffProtos.has(p) ? "checked" : ""} />
+                    <span class="mono">${esc(p)}</span>
+                  </label>
+                `).join("")}
+              </div>
+            </div>
+
             <div class="form-group">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
-                <label style="margin:0;font-weight:550;font-size:13px">多用户 UUID 列表</label>
+                <label style="margin:0;font-weight:550;font-size:13px">多用户 UUID / 备注 / Flow 列表</label>
                 <button type="button" class="btn btn-sm" id="px-add-client">+ 添加用户</button>
               </div>
               <div id="px-clients-wrap" class="px-clients-wrap">
@@ -388,19 +496,26 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
                 <textarea id="px-adv-snis" class="mono" rows="3" placeholder="blog.example.com">${esc(activeServerNames.join("\n"))}</textarea>
               </div>
               <div class="form-group">
-                <label for="px-adv-sids">shortIds 列表（每行一个，2–16 位偶数十六进制）</label>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+                  <label for="px-adv-sids" style="margin:0">shortIds 列表（每行一个，2–16 位偶数 hex）</label>
+                  <button type="button" class="btn btn-sm" id="px-adv-add-sid">+ 生成 ShortID</button>
+                </div>
                 <textarea id="px-adv-sids" class="mono" rows="3" placeholder="a1b2c3d4e5f6">${esc(activeShortIDs.join("\n"))}</textarea>
               </div>
             </div>
 
             <div class="form-row">
               <div class="form-group">
-                <label for="px-adv-priv">X25519 私钥（留空保留现有私钥）</label>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+                  <label for="px-adv-priv" style="margin:0">X25519 私钥（留空保留现有私钥）</label>
+                  <button type="button" class="btn btn-sm" id="px-adv-gen-keys">🎲 重新生成密钥对</button>
+                </div>
                 <input id="px-adv-priv" class="mono" type="text" value="${esc(st.private_key || "")}" placeholder="43 位 Base64URL 私钥" />
+                <div class="field-hint">当前公钥（pbk）：<span id="px-adv-pub-preview" class="mono">${esc(st.public_key || "保存或点击生成后显示")}</span></div>
               </div>
               <div class="form-group">
-                <label for="px-adv-ext">外部伪装目标（仅 external 模式生效）</label>
-                <input id="px-adv-ext" class="mono" type="text" value="${esc(defaultExternal)}" placeholder="www.microsoft.com:443" />
+                <label for="px-adv-mldsa">后量子参数 mldsa65Seed（选填）</label>
+                <input id="px-adv-mldsa" class="mono" type="text" value="${esc(st.mldsa65_seed || "")}" placeholder="留空不启用后量子签名校验" />
               </div>
             </div>
 
@@ -417,11 +532,6 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
                 <label for="px-adv-maxver">maxClientVer（选填）</label>
                 <input id="px-adv-maxver" class="mono" type="text" value="${esc(st.max_client_ver || "")}" placeholder="留空不限" />
               </div>
-            </div>
-
-            <div class="form-group">
-              <label for="px-adv-mldsa">后量子参数 mldsa65Seed（选填）</label>
-              <input id="px-adv-mldsa" class="mono" type="text" value="${esc(st.mldsa65_seed || "")}" placeholder="留空不启用后量子签名校验" />
             </div>
 
             <div class="form-row">
@@ -482,30 +592,111 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
       });
     });
 
-    container.querySelectorAll('input[name="px-scheme"]').forEach((r) => {
-      r.addEventListener("change", () => {
-        container.querySelectorAll("[data-px-scheme]").forEach((card) => {
-          card.classList.toggle("active", card.dataset.pxScheme === r.value);
-        });
+    // 精简表单与专业表单双向实时同步
+    const bindInputSync = (selA, selB, evt = "input") => {
+      const a = container.querySelector(selA);
+      const b = container.querySelector(selB);
+      if (!a || !b) return;
+      a.addEventListener(evt, () => {
+        if (b.value !== a.value) b.value = a.value;
       });
+      b.addEventListener(evt, () => {
+        if (a.value !== b.value) a.value = b.value;
+      });
+    };
+    bindInputSync("#px-server-addr", "#px-adv-server-addr", "input");
+    bindInputSync("#px-remark", "#px-adv-remark", "input");
+    bindInputSync("#px-fp", "#px-adv-fp", "change");
+    bindInputSync("#px-self-domain", "#px-adv-self-domain", "change");
+    bindInputSync("#px-ext-target", "#px-adv-ext", "input");
+
+    const syncTargetUI = (ttype) => {
+      container.querySelectorAll('input[name="px-ttype"]').forEach((rad) => {
+        rad.checked = rad.value === ttype;
+      });
+      container.querySelectorAll("[data-px-ttype]").forEach((card) => {
+        card.classList.toggle("active", card.dataset.pxTtype === ttype);
+      });
+      container.querySelector("#px-self-steal-box")?.classList.toggle("hidden", ttype !== "self_steal");
+      container.querySelector("#px-external-box")?.classList.toggle("hidden", ttype !== "external");
+      const advTtype = container.querySelector("#px-adv-ttype");
+      if (advTtype && advTtype.value !== ttype) advTtype.value = ttype;
+      const xverSel = container.querySelector("#px-adv-xver");
+      if (xverSel) xverSel.value = ttype === "self_steal" ? "1" : "0";
+    };
+
+    const syncSchemeUI = (schemeVal) => {
+      container.querySelectorAll('input[name="px-scheme"]').forEach((rad) => {
+        rad.checked = rad.value === schemeVal;
+      });
+      container.querySelectorAll("[data-px-scheme]").forEach((card) => {
+        card.classList.toggle("active", card.dataset.pxScheme === schemeVal);
+      });
+      const advS = container.querySelector("#px-adv-scheme");
+      if (advS && advS.value !== schemeVal) advS.value = schemeVal;
+      container.querySelector("#px-adv-xhttp-row")?.classList.toggle("hidden", schemeVal !== "xhttp");
+      container.querySelectorAll("[data-client-flow]").forEach((sel) => {
+        sel.disabled = schemeVal === "xhttp";
+      });
+    };
+
+    const updateFirstSNIFromTarget = (host) => {
+      const clean = String(host || "").trim().replace(/^https?:\/\//i, "").split("/")[0].split(":")[0].trim();
+      const sniBox = container.querySelector("#px-adv-snis");
+      if (!sniBox || !clean) return;
+      const lines = splitLines(sniBox.value);
+      if (lines.length === 0) {
+        sniBox.value = clean;
+      } else {
+        lines[0] = clean;
+        sniBox.value = Array.from(new Set(lines)).join("\n");
+      }
+    };
+
+    container.querySelectorAll('input[name="px-scheme"]').forEach((r) => {
+      r.addEventListener("change", () => syncSchemeUI(r.value));
     });
     container.querySelectorAll('input[name="px-ttype"]').forEach((r) => {
       r.addEventListener("change", () => {
-        container.querySelectorAll("[data-px-ttype]").forEach((card) => {
-          card.classList.toggle("active", card.dataset.pxTtype === r.value);
-        });
-        container.querySelector("#px-self-steal-box")?.classList.toggle("hidden", r.value !== "self_steal");
-        container.querySelector("#px-external-box")?.classList.toggle("hidden", r.value !== "external");
+        syncTargetUI(r.value);
+        if (r.value === "self_steal") {
+          updateFirstSNIFromTarget(container.querySelector("#px-self-domain")?.value);
+        } else {
+          updateFirstSNIFromTarget(container.querySelector("#px-ext-target")?.value);
+        }
       });
     });
     container.querySelector("#px-ext-preset")?.addEventListener("change", (e) => {
       if (e.target.value) {
         const inp = container.querySelector("#px-ext-target");
+        const advInp = container.querySelector("#px-adv-ext");
         if (inp) inp.value = e.target.value;
+        if (advInp) advInp.value = e.target.value;
+        updateFirstSNIFromTarget(e.target.value);
       }
     });
+    container.querySelector("#px-self-domain")?.addEventListener("change", (e) => {
+      if (container.querySelector("#px-adv-ttype")?.value === "self_steal") updateFirstSNIFromTarget(e.target.value);
+    });
+    container.querySelector("#px-adv-self-domain")?.addEventListener("change", (e) => {
+      if (container.querySelector("#px-adv-ttype")?.value === "self_steal") updateFirstSNIFromTarget(e.target.value);
+    });
 
-    container.querySelector("#px-gen-btn")?.addEventListener("click", generateSecrets);
+    container.querySelector("#px-gen-btn")?.addEventListener("click", () => generateSecrets("simple"));
+    container.querySelector("#px-adv-gen-keys")?.addEventListener("click", () => generateSecrets("adv_key"));
+    container.querySelector("#px-adv-add-sid")?.addEventListener("click", () => {
+      const box = container.querySelector("#px-adv-sids");
+      if (!box) return;
+      const lines = splitLines(box.value);
+      lines.push(randomShortIDHex(12));
+      box.value = lines.join("\n");
+      toast("已生成并追加新的 12 位 ShortID（点击保存后生效）", "ok", 2200);
+    });
+    container.querySelector("#px-adv-xver")?.addEventListener("change", (e) => {
+      if (container.querySelector("#px-adv-ttype")?.value === "self_steal" && e.target.value !== "1") {
+        toast("提醒：自偷本机 Caddy（127.0.0.1:8443）通常需要 xver=1 才能透传真实访客 IP", "warn", 4000);
+      }
+    });
 
     container.querySelector("#px-simple-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -542,11 +733,10 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
     });
 
     const advScheme = container.querySelector("#px-adv-scheme");
-    const syncAdvXhttpRow = () => {
-      container.querySelector("#px-adv-xhttp-row")?.classList.toggle("hidden", advScheme?.value !== "xhttp");
-    };
-    advScheme?.addEventListener("change", syncAdvXhttpRow);
-    syncAdvXhttpRow();
+    advScheme?.addEventListener("change", () => syncSchemeUI(advScheme.value));
+    const advTtype = container.querySelector("#px-adv-ttype");
+    advTtype?.addEventListener("change", () => syncTargetUI(advTtype.value));
+    syncSchemeUI(advScheme?.value || "vision");
 
     const bindClientRow = (row) => {
       row.querySelector("[data-client-gen]")?.addEventListener("click", () => {
@@ -577,20 +767,36 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
     container.querySelector("#px-adv-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const btn = container.querySelector("#px-adv-save");
+      const schemeVal = container.querySelector("#px-adv-scheme")?.value || "vision";
       const clients = [];
       container.querySelectorAll("#px-clients-wrap [data-client-row]").forEach((row) => {
         const id = row.querySelector("[data-client-uuid]")?.value.trim() || "";
         const email = row.querySelector("[data-client-email]")?.value.trim() || "";
-        if (id) clients.push({ id, email });
+        const flow = schemeVal === "xhttp" ? "" : (row.querySelector("[data-client-flow]")?.value || "");
+        if (id) clients.push({ id, email, flow });
       });
+      const destOverride = [];
+      container.querySelectorAll("[data-sniff-proto]").forEach((cb) => {
+        if (cb.checked) destOverride.push(cb.dataset.sniffProto);
+      });
+      const xverRaw = container.querySelector("#px-adv-xver")?.value;
+      const xverVal = xverRaw !== undefined && xverRaw !== "" ? Number(xverRaw) : null;
       const payload = {
-        scheme: container.querySelector("#px-adv-scheme")?.value || "vision",
+        scheme: schemeVal,
         target_type: container.querySelector("#px-adv-ttype")?.value || "external",
-        self_steal_domain: container.querySelector("#px-self-domain")?.value || "",
+        self_steal_domain: container.querySelector("#px-adv-self-domain")?.value || container.querySelector("#px-self-domain")?.value || "",
         external_target: container.querySelector("#px-adv-ext")?.value.trim() || "",
-        server_address: container.querySelector("#px-server-addr")?.value.trim() || "",
-        fingerprint: container.querySelector("#px-fp")?.value || "chrome",
-        remark: container.querySelector("#px-remark")?.value.trim() || "",
+        server_address: container.querySelector("#px-adv-server-addr")?.value.trim() || "",
+        fingerprint: container.querySelector("#px-adv-fp")?.value || "chrome",
+        spider_x: container.querySelector("#px-adv-spx")?.value.trim() || "",
+        remark: container.querySelector("#px-adv-remark")?.value.trim() || "",
+        xver: xverVal,
+        sniffing: {
+          enabled: Boolean(container.querySelector("#px-adv-sniff-enabled")?.checked),
+          destOverride,
+          routeOnly: Boolean(container.querySelector("#px-adv-sniff-routeonly")?.checked),
+        },
+        domain_strategy: container.querySelector("#px-adv-dom-strategy")?.value || "UseIPv4v6",
         clients,
         server_names: splitLines(container.querySelector("#px-adv-snis")?.value || ""),
         short_ids: splitLines(container.querySelector("#px-adv-sids")?.value || ""),

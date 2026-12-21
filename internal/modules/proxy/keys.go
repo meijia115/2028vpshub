@@ -135,6 +135,7 @@ type ShareLinkInput struct {
 	ShortID     string
 	XHTTPMode   string
 	XHTTPPath   string
+	SpiderX     string
 	Remark      string
 }
 
@@ -168,6 +169,9 @@ func BuildVLESSLink(in ShareLinkInput) string {
 	}
 	if in.ShortID != "" {
 		q.Set("sid", in.ShortID)
+	}
+	if spx := strings.TrimSpace(in.SpiderX); spx != "" {
+		q.Set("spx", spx)
 	}
 	if strings.EqualFold(in.Scheme, SchemeXHTTP) {
 		q.Set("type", "xhttp")

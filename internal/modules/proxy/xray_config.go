@@ -20,6 +20,7 @@ const (
 	DefaultFingerprint     = "chrome"
 	DefaultXHTTPMode       = "auto"
 	DefaultXHTTPPath       = "/xhttp"
+	DefaultDomainStrategy  = "UseIPv4v6"
 	VisionFlow             = "xtls-rprx-vision"
 
 	SchemeVision = "vision"
@@ -59,6 +60,25 @@ var AllowedFingerprints = []string{
 // AllowedXHTTPModes 为 Xray v26.11.9 支持的 XHTTP 传输子模式。
 var AllowedXHTTPModes = []string{
 	"auto", "packet-up", "stream-up", "stream-one",
+}
+
+// AllowedDomainStrategies 为 Xray outbound sockopt.domainStrategy 可选值。
+var AllowedDomainStrategies = []string{
+	"AsIs", "UseIP", "UseIPv4", "UseIPv6", "UseIPv4v6", "UseIPv6v4",
+}
+
+// AllowedSniffDestOverride 为 Xray 入站 sniffing.destOverride 可选协议列表。
+var AllowedSniffDestOverride = []string{
+	"http", "tls", "quic", "fakedns",
+}
+
+// DefaultSniffing 返回默认入站流量嗅探配置。
+func DefaultSniffing() *XraySniffing {
+	return &XraySniffing{
+		Enabled:      true,
+		DestOverride: []string{"http", "tls", "quic"},
+		RouteOnly:    true,
+	}
 }
 
 // LimitFallbackConfig 对应 Xray realitySettings 的 limitFallbackUpload/Download。
@@ -152,6 +172,7 @@ type MetaState struct {
 	ExternalTarget  string `json:"external_target"`
 	ServerAddress   string `json:"server_address"`
 	Fingerprint     string `json:"fingerprint"`
+	SpiderX         string `json:"spider_x,omitempty"`
 	Remark          string `json:"remark"`
 	UpdatedAt       string `json:"updated_at"`
 }
@@ -165,6 +186,7 @@ type ParsedXrayState struct {
 	Scheme                string               `json:"scheme"`
 	Method                string               `json:"method"`
 	Target                string               `json:"target"`
+	Dest                  string               `json:"dest,omitempty"`
 	TargetType            string               `json:"target_type"`
 	Xver                  int                  `json:"xver"`
 	Clients               []XrayClient         `json:"clients"`
@@ -174,6 +196,8 @@ type ParsedXrayState struct {
 	ShortIDs              []string             `json:"short_ids"`
 	XHTTPMode             string               `json:"xhttp_mode"`
 	XHTTPPath             string               `json:"xhttp_path"`
+	Sniffing              *XraySniffing        `json:"sniffing,omitempty"`
+	DomainStrategy        string               `json:"domain_strategy,omitempty"`
 	MaxTimeDiff           int64                `json:"max_time_diff"`
 	MinClientVer          string               `json:"min_client_ver"`
 	MaxClientVer          string               `json:"max_client_ver"`
@@ -208,7 +232,17 @@ func ParseXrayConfig(raw []byte) (ParsedXrayState, error) {
 				SplitHTTPSettings *XrayXHTTPSettings  `json:"splithttpSettings"`
 				RealitySettings   XrayRealitySettings `json:"realitySettings"`
 			} `json:"streamSettings"`
+			Sniffing *XraySniffing `json:"sniffing"`
 		} `json:"inbounds"`
+		Outbounds []struct {
+			Tag            string `json:"tag"`
+			Protocol       string `json:"protocol"`
+			StreamSettings struct {
+				Sockopt struct {
+					DomainStrategy string `json:"domainStrategy"`
+				} `json:"sockopt"`
+			} `json:"streamSettings"`
+		} `json:"outbounds"`
 	}
 	if err := json.Unmarshal(trimmed, &doc); err != nil {
 		return ParsedXrayState{}, fmt.Errorf("解析 Xray 配置 JSON 失败: %w", err)
@@ -307,6 +341,18 @@ func ParseXrayConfig(raw []byte) (ParsedXrayState, error) {
 		shortIDs = []string{}
 	}
 
+	domainStrategy := ""
+	if len(doc.Outbounds) > 0 {
+		outIdx := 0
+		for i, ob := range doc.Outbounds {
+			if strings.EqualFold(ob.Tag, "direct") {
+				outIdx = i
+				break
+			}
+		}
+		domainStrategy = strings.TrimSpace(doc.Outbounds[outIdx].StreamSettings.Sockopt.DomainStrategy)
+	}
+
 	return ParsedXrayState{
 		Configured:            true,
 		Tag:                   inb.Tag,
@@ -315,6 +361,7 @@ func ParseXrayConfig(raw []byte) (ParsedXrayState, error) {
 		Scheme:                scheme,
 		Method:                method,
 		Target:                target,
+		Dest:                  strings.TrimSpace(rs.Dest),
 		TargetType:            targetType,
 		Xver:                  rs.Xver,
 		Clients:               clients,
@@ -324,6 +371,8 @@ func ParseXrayConfig(raw []byte) (ParsedXrayState, error) {
 		ShortIDs:              shortIDs,
 		XHTTPMode:             xMode,
 		XHTTPPath:             xPath,
+		Sniffing:              inb.Sniffing,
+		DomainStrategy:        domainStrategy,
 		MaxTimeDiff:           rs.MaxTimeDiff,
 		MinClientVer:          rs.MinClientVer,
 		MaxClientVer:          rs.MaxClientVer,
@@ -375,6 +424,83 @@ func NormalizeXHTTPPath(raw string) (string, error) {
 		return "", fmt.Errorf("XHTTP 路径 %q 不能包含空白字符、? 或 #", raw)
 	}
 	return p, nil
+}
+
+// ValidateSpiderX 校验客户端分享链接 spiderX（spx）参数。
+func ValidateSpiderX(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if len(s) > 256 {
+		return "", errors.New("spiderX 长度不能超过 256 个字符")
+	}
+	if strings.ContainsAny(s, " \t\r\n") {
+		return "", fmt.Errorf("spiderX %q 不能包含空白字符", raw)
+	}
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	return s, nil
+}
+
+// ValidateXver 校验 REALITY Proxy Protocol 版本号（0/1/2）。
+func ValidateXver(xver int) error {
+	if xver < 0 || xver > 2 {
+		return fmt.Errorf("xver 取值不合法：%d（仅允许 0 / 1 / 2）", xver)
+	}
+	return nil
+}
+
+// ValidateDomainStrategy 校验出站 sockopt.domainStrategy 枚举值。
+func ValidateDomainStrategy(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return DefaultDomainStrategy, nil
+	}
+	for _, a := range AllowedDomainStrategies {
+		if strings.EqualFold(s, a) {
+			return a, nil
+		}
+	}
+	return "", fmt.Errorf("不支持的 domainStrategy %q（仅允许 %s）", raw, strings.Join(AllowedDomainStrategies, " / "))
+}
+
+// ValidateSniffing 校验并规范化入站流量嗅探配置。
+func ValidateSniffing(s *XraySniffing) (*XraySniffing, error) {
+	if s == nil {
+		return DefaultSniffing(), nil
+	}
+	out := &XraySniffing{
+		Enabled:      s.Enabled,
+		RouteOnly:    s.RouteOnly,
+		DestOverride: []string{},
+	}
+	seen := map[string]bool{}
+	for _, item := range s.DestOverride {
+		norm := strings.ToLower(strings.TrimSpace(item))
+		if norm == "" {
+			continue
+		}
+		valid := false
+		for _, allowed := range AllowedSniffDestOverride {
+			if norm == allowed {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return nil, fmt.Errorf("不支持的 sniffing.destOverride 协议 %q（仅允许 %s）", item, strings.Join(AllowedSniffDestOverride, " / "))
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			out.DestOverride = append(out.DestOverride, norm)
+		}
+	}
+	if out.Enabled && len(out.DestOverride) == 0 {
+		out.DestOverride = []string{"http", "tls", "quic"}
+	}
+	return out, nil
 }
 
 // NormalizeExternalTarget 规范化外部伪装目标为 host:port（默认补 :443）。
@@ -543,6 +669,8 @@ type BuildXrayConfigSpec struct {
 	ShortIDs              []string
 	XHTTPMode             string
 	XHTTPPath             string
+	Sniffing              *XraySniffing
+	DomainStrategy        string
 	MaxTimeDiff           int64
 	MinClientVer          string
 	MaxClientVer          string
@@ -574,6 +702,17 @@ func BuildXrayConfig(spec BuildXrayConfigSpec) ([]byte, error) {
 	if len(spec.ShortIDs) == 0 {
 		return nil, errors.New("至少需要一个 ShortID")
 	}
+	if err := ValidateXver(spec.Xver); err != nil {
+		return nil, err
+	}
+	sniffCfg, err := ValidateSniffing(spec.Sniffing)
+	if err != nil {
+		return nil, err
+	}
+	domStrategy, err := ValidateDomainStrategy(spec.DomainStrategy)
+	if err != nil {
+		return nil, err
+	}
 
 	var clients []XrayClient
 	for _, c := range spec.Clients {
@@ -585,8 +724,20 @@ func BuildXrayConfig(spec BuildXrayConfigSpec) ([]byte, error) {
 			ID:    id,
 			Email: strings.TrimSpace(c.Email),
 		}
+		rawFlow := strings.TrimSpace(c.Flow)
 		if scheme == SchemeVision {
-			client.Flow = VisionFlow
+			switch strings.ToLower(rawFlow) {
+			case "":
+				client.Flow = VisionFlow
+			case "none":
+				client.Flow = ""
+			case VisionFlow:
+				client.Flow = VisionFlow
+			default:
+				return nil, fmt.Errorf("Vision 模式下不支持的 flow %q（仅允许 %s 或留空/none）", c.Flow, VisionFlow)
+			}
+		} else if rawFlow != "" && !strings.EqualFold(rawFlow, "none") {
+			return nil, fmt.Errorf("XHTTP 模式下不支持设置 flow=%q（请留空）", c.Flow)
 		}
 		clients = append(clients, client)
 	}
@@ -665,11 +816,7 @@ func BuildXrayConfig(spec BuildXrayConfigSpec) ([]byte, error) {
 					Decryption: "none",
 				},
 				StreamSettings: ss,
-				Sniffing: &XraySniffing{
-					Enabled:      true,
-					DestOverride: []string{"http", "tls", "quic"},
-					RouteOnly:    true,
-				},
+				Sniffing:       sniffCfg,
 			},
 		},
 		Outbounds: []map[string]any{
@@ -678,7 +825,7 @@ func BuildXrayConfig(spec BuildXrayConfigSpec) ([]byte, error) {
 				"protocol": "freedom",
 				"streamSettings": map[string]any{
 					"sockopt": map[string]any{
-						"domainStrategy": "UseIPv4v6",
+						"domainStrategy": domStrategy,
 					},
 				},
 			},

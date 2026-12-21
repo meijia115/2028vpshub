@@ -67,10 +67,14 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
     try {
       const res = await apiPost("/api/proxy/hysteria/generate", {});
       const d = res.data || {};
-      const a = container.querySelector("#hy-auth-pw");
-      const o = container.querySelector("#hy-obfs-pw");
-      if (a && d.auth_password) a.value = d.auth_password;
-      if (o && d.obfs_password) o.value = d.obfs_password;
+      for (const sel of ["#hy-auth-pw", "#hy-adv-auth-pw"]) {
+        const el = container.querySelector(sel);
+        if (el && d.auth_password) el.value = d.auth_password;
+      }
+      for (const sel of ["#hy-obfs-pw", "#hy-adv-obfs-pw"]) {
+        const el = container.querySelector(sel);
+        if (el && d.obfs_password) el.value = d.obfs_password;
+      }
       toast("已生成新的强随机密码与混淆密码（点击保存后生效）", "ok", 2800);
     } catch (err) {
       toast(`生成密码失败：${err.message}`, "danger");
@@ -129,8 +133,12 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
     const activeCong = cfg.congestion || { type: "bbr", bbrProfile: "standard" };
     const activeBW = cfg.bandwidth || { up: "", down: "" };
     const activeQUIC = cfg.quic || {};
+    const activeTLS = cfg.tls || {};
     const activeMimic = Boolean(cfg.mimic?.enabled);
-    const activeACLInline = (cfg.acl?.inline || []).join("\n");
+    const activeACL = cfg.acl || {};
+    const activeACLInline = (activeACL.inline || []).join("\n");
+    const activeTraffic = cfg.trafficStats || {};
+    const activeSniff = cfg.sniff || {};
     const activeHopOn = !activeMimic && Boolean(meta.port_hopping);
     const hopStart = meta.hop_start || 20000;
     const hopEnd = meta.hop_end || 50000;
@@ -258,7 +266,7 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
         </div>
       </div>
 
-      <details class="adv-box" ${activeObfs.type || activeHopOn ? "open" : ""}>
+      <details class="adv-box">
         <summary>
           <span class="adv-summary-label">伪装网站、公网连接地址、Salamander 混淆与端口跳跃（进阶可选）</span>
           <span class="badge">${activeHopOn ? "已开跳跃" : activeObfs.type ? "已开混淆" : "默认"}</span>
@@ -314,11 +322,67 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
 
       <details class="adv-box">
         <summary>
-          <span class="adv-summary-label">专业化配置模式（多用户 / Brutal 带宽 / QUIC / Gecko / ECH / mimic / ACL）</span>
+          <span class="adv-summary-label">专业化配置模式（TLS / 多用户 / 伪装 / Brutal 带宽 / QUIC / Gecko / ECH / mimic / ACL / 流量统计 / 嗅探）</span>
           <span class="badge">进阶</span>
         </summary>
         <div class="adv-box-body">
+          <p class="field-hint" style="margin:0 0 12px">以下共享字段（监听端口、证书、密码、混淆、伪装 URL、连接地址、备注）与上方精简表单<strong>双向实时同步</strong>；从上方保存时不会覆盖已设置的多用户与专业参数。</p>
           <form id="hy-adv-form" class="form-grid">
+            <div class="field">
+              <label for="hy-adv-listen">监听地址（listen）</label>
+              <input id="hy-adv-listen" class="input mono" value="${esc(activeListen)}" placeholder=":443" />
+            </div>
+            <div class="field">
+              <label for="hy-adv-cert-domain">复用证书域名</label>
+              <select id="hy-adv-cert-domain" class="input">
+                <option value="">— 请选择已签发域名证书 —</option>
+                ${certs.map((c) => `
+                  <option value="${esc(c.domain)}" data-cert="${esc(c.cert_path)}" data-key="${esc(c.key_path)}" ${c.domain === activeCertDomain ? "selected" : ""}>
+                    ${esc(c.domain)}${c.exists ? "" : "（文件缺失）"}
+                  </option>`).join("")}
+              </select>
+            </div>
+            <div class="field">
+              <label for="hy-adv-server-addr">公网连接地址 / 域名</label>
+              <input id="hy-adv-server-addr" class="input mono" value="${esc(meta.server_address || activeCertDomain)}" placeholder="例如 hy2.example.com" />
+            </div>
+            <div class="field">
+              <label for="hy-adv-remark">节点备注</label>
+              <input id="hy-adv-remark" class="input" value="${esc(meta.remark || "VPSHub-Hy2")}" placeholder="VPSHub-Hy2" />
+            </div>
+
+            <div class="field">
+              <label for="hy-adv-sni-guard">TLS SNIGuard（tls.sniGuard）</label>
+              <select id="hy-adv-sni-guard" class="input">
+                <option value="strict" ${(activeTLS.sniGuard || "strict") === "strict" ? "selected" : ""}>strict（推荐）</option>
+                <option value="dns-san" ${activeTLS.sniGuard === "dns-san" ? "selected" : ""}>dns-san</option>
+                <option value="disable" ${activeTLS.sniGuard === "disable" ? "selected" : ""}>disable</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>TLS 版本范围（minVersion / maxVersion）</label>
+              <div style="display:flex;gap:8px">
+                <select id="hy-adv-tls-min" class="input">
+                  <option value="" ${!activeTLS.minVersion ? "selected" : ""}>最低: 默认</option>
+                  <option value="1.2" ${activeTLS.minVersion === "1.2" ? "selected" : ""}>1.2</option>
+                  <option value="1.3" ${activeTLS.minVersion === "1.3" ? "selected" : ""}>1.3</option>
+                </select>
+                <select id="hy-adv-tls-max" class="input">
+                  <option value="" ${!activeTLS.maxVersion ? "selected" : ""}>最高: 默认</option>
+                  <option value="1.2" ${activeTLS.maxVersion === "1.2" ? "selected" : ""}>1.2</option>
+                  <option value="1.3" ${activeTLS.maxVersion === "1.3" ? "selected" : ""}>1.3</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label for="hy-adv-tls-ca">TLS 客户端 CA（tls.clientCA，可选）</label>
+              <input id="hy-adv-tls-ca" class="input mono" value="${esc(activeTLS.clientCA || "")}" placeholder="/etc/ssl/vpshub/client-ca.pem" />
+            </div>
+            <div class="field">
+              <label for="hy-adv-ech">ECH 私钥路径（ech.keyPath，可选）</label>
+              <input id="hy-adv-ech" class="input mono" value="${esc(cfg.ech?.keyPath || "")}" placeholder="/etc/ssl/vpshub/ech.key" />
+            </div>
+
             <div class="field">
               <label for="hy-adv-auth-type">认证方式（auth.type）</label>
               <select id="hy-adv-auth-type" class="input">
@@ -327,13 +391,44 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
                 <option value="http" ${activeAuth.type === "http" ? "selected" : ""}>http（外部鉴权接口）</option>
               </select>
             </div>
-            <div class="field">
-              <label for="hy-adv-auth-url">HTTP 鉴权地址（auth.http.url，仅 http 模式）</label>
-              <input id="hy-adv-auth-url" class="input mono" value="${esc(activeAuth.http?.url || "")}" placeholder="https://auth.example.com/check" />
+            <div class="field" data-hy-auth-pane="password">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <label for="hy-adv-auth-pw" style="margin:0">单密码（auth.password）</label>
+                <button type="button" class="btn btn-sm" id="hy-adv-gen-pw">🎲 随机生成</button>
+              </div>
+              <input id="hy-adv-auth-pw" class="input mono" value="${esc(activeAuth.type === "password" ? (activeAuth.password || "") : "")}" placeholder="留空或点击随机生成" />
             </div>
-            <div class="field field-full">
+            <div class="field" data-hy-auth-pane="http">
+              <label for="hy-adv-auth-url">HTTP 鉴权地址（auth.http.url）</label>
+              <input id="hy-adv-auth-url" class="input mono" value="${esc(activeAuth.http?.url || "")}" placeholder="https://auth.example.com/check" />
+              <label style="display:flex;align-items:center;gap:6px;margin-top:6px;cursor:pointer;font-size:12.5px">
+                <input type="checkbox" id="hy-adv-auth-insecure" style="width:auto" ${activeAuth.http?.insecure ? "checked" : ""} />
+                <span>忽略 TLS 证书校验（insecure）</span>
+              </label>
+            </div>
+            <div class="field field-full" data-hy-auth-pane="userpass">
               <label for="hy-adv-userpass">多用户列表（userpass，每行 格式：用户名:密码）</label>
               <textarea id="hy-adv-userpass" class="input mono" rows="3" placeholder="alice:StrongPass1&#10;bob:StrongPass2">${esc(formatUserPass(activeAuth.userpass))}</textarea>
+            </div>
+
+            <div class="field">
+              <label for="hy-adv-obfs-type">混淆模式（obfs.type）</label>
+              <select id="hy-adv-obfs-type" class="input">
+                <option value="none" ${!activeObfs.type ? "selected" : ""}>关闭（保留完整 HTTP/3 伪装）</option>
+                <option value="salamander" ${activeObfsType === "salamander" && activeObfs.type ? "selected" : ""}>salamander（稳定推荐）</option>
+                <option value="gecko" ${activeObfsType === "gecko" ? "selected" : ""}>gecko（实验性分片混淆）</option>
+              </select>
+            </div>
+            <div class="field" id="hy-adv-obfs-pw-wrap">
+              <label for="hy-adv-obfs-pw">混淆密码（salamander / gecko）</label>
+              <input id="hy-adv-obfs-pw" class="input mono" value="${esc(activeObfsPW)}" placeholder="留空不改变或先点随机生成" />
+            </div>
+            <div class="field field-full" id="hy-adv-gecko-wrap">
+              <label>Gecko 分片范围（obfs.gecko.min / max，选填）</label>
+              <div style="display:flex;gap:8px">
+                <input id="hy-adv-gecko-min" type="number" min="0" class="input mono" value="${esc(String(activeObfs.gecko?.min || ""))}" placeholder="min（留空默认）" />
+                <input id="hy-adv-gecko-max" type="number" min="0" class="input mono" value="${esc(String(activeObfs.gecko?.max || ""))}" placeholder="max（留空默认）" />
+              </div>
             </div>
 
             <div class="field">
@@ -344,17 +439,39 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
                 <option value="string" ${activeMasq.type === "string" ? "selected" : ""}>string（自定义响应文本）</option>
               </select>
             </div>
-            <div class="field">
-              <label>file 目录 / string 状态码</label>
-              <div style="display:flex;gap:8px">
-                <input id="hy-adv-masq-dir" class="input mono" value="${esc(activeMasq.file?.dir || "")}" placeholder="/var/www/html" />
-                <input id="hy-adv-masq-code" type="number" class="input mono" style="max-width:96px" value="${esc(String(activeMasq.string?.statusCode || 200))}" />
+            <div class="field" data-hy-masq-pane="proxy">
+              <label for="hy-adv-masq-url">伪装反代地址（masquerade.proxy.url）</label>
+              <input id="hy-adv-masq-url" class="input mono" value="${esc(activeMasq.proxy?.url || "https://news.ycombinator.com/")}" placeholder="https://news.ycombinator.com/" />
+              <div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:6px;font-size:12.5px">
+                <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="hy-adv-masq-rewrite" style="width:auto" ${activeMasq.proxy?.rewriteHost !== false ? "checked" : ""} />rewriteHost</label>
+                <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="hy-adv-masq-insecure" style="width:auto" ${activeMasq.proxy?.insecure ? "checked" : ""} />insecure</label>
+                <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="hy-adv-masq-xfwd" style="width:auto" ${activeMasq.proxy?.xForwarded ? "checked" : ""} />xForwarded</label>
               </div>
             </div>
-            <div class="field field-full">
-              <label>string 响应内容 / Headers（可选，每行 Key: Value）</label>
-              <textarea id="hy-adv-masq-content" class="input mono" rows="2" placeholder="<h1>It works!</h1>">${esc(activeMasq.string?.content || "")}</textarea>
-              <textarea id="hy-adv-masq-headers" class="input mono" rows="2" style="margin-top:6px" placeholder="Content-Type: text/html; charset=utf-8">${esc(formatHeaders(activeMasq.string?.headers))}</textarea>
+            <div class="field" data-hy-masq-pane="file">
+              <label for="hy-adv-masq-dir">本地静态目录（masquerade.file.dir）</label>
+              <input id="hy-adv-masq-dir" class="input mono" value="${esc(activeMasq.file?.dir || "")}" placeholder="/var/www/html" />
+            </div>
+            <div class="field field-full" data-hy-masq-pane="string">
+              <label>string 状态码 / 响应内容 / Headers（可选，每行 Key: Value）</label>
+              <div style="display:flex;gap:8px;margin-bottom:6px">
+                <input id="hy-adv-masq-code" type="number" min="100" max="599" class="input mono" style="max-width:120px" value="${esc(String(activeMasq.string?.statusCode || 200))}" />
+                <input id="hy-adv-masq-content" class="input mono" value="${esc(activeMasq.string?.content || "")}" placeholder="<h1>It works!</h1>" />
+              </div>
+              <textarea id="hy-adv-masq-headers" class="input mono" rows="2" placeholder="Content-Type: text/html; charset=utf-8">${esc(formatHeaders(activeMasq.string?.headers))}</textarea>
+            </div>
+            <div class="field">
+              <label>伪装监听端口（listenHTTP / listenHTTPS，选填）</label>
+              <div style="display:flex;gap:8px">
+                <input id="hy-adv-masq-lhttp" class="input mono" value="${esc(activeMasq.listenHTTP || "")}" placeholder="如 :8080" />
+                <input id="hy-adv-masq-lhttps" class="input mono" value="${esc(activeMasq.listenHTTPS || "")}" placeholder="如 :8443" />
+              </div>
+            </div>
+            <div class="field" style="display:flex;align-items:center">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:14px">
+                <input type="checkbox" id="hy-adv-masq-force-https" style="width:auto" ${activeMasq.forceHTTPS ? "checked" : ""} />
+                <span>强制跳转 HTTPS（masquerade.forceHTTPS）</span>
+              </label>
             </div>
 
             <div class="field">
@@ -381,24 +498,19 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
               <label for="hy-adv-bw-down">Brutal 下行带宽（bandwidth.down）</label>
               <input id="hy-adv-bw-down" class="input mono" value="${esc(activeBW.down || "")}" placeholder="如 100 mbps（留空不启用）" />
             </div>
-            <div class="field field-full">
+            <div class="field field-full" style="display:flex;flex-wrap:wrap;gap:16px">
               <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
                 <input type="checkbox" id="hy-adv-ignore-bw" style="width:auto" ${cfg.ignoreClientBandwidth !== false ? "checked" : ""} />
-                <span>忽略客户端声明带宽（ignoreClientBandwidth: true）</span>
+                <span>忽略客户端声明带宽（ignoreClientBandwidth）</span>
               </label>
-            </div>
-
-            <div class="field">
-              <label for="hy-adv-obfs-type">混淆模式（obfs.type）</label>
-              <select id="hy-adv-obfs-type" class="input">
-                <option value="none" ${!activeObfs.type ? "selected" : ""}>关闭</option>
-                <option value="salamander" ${activeObfsType === "salamander" && activeObfs.type ? "selected" : ""}>salamander（稳定推荐）</option>
-                <option value="gecko" ${activeObfsType === "gecko" ? "selected" : ""}>gecko（实验性分片混淆）</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="hy-adv-ech">ECH 私钥路径（ech.keyPath，可选）</label>
-              <input id="hy-adv-ech" class="input mono" value="${esc(cfg.ech?.keyPath || "")}" placeholder="/etc/ssl/vpshub/ech.key" />
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                <input type="checkbox" id="hy-adv-speedtest" style="width:auto" ${cfg.speedTest ? "checked" : ""} />
+                <span>启用测速端点（speedTest）</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                <input type="checkbox" id="hy-adv-disable-udp" style="width:auto" ${cfg.disableUDP ? "checked" : ""} />
+                <span>禁用 UDP 转发（disableUDP）</span>
+              </label>
             </div>
 
             <div class="field">
@@ -422,17 +534,54 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
                 <input id="hy-q-streams" type="number" class="input mono" value="${esc(String(activeQUIC.maxIncomingStreams || ""))}" placeholder="1024" />
               </div>
             </div>
-
-            <div class="field field-full" style="padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset)">
-              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--warn)">
-                <input type="checkbox" id="hy-adv-mimic" style="width:auto" ${activeMimic ? "checked" : ""} />
-                <span>启用 mimic（Fake TCP 伪装）— 注意：与端口跳跃严格互斥，勾选将自动关闭端口跳跃！</span>
+            <div class="field" style="display:flex;flex-direction:column;justify-content:center;gap:6px">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                <input type="checkbox" id="hy-q-no-pmtud" style="width:auto" ${activeQUIC.disablePathMTUDiscovery ? "checked" : ""} />
+                <span>禁用 Path MTU 探测（disablePathMTUDiscovery）</span>
               </label>
+              <input id="hy-adv-udp-idle" class="input mono" value="${esc(cfg.udpIdleTimeout || "")}" placeholder="udpIdleTimeout（如 60s）" />
             </div>
 
+            <div class="field field-full" style="padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset)">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px">
+                <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--warn);margin:0">
+                  <input type="checkbox" id="hy-adv-mimic" style="width:auto" ${activeMimic ? "checked" : ""} />
+                  <span>启用 mimic（Fake TCP 伪装）— 与端口跳跃严格互斥，勾选将自动关闭端口跳跃！</span>
+                </label>
+                <input id="hy-adv-mimic-iface" class="input mono" style="max-width:200px" value="${esc(cfg.mimic?.interface || "")}" placeholder="mimic.interface（选填）" />
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="hy-adv-acl-file">ACL 文件路径（acl.file，选填）</label>
+              <input id="hy-adv-acl-file" class="input mono" value="${esc(activeACL.file || "")}" placeholder="/etc/hysteria/acl.txt" />
+            </div>
+            <div class="field">
+              <label>GeoIP / GeoSite 路径（选填）</label>
+              <div style="display:flex;gap:8px">
+                <input id="hy-adv-acl-geoip" class="input mono" value="${esc(activeACL.geoip || "")}" placeholder="geoip.dat" />
+                <input id="hy-adv-acl-geosite" class="input mono" value="${esc(activeACL.geosite || "")}" placeholder="geosite.dat" />
+              </div>
+            </div>
             <div class="field field-full">
               <label for="hy-adv-acl">ACL 内联规则（官方字段 acl.inline，每行一条）</label>
               <textarea id="hy-adv-acl" class="input mono" rows="3" placeholder="reject(geoip:cn)&#10;direct(all)">${esc(activeACLInline)}</textarea>
+            </div>
+
+            <div class="field">
+              <label>TrafficStats 统计监听 / 密钥（选填）</label>
+              <div style="display:flex;gap:8px">
+                <input id="hy-adv-ts-listen" class="input mono" value="${esc(activeTraffic.listen || "")}" placeholder="127.0.0.1:9999" />
+                <input id="hy-adv-ts-secret" class="input mono" value="${esc(activeTraffic.secret || "")}" placeholder="secret" />
+              </div>
+            </div>
+            <div class="field">
+              <label>流量嗅探（sniff）</label>
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px">
+                <label style="display:flex;align-items:center;gap:5px;cursor:pointer;margin:0"><input type="checkbox" id="hy-adv-sniff-enable" style="width:auto" ${activeSniff.enable ? "checked" : ""} />启用</label>
+                <label style="display:flex;align-items:center;gap:5px;cursor:pointer;margin:0"><input type="checkbox" id="hy-adv-sniff-rewrite" style="width:auto" ${activeSniff.rewriteDomain ? "checked" : ""} />rewriteDomain</label>
+                <input id="hy-adv-sniff-timeout" class="input mono" style="max-width:110px" value="${esc(activeSniff.timeout || "")}" placeholder="2s" />
+              </div>
             </div>
 
             <div class="field field-full">
@@ -481,9 +630,72 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
 
   function bindEvents() {
     container.querySelector("#hy-gen-pw-inline")?.addEventListener("click", generatePassword);
+    container.querySelector("#hy-adv-gen-pw")?.addEventListener("click", generatePassword);
     container.querySelector("#hy-goto-certs")?.addEventListener("click", () => {
       if (typeof navigate === "function") navigate("sites/certs");
     });
+
+    // 双向实时同步共享字段（精简表单 <-> 进阶框 <-> 专业表单）
+    const bindSync = (selA, selB, evt = "input") => {
+      const a = container.querySelector(selA);
+      const b = container.querySelector(selB);
+      if (!a || !b) return;
+      a.addEventListener(evt, () => {
+        if (b.value !== a.value) b.value = a.value;
+      });
+      b.addEventListener(evt, () => {
+        if (a.value !== b.value) a.value = b.value;
+      });
+    };
+    bindSync("#hy-listen", "#hy-adv-listen", "input");
+    bindSync("#hy-cert-domain", "#hy-adv-cert-domain", "change");
+    bindSync("#hy-auth-pw", "#hy-adv-auth-pw", "input");
+    bindSync("#hy-obfs-pw", "#hy-adv-obfs-pw", "input");
+    bindSync("#hy-masq-url", "#hy-adv-masq-url", "input");
+    bindSync("#hy-server-addr", "#hy-adv-server-addr", "input");
+    bindSync("#hy-remark", "#hy-adv-remark", "input");
+
+    // 混淆开关与专业模式 obfs.type 双向同步
+    const obfsCheck = container.querySelector("#hy-obfs-enabled");
+    const obfsTypeSel = container.querySelector("#hy-adv-obfs-type");
+    const syncObfsVisibility = () => {
+      const t = obfsTypeSel?.value || "none";
+      container.querySelector("#hy-adv-obfs-pw-wrap")?.classList.toggle("hidden", t === "none");
+      container.querySelector("#hy-adv-gecko-wrap")?.classList.toggle("hidden", t !== "gecko");
+    };
+    obfsCheck?.addEventListener("change", () => {
+      if (!obfsTypeSel) return;
+      if (obfsCheck.checked) {
+        if (obfsTypeSel.value === "none") obfsTypeSel.value = "salamander";
+      } else {
+        obfsTypeSel.value = "none";
+      }
+      syncObfsVisibility();
+    });
+    obfsTypeSel?.addEventListener("change", () => {
+      if (obfsCheck) obfsCheck.checked = obfsTypeSel.value !== "none";
+      syncObfsVisibility();
+    });
+    syncObfsVisibility();
+
+    // auth.type / masquerade.type 动态显隐
+    const syncAuthPanes = () => {
+      const t = container.querySelector("#hy-adv-auth-type")?.value || "password";
+      container.querySelectorAll("[data-hy-auth-pane]").forEach((el) => {
+        el.classList.toggle("hidden", el.dataset.hyAuthPane !== t);
+      });
+    };
+    container.querySelector("#hy-adv-auth-type")?.addEventListener("change", syncAuthPanes);
+    syncAuthPanes();
+
+    const syncMasqPanes = () => {
+      const t = container.querySelector("#hy-adv-masq-type")?.value || "proxy";
+      container.querySelectorAll("[data-hy-masq-pane]").forEach((el) => {
+        el.classList.toggle("hidden", el.dataset.hyMasqPane !== t);
+      });
+    };
+    container.querySelector("#hy-adv-masq-type")?.addEventListener("change", syncMasqPanes);
+    syncMasqPanes();
 
     container.querySelectorAll("[data-hy-copy]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -548,19 +760,24 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
       const authType = container.querySelector("#hy-adv-auth-type")?.value || "password";
       const auth = { type: authType };
       if (authType === "password") {
-        auth.password = container.querySelector("#hy-auth-pw")?.value.trim() || "";
+        auth.password = container.querySelector("#hy-adv-auth-pw")?.value.trim() || container.querySelector("#hy-auth-pw")?.value.trim() || "";
       } else if (authType === "userpass") {
         auth.userpass = parseUserPassText(container.querySelector("#hy-adv-userpass")?.value || "");
       } else if (authType === "http") {
-        auth.http = { url: container.querySelector("#hy-adv-auth-url")?.value.trim() || "" };
+        auth.http = {
+          url: container.querySelector("#hy-adv-auth-url")?.value.trim() || "",
+          insecure: Boolean(container.querySelector("#hy-adv-auth-insecure")?.checked),
+        };
       }
 
       const masqType = container.querySelector("#hy-adv-masq-type")?.value || "proxy";
       const masq = { type: masqType };
       if (masqType === "proxy") {
         masq.proxy = {
-          url: container.querySelector("#hy-masq-url")?.value.trim() || "https://news.ycombinator.com/",
-          rewriteHost: true,
+          url: container.querySelector("#hy-adv-masq-url")?.value.trim() || "https://news.ycombinator.com/",
+          rewriteHost: Boolean(container.querySelector("#hy-adv-masq-rewrite")?.checked),
+          insecure: Boolean(container.querySelector("#hy-adv-masq-insecure")?.checked),
+          xForwarded: Boolean(container.querySelector("#hy-adv-masq-xfwd")?.checked),
         };
       } else if (masqType === "file") {
         masq.file = { dir: container.querySelector("#hy-adv-masq-dir")?.value.trim() || "" };
@@ -571,14 +788,24 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
           statusCode: Number(container.querySelector("#hy-adv-masq-code")?.value || 200),
         };
       }
+      const lHttp = container.querySelector("#hy-adv-masq-lhttp")?.value.trim() || "";
+      const lHttps = container.querySelector("#hy-adv-masq-lhttps")?.value.trim() || "";
+      if (lHttp) masq.listenHTTP = lHttp;
+      if (lHttps) masq.listenHTTPS = lHttps;
+      if (container.querySelector("#hy-adv-masq-force-https")?.checked) masq.forceHTTPS = true;
 
       const obfsType = container.querySelector("#hy-adv-obfs-type")?.value || "none";
-      const obfsPW = container.querySelector("#hy-obfs-pw")?.value.trim() || "";
+      const obfsPW = container.querySelector("#hy-adv-obfs-pw")?.value.trim() || container.querySelector("#hy-obfs-pw")?.value.trim() || "";
       let obfs = null;
       if (obfsType === "salamander") {
         obfs = { type: "salamander", salamander: { password: obfsPW } };
       } else if (obfsType === "gecko") {
-        obfs = { type: "gecko", gecko: { password: obfsPW } };
+        const gMin = Number(container.querySelector("#hy-adv-gecko-min")?.value || 0);
+        const gMax = Number(container.querySelector("#hy-adv-gecko-max")?.value || 0);
+        const geckoObj = { password: obfsPW };
+        if (gMin > 0) geckoObj.min = gMin;
+        if (gMax > 0) geckoObj.max = gMax;
+        obfs = { type: "gecko", gecko: geckoObj };
       }
 
       const bwUp = container.querySelector("#hy-adv-bw-up")?.value.trim() || "";
@@ -590,15 +817,41 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
         maxConnReceiveWindow: Number(container.querySelector("#hy-q-mc")?.value || 0),
         maxIdleTimeout: container.querySelector("#hy-q-idle")?.value.trim() || "",
         maxIncomingStreams: Number(container.querySelector("#hy-q-streams")?.value || 0),
+        disablePathMTUDiscovery: Boolean(container.querySelector("#hy-q-no-pmtud")?.checked),
       };
       const hasQUIC = Object.values(quic).some((v) => v && v !== 0);
+
       const aclLines = splitLines(container.querySelector("#hy-adv-acl")?.value || "");
+      const aclFile = container.querySelector("#hy-adv-acl-file")?.value.trim() || "";
+      const aclGeoIP = container.querySelector("#hy-adv-acl-geoip")?.value.trim() || "";
+      const aclGeoSite = container.querySelector("#hy-adv-acl-geosite")?.value.trim() || "";
+      const hasACL = aclLines.length > 0 || aclFile || aclGeoIP || aclGeoSite;
+
       const echPath = container.querySelector("#hy-adv-ech")?.value.trim() || "";
       const mimicEnabled = Boolean(container.querySelector("#hy-adv-mimic")?.checked);
+      const mimicIface = container.querySelector("#hy-adv-mimic-iface")?.value.trim() || "";
+      const tsListen = container.querySelector("#hy-adv-ts-listen")?.value.trim() || "";
+      const tsSecret = container.querySelector("#hy-adv-ts-secret")?.value.trim() || "";
+      const udpIdle = container.querySelector("#hy-adv-udp-idle")?.value.trim() || "";
+      const sniffEnable = Boolean(container.querySelector("#hy-adv-sniff-enable")?.checked);
+      const sniffRewrite = Boolean(container.querySelector("#hy-adv-sniff-rewrite")?.checked);
+      const sniffTimeout = container.querySelector("#hy-adv-sniff-timeout")?.value.trim() || "";
+
+      const tlsObj = {
+        cert: cert.certPath,
+        key: cert.keyPath,
+        sniGuard: container.querySelector("#hy-adv-sni-guard")?.value || "strict",
+      };
+      const tlsMin = container.querySelector("#hy-adv-tls-min")?.value || "";
+      const tlsMax = container.querySelector("#hy-adv-tls-max")?.value || "";
+      const tlsCA = container.querySelector("#hy-adv-tls-ca")?.value.trim() || "";
+      if (tlsMin) tlsObj.minVersion = tlsMin;
+      if (tlsMax) tlsObj.maxVersion = tlsMax;
+      if (tlsCA) tlsObj.clientCA = tlsCA;
 
       const cfg = {
-        listen: container.querySelector("#hy-listen")?.value.trim() || ":443",
-        tls: { cert: cert.certPath, key: cert.keyPath, sniGuard: "strict" },
+        listen: container.querySelector("#hy-adv-listen")?.value.trim() || container.querySelector("#hy-listen")?.value.trim() || ":443",
+        tls: tlsObj,
         auth,
         masquerade: masq,
         ignoreClientBandwidth: Boolean(container.querySelector("#hy-adv-ignore-bw")?.checked),
@@ -611,8 +864,23 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
       if (bwUp || bwDown) cfg.bandwidth = { up: bwUp, down: bwDown };
       if (hasQUIC) cfg.quic = quic;
       if (echPath) cfg.ech = { keyPath: echPath };
-      if (mimicEnabled) cfg.mimic = { enabled: true };
-      if (aclLines.length) cfg.acl = { inline: aclLines };
+      if (mimicEnabled || mimicIface) cfg.mimic = { enabled: mimicEnabled, interface: mimicIface };
+      if (hasACL) {
+        cfg.acl = {};
+        if (aclFile) cfg.acl.file = aclFile;
+        if (aclLines.length) cfg.acl.inline = aclLines;
+        if (aclGeoIP) cfg.acl.geoip = aclGeoIP;
+        if (aclGeoSite) cfg.acl.geosite = aclGeoSite;
+      }
+      if (tsListen || tsSecret) cfg.trafficStats = { listen: tsListen, secret: tsSecret };
+      if (container.querySelector("#hy-adv-speedtest")?.checked) cfg.speedTest = true;
+      if (container.querySelector("#hy-adv-disable-udp")?.checked) cfg.disableUDP = true;
+      if (udpIdle) cfg.udpIdleTimeout = udpIdle;
+      if (sniffEnable || sniffRewrite || sniffTimeout) {
+        cfg.sniff = { enable: sniffEnable, rewriteDomain: sniffRewrite, timeout: sniffTimeout };
+      }
+      if (snap?.config?.outbounds?.length) cfg.outbounds = snap.config.outbounds;
+      if (snap?.config?.resolver) cfg.resolver = snap.config.resolver;
 
       const btn = container.querySelector("#hy-adv-save");
       if (btn) btn.disabled = true;
@@ -620,8 +888,8 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
         const res = await apiPost("/api/proxy/hysteria/advanced", {
           config: cfg,
           cert_domain: cert.domain,
-          server_address: container.querySelector("#hy-server-addr")?.value.trim() || "",
-          remark: container.querySelector("#hy-remark")?.value.trim() || "VPSHub-Hy2",
+          server_address: container.querySelector("#hy-adv-server-addr")?.value.trim() || "",
+          remark: container.querySelector("#hy-adv-remark")?.value.trim() || "VPSHub-Hy2",
           ...hop,
         });
         snap = res.data || snap;

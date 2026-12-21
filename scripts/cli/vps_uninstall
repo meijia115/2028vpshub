@@ -6,7 +6,7 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-CLI_CMDS=(vps_info vps_restart vps_reset vps_update vps_restore vps_uninstall)
+CLI_CMDS=(vps_info vps_restart vps_reset vps_reset_pwd vps_update vps_restore vps_uninstall)
 
 echo "============================================================"
 echo "  VPS Hub 安全卸载向导"
@@ -38,7 +38,7 @@ case "${choice:-3}" in
     echo "  - /var/lib/vpshub（面板数据库、账号、自签证书）"
     echo "  - /usr/local/etc/xray、/etc/caddy、/etc/nftables.d/vpshub.nft"
     echo "  - 独立防火墙表 table inet vpshub（不清空系统其他防火墙表）"
-    echo "  - 全部 6 个 vps_* 快捷命令"
+    echo "  - 全部 7 个 vps_* 快捷命令"
     echo "  （为防误删业务文件，/var/www 目录不会被自动删除，如需删除请手动确认）"
     echo ""
     read -r -p "如确认彻底清理，请输入大写 DELETE: " confirm

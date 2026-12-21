@@ -501,11 +501,22 @@ func buildHysteriaShareLinks(cfg HysteriaConfig, meta HysteriaMeta) []HysteriaSh
 	return items
 }
 
-// SaveSimple 保存小白一键强抗审查模式配置。
+// SaveSimple 保存小白一键强抗审查模式配置（对已有专业配置做增量合并，避免互相覆盖）。
 func (m *HysteriaManager) SaveSimple(ctx context.Context, req HysteriaSimpleRequest) (HysteriaSnapshot, error) {
+	var existing *HysteriaConfig
+	if raw, rerr := os.ReadFile(m.configPath()); rerr == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		if parsed, perr := ParseHysteriaYAML(raw); perr == nil {
+			existing = &parsed
+		}
+	}
+
 	listen := strings.TrimSpace(req.Listen)
 	if listen == "" {
-		listen = fmt.Sprintf(":%d", DefaultHysteriaPort)
+		if existing != nil && strings.TrimSpace(existing.Listen) != "" {
+			listen = strings.TrimSpace(existing.Listen)
+		} else {
+			listen = fmt.Sprintf(":%d", DefaultHysteriaPort)
+		}
 	}
 	certPath := strings.TrimSpace(req.CertPath)
 	keyPath := strings.TrimSpace(req.KeyPath)
@@ -521,58 +532,135 @@ func (m *HysteriaManager) SaveSimple(ctx context.Context, req HysteriaSimpleRequ
 			}
 		}
 	}
+	if existing != nil && existing.TLS != nil {
+		if certPath == "" {
+			certPath = existing.TLS.Cert
+		}
+		if keyPath == "" {
+			keyPath = existing.TLS.Key
+		}
+	}
 
+	// TLS：保留既有 sniGuard / clientCA / minVersion / maxVersion
+	tlsCfg := &HysteriaTLS{
+		Cert:     certPath,
+		Key:      keyPath,
+		SNIGuard: "strict",
+	}
+	if existing != nil && existing.TLS != nil {
+		copyTLS := *existing.TLS
+		copyTLS.Cert = certPath
+		copyTLS.Key = keyPath
+		if copyTLS.SNIGuard == "" {
+			copyTLS.SNIGuard = "strict"
+		}
+		tlsCfg = &copyTLS
+	}
+
+	// Auth：若用户已启用 userpass/http 且精简框未显式输入单密码，保留既有认证方式不覆盖
 	authPW := strings.TrimSpace(req.AuthPassword)
-	if authPW == "" {
+	var authCfg *HysteriaAuth
+	if authPW != "" {
+		authCfg = &HysteriaAuth{
+			Type:     "password",
+			Password: authPW,
+		}
+	} else if existing != nil && existing.Auth != nil && strings.TrimSpace(existing.Auth.Type) != "" {
+		authCopy := *existing.Auth
+		authCfg = &authCopy
+	} else {
 		var err error
 		authPW, err = GenerateHysteriaPassword(18)
 		if err != nil {
 			return HysteriaSnapshot{}, err
 		}
+		authCfg = &HysteriaAuth{
+			Type:     "password",
+			Password: authPW,
+		}
 	}
 
+	// Obfs：保留 gecko 的 min/max 参数，关闭时才置 nil
 	var obfs *HysteriaObfs
 	if req.ObfsEnabled {
 		obfsPW := strings.TrimSpace(req.ObfsPassword)
-		if obfsPW == "" {
-			var err error
-			obfsPW, err = GenerateHysteriaPassword(16)
-			if err != nil {
-				return HysteriaSnapshot{}, err
+		if existing != nil && existing.Obfs != nil && strings.EqualFold(existing.Obfs.Type, "gecko") {
+			g := HysteriaObfsGecko{}
+			if existing.Obfs.Gecko != nil {
+				g = *existing.Obfs.Gecko
 			}
-		}
-		obfs = &HysteriaObfs{
-			Type: "salamander",
-			Salamander: &HysteriaObfsPassword{
-				Password: obfsPW,
-			},
+			if obfsPW != "" {
+				g.Password = obfsPW
+			} else if strings.TrimSpace(g.Password) == "" {
+				var err error
+				g.Password, err = GenerateHysteriaPassword(16)
+				if err != nil {
+					return HysteriaSnapshot{}, err
+				}
+			}
+			obfs = &HysteriaObfs{Type: "gecko", Gecko: &g}
+		} else {
+			if obfsPW == "" && existing != nil && existing.Obfs != nil && existing.Obfs.Salamander != nil {
+				obfsPW = strings.TrimSpace(existing.Obfs.Salamander.Password)
+			}
+			if obfsPW == "" {
+				var err error
+				obfsPW, err = GenerateHysteriaPassword(16)
+				if err != nil {
+					return HysteriaSnapshot{}, err
+				}
+			}
+			obfs = &HysteriaObfs{
+				Type: "salamander",
+				Salamander: &HysteriaObfsPassword{
+					Password: obfsPW,
+				},
+			}
 		}
 	}
 
-	masqURL := strings.TrimSpace(req.MasqURL)
-	if masqURL == "" {
-		masqURL = DefaultHysteriaMasqURL
+	// Masquerade：若已有 file/string 模式且精简框未修改 proxy URL，保留原伪装模式；proxy 模式保留扩展属性
+	reqMasqURL := strings.TrimSpace(req.MasqURL)
+	var masq *HysteriaMasquerade
+	if existing != nil && existing.Masquerade != nil && strings.TrimSpace(existing.Masquerade.Type) != "" {
+		mt := strings.ToLower(strings.TrimSpace(existing.Masquerade.Type))
+		if mt == "proxy" {
+			mCopy := *existing.Masquerade
+			pCopy := HysteriaMasqProxy{RewriteHost: true}
+			if existing.Masquerade.Proxy != nil {
+				pCopy = *existing.Masquerade.Proxy
+			}
+			if reqMasqURL != "" {
+				pCopy.URL = reqMasqURL
+			} else if pCopy.URL == "" {
+				pCopy.URL = DefaultHysteriaMasqURL
+			}
+			mCopy.Proxy = &pCopy
+			masq = &mCopy
+		} else if reqMasqURL == "" || reqMasqURL == DefaultHysteriaMasqURL {
+			mCopy := *existing.Masquerade
+			masq = &mCopy
+		}
+	}
+	if masq == nil {
+		if reqMasqURL == "" {
+			reqMasqURL = DefaultHysteriaMasqURL
+		}
+		masq = &HysteriaMasquerade{
+			Type: "proxy",
+			Proxy: &HysteriaMasqProxy{
+				URL:         reqMasqURL,
+				RewriteHost: true,
+			},
+		}
 	}
 
 	cfg := HysteriaConfig{
-		Listen: listen,
-		TLS: &HysteriaTLS{
-			Cert:     certPath,
-			Key:      keyPath,
-			SNIGuard: "strict",
-		},
-		Auth: &HysteriaAuth{
-			Type:     "password",
-			Password: authPW,
-		},
-		Obfs: obfs,
-		Masquerade: &HysteriaMasquerade{
-			Type: "proxy",
-			Proxy: &HysteriaMasqProxy{
-				URL:         masqURL,
-				RewriteHost: true,
-			},
-		},
+		Listen:                listen,
+		TLS:                   tlsCfg,
+		Auth:                  authCfg,
+		Obfs:                  obfs,
+		Masquerade:            masq,
 		IgnoreClientBandwidth: true,
 		Congestion: &HysteriaCongestion{
 			Type:       "bbr",
@@ -587,6 +675,28 @@ func (m *HysteriaManager) SaveSimple(ctx context.Context, req HysteriaSimpleRequ
 				},
 			},
 		},
+	}
+	if existing != nil {
+		cfg.ECH = existing.ECH
+		cfg.IgnoreClientBandwidth = existing.IgnoreClientBandwidth
+		cfg.Bandwidth = existing.Bandwidth
+		if existing.Congestion != nil {
+			cfg.Congestion = existing.Congestion
+		}
+		cfg.QUIC = existing.QUIC
+		cfg.Mimic = existing.Mimic
+		cfg.ACL = existing.ACL
+		cfg.TrafficStats = existing.TrafficStats
+		cfg.SpeedTest = existing.SpeedTest
+		cfg.DisableUDP = existing.DisableUDP
+		cfg.UDPIdleTimeout = existing.UDPIdleTimeout
+		cfg.Sniff = existing.Sniff
+		if len(existing.Outbounds) > 0 {
+			cfg.Outbounds = existing.Outbounds
+		}
+		if existing.Resolver != nil {
+			cfg.Resolver = existing.Resolver
+		}
 	}
 
 	return m.applyConfig(ctx, cfg, applyMetaInput{
@@ -603,9 +713,23 @@ func (m *HysteriaManager) SaveSimple(ctx context.Context, req HysteriaSimpleRequ
 	})
 }
 
-// SaveAdvanced 保存专业化配置模式配置。
+// SaveAdvanced 保存专业化配置模式配置（保留既有 outbounds/resolver 等未覆盖字段）。
 func (m *HysteriaManager) SaveAdvanced(ctx context.Context, req HysteriaAdvancedRequest) (HysteriaSnapshot, error) {
-	return m.applyConfig(ctx, req.Config, applyMetaInput{
+	cfg := req.Config
+	if raw, rerr := os.ReadFile(m.configPath()); rerr == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		if existing, perr := ParseHysteriaYAML(raw); perr == nil {
+			if len(cfg.Outbounds) == 0 && len(existing.Outbounds) > 0 {
+				cfg.Outbounds = existing.Outbounds
+			}
+			if cfg.Resolver == nil && existing.Resolver != nil {
+				cfg.Resolver = existing.Resolver
+			}
+		}
+	}
+	if cfg.TLS != nil && strings.TrimSpace(cfg.TLS.SNIGuard) == "" {
+		cfg.TLS.SNIGuard = "strict"
+	}
+	return m.applyConfig(ctx, cfg, applyMetaInput{
 		Mode:          "advanced",
 		CertDomain:    req.CertDomain,
 		ServerAddress: req.ServerAddress,

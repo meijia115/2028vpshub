@@ -281,6 +281,21 @@ func ValidateHysteriaConfig(cfg HysteriaConfig, opts ValidateHysteriaOptions) (i
 	if cfg.TLS.SNIGuard != "" && cfg.TLS.SNIGuard != "strict" && cfg.TLS.SNIGuard != "dns-san" && cfg.TLS.SNIGuard != "disable" {
 		return 0, fmt.Errorf("tls.sniGuard 取值不合法：%q（支持 strict / dns-san / disable）", cfg.TLS.SNIGuard)
 	}
+	for _, pair := range []struct {
+		name string
+		val  string
+	}{
+		{"tls.minVersion", cfg.TLS.MinVersion},
+		{"tls.maxVersion", cfg.TLS.MaxVersion},
+	} {
+		v := strings.TrimSpace(pair.val)
+		if v != "" && v != "1.2" && v != "1.3" {
+			return 0, fmt.Errorf("%s 取值不合法：%q（支持 1.2 / 1.3）", pair.name, pair.val)
+		}
+	}
+	if cfg.TLS.ClientCA != "" && strings.ContainsAny(cfg.TLS.ClientCA, "\r\n\t") {
+		return 0, errors.New("tls.clientCA 路径不能包含换行或制表符")
+	}
 	if !opts.SkipFileExists {
 		if _, err := os.Stat(cfg.TLS.Cert); err != nil {
 			return 0, fmt.Errorf("TLS 证书文件不存在或无法读取：%s", cfg.TLS.Cert)
@@ -334,6 +349,9 @@ func ValidateHysteriaConfig(cfg HysteriaConfig, opts ValidateHysteriaOptions) (i
 			if cfg.Obfs.Gecko == nil || strings.TrimSpace(cfg.Obfs.Gecko.Password) == "" {
 				return 0, errors.New("开启 gecko 混淆时，obfs.gecko.password 不能为空")
 			}
+			if cfg.Obfs.Gecko.Min < 0 || cfg.Obfs.Gecko.Max < 0 {
+				return 0, errors.New("gecko 混淆的 min / max 不能为负数")
+			}
 			if cfg.Obfs.Gecko.Min > 0 && cfg.Obfs.Gecko.Max > 0 && cfg.Obfs.Gecko.Min > cfg.Obfs.Gecko.Max {
 				return 0, errors.New("gecko 混淆的 min 不能大于 max")
 			}
@@ -357,8 +375,24 @@ func ValidateHysteriaConfig(cfg HysteriaConfig, opts ValidateHysteriaOptions) (i
 			if cfg.Masquerade.String == nil {
 				return 0, errors.New("伪装模式为 string 时，需要配置 masquerade.string.content")
 			}
+			if code := cfg.Masquerade.String.StatusCode; code != 0 && (code < 100 || code > 599) {
+				return 0, fmt.Errorf("masquerade.string.statusCode 取值不合法：%d（须在 100–599 之间）", code)
+			}
 		default:
 			return 0, fmt.Errorf("不支持的伪装模式 %q（仅支持 proxy / file / string）", cfg.Masquerade.Type)
+		}
+		for _, pair := range []struct {
+			name string
+			addr string
+		}{
+			{"masquerade.listenHTTP", cfg.Masquerade.ListenHTTP},
+			{"masquerade.listenHTTPS", cfg.Masquerade.ListenHTTPS},
+		} {
+			if strings.TrimSpace(pair.addr) != "" {
+				if _, err := ParseListenPort(pair.addr); err != nil {
+					return 0, fmt.Errorf("%s 不合法：%w", pair.name, err)
+				}
+			}
 		}
 	}
 
@@ -401,6 +435,36 @@ func ValidateHysteriaConfig(cfg HysteriaConfig, opts ValidateHysteriaOptions) (i
 	mimicOn := cfg.Mimic != nil && cfg.Mimic.Enabled
 	if mimicOn && opts.PortHopping {
 		return 0, errors.New("冲突拦截：mimic（Fake TCP）与端口跳跃（Port Hopping）互斥，请先关闭其中一项后再保存")
+	}
+	if cfg.Mimic != nil && strings.TrimSpace(cfg.Mimic.Interface) != "" && !ifaceNameRe.MatchString(strings.TrimSpace(cfg.Mimic.Interface)) {
+		return 0, fmt.Errorf("mimic.interface 网卡名不合法：%q", cfg.Mimic.Interface)
+	}
+
+	// ACL / TrafficStats / UDP / Sniff 校验
+	if cfg.ACL != nil {
+		for _, pair := range []struct {
+			name string
+			val  string
+		}{
+			{"acl.file", cfg.ACL.File},
+			{"acl.geoip", cfg.ACL.GeoIP},
+			{"acl.geosite", cfg.ACL.GeoSite},
+		} {
+			if strings.ContainsAny(pair.val, "\r\n\t") {
+				return 0, fmt.Errorf("%s 路径不能包含换行或制表符", pair.name)
+			}
+		}
+	}
+	if cfg.TrafficStats != nil && strings.TrimSpace(cfg.TrafficStats.Listen) != "" {
+		if _, err := ParseListenPort(cfg.TrafficStats.Listen); err != nil {
+			return 0, fmt.Errorf("trafficStats.listen 不合法：%w", err)
+		}
+	}
+	if strings.TrimSpace(cfg.UDPIdleTimeout) != "" && !durationSpecRe.MatchString(strings.TrimSpace(cfg.UDPIdleTimeout)) {
+		return 0, fmt.Errorf("udpIdleTimeout 格式不合法：%q（示例：60s）", cfg.UDPIdleTimeout)
+	}
+	if cfg.Sniff != nil && strings.TrimSpace(cfg.Sniff.Timeout) != "" && !durationSpecRe.MatchString(strings.TrimSpace(cfg.Sniff.Timeout)) {
+		return 0, fmt.Errorf("sniff.timeout 格式不合法：%q（示例：2s）", cfg.Sniff.Timeout)
 	}
 
 	// 端口跳跃参数校验

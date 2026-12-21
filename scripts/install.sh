@@ -191,6 +191,281 @@ check_os_and_arch() {
   ok "系统环境检测通过：${PRETTY_NAME:-${os_id} ${ver_id}} | 架构：${ARCH}"
 }
 
+restore_apt_backup() {
+  local backup_dir="$1"
+  local apt_dir="$2"
+  local manifest="${backup_dir}/manifest.txt"
+  [ -f "${manifest}" ] || return 1
+
+  while IFS='|' read -r status relpath; do
+    [ -n "${relpath}" ] || continue
+    local dst="${apt_dir}/${relpath}"
+    if [ "${status}" = "EXISTED" ] && [ -f "${backup_dir}/${relpath}" ]; then
+      mkdir -p "$(dirname "${dst}")"
+      cp -a "${backup_dir}/${relpath}" "${dst}"
+    elif [ "${status}" = "CREATED" ]; then
+      rm -f "${dst}"
+    fi
+  done < "${manifest}"
+}
+
+comment_out_official_list_lines() {
+  local file="$1"
+  local os_id="$2"
+  [ -f "${file}" ] || return 0
+  python3 - "${file}" "${os_id}" <<'PY'
+import re, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+os_id = sys.argv[2]
+if os_id == "debian":
+    pat = re.compile(r"(deb\.debian\.org|security\.debian\.org|ftp\.[a-z.]*debian\.org)", re.I)
+else:
+    pat = re.compile(r"(archive\.ubuntu\.com|security\.ubuntu\.com|ports\.ubuntu\.com|mirrors\.ocf\.berkeley\.edu/ubuntu)", re.I)
+
+lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+out = []
+changed = False
+for line in lines:
+    stripped = line.lstrip()
+    if stripped and not stripped.startswith("#") and re.match(r"^deb(-src)?\s+", stripped) and pat.search(stripped):
+        out.append("# [vpshub-backup-disabled] " + line)
+        changed = True
+    else:
+        out.append(line)
+if changed:
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+}
+
+switch_to_non_cdn_apt_source() {
+  local apt_dir="${VPSHUB_APT_DIR:-/etc/apt}"
+  local ca_bundle="${VPSHUB_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
+  local os_release="${VPSHUB_OS_RELEASE:-/etc/os-release}"
+  local apt_cmd="${VPSHUB_APT_GET_BIN:-apt-get}"
+  local arch="${ARCH:-}"
+
+  if [ ! -r "${os_release}" ]; then
+    warn "未找到 ${os_release}，跳过非 CDN APT 源切换。"
+    return 1
+  fi
+  local os_id="" ver_id="" codename=""
+  # shellcheck disable=SC1090
+  os_id="$(. "${os_release}" && printf '%s' "${ID:-}")"
+  # shellcheck disable=SC1090
+  ver_id="$(. "${os_release}" && printf '%s' "${VERSION_ID:-}")"
+  # shellcheck disable=SC1090
+  codename="$(. "${os_release}" && printf '%s' "${VERSION_CODENAME:-}")"
+
+  if [ -z "${codename}" ]; then
+    case "${os_id}:${ver_id}" in
+      debian:12*) codename="bookworm" ;;
+      debian:13*) codename="trixie" ;;
+      ubuntu:24.04*) codename="noble" ;;
+    esac
+  fi
+  if [ -z "${codename}" ]; then
+    warn "无法识别当前系统发行版代号（ID=${os_id}, VERSION_ID=${ver_id}），跳过 APT 源切换。"
+    return 1
+  fi
+
+  if [ -z "${arch}" ]; then
+    case "$(uname -m)" in
+      x86_64|amd64) arch="amd64" ;;
+      aarch64|arm64) arch="arm64" ;;
+      *) arch="amd64" ;;
+    esac
+  fi
+
+  local proto="https"
+  if [ ! -s "${ca_bundle}" ]; then
+    proto="http"
+    warn "未检测到 ${ca_bundle}，临时回退使用 http:// + Signed-By GPG 强校验以防止首次 TLS 证书缺失死锁。"
+  fi
+
+  local mirror_host="mirrors.ocf.berkeley.edu"
+  local main_uri="" sec_uri="" suites="" sec_suites="" components="" keyring=""
+  case "${os_id}" in
+    debian)
+      main_uri="${proto}://${mirror_host}/debian"
+      sec_uri="${proto}://${mirror_host}/debian-security"
+      suites="${codename} ${codename}-updates"
+      sec_suites="${codename}-security"
+      components="main contrib non-free non-free-firmware"
+      keyring="/usr/share/keyrings/debian-archive-keyring.gpg"
+      ;;
+    ubuntu)
+      if [ "${arch}" = "arm64" ]; then
+        main_uri="${proto}://${mirror_host}/ubuntu-ports"
+      else
+        main_uri="${proto}://${mirror_host}/ubuntu"
+      fi
+      sec_uri="${main_uri}"
+      suites="${codename} ${codename}-updates ${codename}-backports ${codename}-security"
+      sec_suites=""
+      components="main restricted universe multiverse"
+      keyring="/usr/share/keyrings/ubuntu-archive-keyring.gpg"
+      ;;
+    *)
+      warn "暂不支持为 ${os_id} 自动切换非 CDN 镜像源。"
+      return 1
+      ;;
+  esac
+
+  mkdir -p "${apt_dir}/sources.list.d" "${apt_dir}/apt.conf.d"
+  local backup_dir="${apt_dir}/vpshub-backup-$(date +%Y%m%d%H%M%S)"
+  if [ -e "${backup_dir}" ]; then
+    backup_dir="$(mktemp -d "${apt_dir}/vpshub-backup-$(date +%Y%m%d%H%M%S)-XXXXXX")"
+  else
+    mkdir -p "${backup_dir}"
+  fi
+  local manifest="${backup_dir}/manifest.txt"
+  : > "${manifest}"
+
+  local candidates=(
+    "sources.list"
+    "sources.list.d/debian.sources"
+    "sources.list.d/debian.list"
+    "sources.list.d/ubuntu.sources"
+    "sources.list.d/ubuntu.list"
+    "apt.conf.d/99vpshub-force-ipv4"
+  )
+  local rel src
+  for rel in "${candidates[@]}"; do
+    src="${apt_dir}/${rel}"
+    if [ -f "${src}" ]; then
+      mkdir -p "$(dirname "${backup_dir}/${rel}")"
+      cp -a "${src}" "${backup_dir}/${rel}"
+      printf 'EXISTED|%s\n' "${rel}" >> "${manifest}"
+    fi
+  done
+
+  local ipv4_conf="${apt_dir}/apt.conf.d/99vpshub-force-ipv4"
+  if [ ! -f "${ipv4_conf}" ]; then
+    printf 'CREATED|apt.conf.d/99vpshub-force-ipv4\n' >> "${manifest}"
+  fi
+
+  local deb822_file="${apt_dir}/sources.list.d/${os_id}.sources"
+  local list_dropin="${apt_dir}/sources.list.d/${os_id}.list"
+  local main_list="${apt_dir}/sources.list"
+
+  if [ -f "${deb822_file}" ]; then
+    info "检测到 DEB822 格式（${deb822_file}），正在切换至 ${main_uri}..."
+    if [ "${os_id}" = "debian" ]; then
+      cat > "${deb822_file}" <<EOF
+Types: deb
+URIs: ${main_uri}
+Suites: ${suites}
+Components: ${components}
+Signed-By: ${keyring}
+
+Types: deb
+URIs: ${sec_uri}
+Suites: ${sec_suites}
+Components: ${components}
+Signed-By: ${keyring}
+EOF
+    else
+      cat > "${deb822_file}" <<EOF
+Types: deb
+URIs: ${main_uri}
+Suites: ${suites}
+Components: ${components}
+Signed-By: ${keyring}
+EOF
+    fi
+    comment_out_official_list_lines "${main_list}" "${os_id}"
+    comment_out_official_list_lines "${list_dropin}" "${os_id}"
+  else
+    local target_list="${main_list}"
+    if [ -f "${list_dropin}" ] && [ ! -s "${main_list}" ]; then
+      target_list="${list_dropin}"
+    fi
+    if [ ! -f "${target_list}" ]; then
+      local rel_target="sources.list"
+      [ "${target_list}" = "${list_dropin}" ] && rel_target="sources.list.d/${os_id}.list"
+      printf 'CREATED|%s\n' "${rel_target}" >> "${manifest}"
+    fi
+    info "检测到传统 sources.list 格式（${target_list}），正在切换至 ${main_uri}..."
+    if [ "${os_id}" = "debian" ]; then
+      cat > "${target_list}" <<EOF
+# Managed by VPS Hub (non-CDN direct mirror; backup: ${backup_dir})
+deb [signed-by=${keyring}] ${main_uri} ${codename} ${components}
+deb [signed-by=${keyring}] ${main_uri} ${codename}-updates ${components}
+deb [signed-by=${keyring}] ${sec_uri} ${codename}-security ${components}
+EOF
+    else
+      cat > "${target_list}" <<EOF
+# Managed by VPS Hub (non-CDN direct mirror; backup: ${backup_dir})
+deb [signed-by=${keyring}] ${main_uri} ${codename} ${components}
+deb [signed-by=${keyring}] ${main_uri} ${codename}-updates ${components}
+deb [signed-by=${keyring}] ${main_uri} ${codename}-backports ${components}
+deb [signed-by=${keyring}] ${main_uri} ${codename}-security ${components}
+EOF
+    fi
+    if [ "${target_list}" = "${main_list}" ]; then
+      comment_out_official_list_lines "${list_dropin}" "${os_id}"
+    fi
+  fi
+
+  cat > "${ipv4_conf}" <<'EOF'
+Acquire::ForceIPv4 "true";
+EOF
+
+  info "正在执行 apt-get update 校验直连镜像源（强制 IPv4）..."
+  export DEBIAN_FRONTEND=noninteractive
+  if run_with_timeout 120 "${apt_cmd}" update -y -o Acquire::ForceIPv4=true -o Acquire::Retries=2 </dev/null; then
+    ok "已切换至非 CDN 直连镜像源（${main_uri}，协议 ${proto}，已开启 Acquire::ForceIPv4=true）。原配置备份于：${backup_dir}"
+    return 0
+  fi
+
+  warn "切换到 ${main_uri} 后 apt-get update 校验失败，正在自动回滚原 APT 源配置..."
+  restore_apt_backup "${backup_dir}" "${apt_dir}" || true
+  warn "已从备份恢复原 APT 源配置（备份目录保留在：${backup_dir}）。将继续保留原源运行。"
+  return 1
+}
+
+maybe_switch_non_cdn_apt_source() {
+  local want="${VPSHUB_USE_DIRECT_MIRROR:-}"
+  if [ -n "${want}" ]; then
+    case "${want}" in
+      [Yy]|[Yy][Ee][Ss]|1)
+        switch_to_non_cdn_apt_source || true
+        return 0
+        ;;
+      *)
+        info "已按 VPSHUB_USE_DIRECT_MIRROR=${want} 跳过非 CDN APT 源切换。"
+        return 0
+        ;;
+    esac
+  fi
+
+  if [ "${VPSHUB_NONINTERACTIVE:-0}" = "1" ]; then
+    return 0
+  fi
+  if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+    return 0
+  fi
+
+  echo ""
+  echo "------------------------------------------------------------"
+  echo "  可选：切换不含 CDN 的直连 APT 系统镜像源（强制 IPv4）"
+  echo "  Debian 12/13 与 Ubuntu 24.04 将使用 mirrors.ocf.berkeley.edu"
+  echo "  （自动备份原配置，兼容 DEB822 .sources 与 sources.list）"
+  echo "------------------------------------------------------------"
+  local ans=""
+  read_tty "是否切换不含 CDN 的 APT 源？[y/N，默认 N]: " ans
+  case "${ans:-N}" in
+    [Yy]|[Yy][Ee][Ss])
+      switch_to_non_cdn_apt_source || true
+      ;;
+    *)
+      info "保持系统原有 APT 源不变。"
+      ;;
+  esac
+}
+
 ensure_base_packages() {
   local missing=()
 
@@ -963,6 +1238,24 @@ fi
 exit ${rc}
 __VPSHUB_CLI_VPS_RESET__
 
+  cat > /usr/local/bin/vps_reset_pwd <<'__VPSHUB_CLI_VPS_RESET_PWD__'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "[ERROR] 请使用 root 或 sudo 运行 vps_reset_pwd。" >&2
+  exit 1
+fi
+
+BIN="/usr/local/bin/vpshub"
+if [ ! -x "${BIN}" ]; then
+  echo "[ERROR] 未找到面板主程序：${BIN}" >&2
+  exit 1
+fi
+
+exec "${BIN}" reset-pwd "$@"
+__VPSHUB_CLI_VPS_RESET_PWD__
+
   cat > /usr/local/bin/vps_restart <<'__VPSHUB_CLI_VPS_RESTART__'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -1408,7 +1701,7 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-CLI_CMDS=(vps_info vps_restart vps_reset vps_update vps_restore vps_uninstall)
+CLI_CMDS=(vps_info vps_restart vps_reset vps_reset_pwd vps_update vps_restore vps_uninstall)
 
 echo "============================================================"
 echo "  VPS Hub 安全卸载向导"
@@ -1440,7 +1733,7 @@ case "${choice:-3}" in
     echo "  - /var/lib/vpshub（面板数据库、账号、自签证书）"
     echo "  - /usr/local/etc/xray、/etc/caddy、/etc/nftables.d/vpshub.nft"
     echo "  - 独立防火墙表 table inet vpshub（不清空系统其他防火墙表）"
-    echo "  - 全部 6 个 vps_* 快捷命令"
+    echo "  - 全部 7 个 vps_* 快捷命令"
     echo "  （为防误删业务文件，/var/www 目录不会被自动删除，如需删除请手动确认）"
     echo ""
     read -r -p "如确认彻底清理，请输入大写 DELETE: " confirm
@@ -1478,11 +1771,12 @@ __VPSHUB_CLI_VPS_UNINSTALL__
   chmod 0755 \
     /usr/local/bin/vps_info \
     /usr/local/bin/vps_reset \
+    /usr/local/bin/vps_reset_pwd \
     /usr/local/bin/vps_restart \
     /usr/local/bin/vps_update \
     /usr/local/bin/vps_restore \
     /usr/local/bin/vps_uninstall
-  ok "已自包含安装 6 个快捷命令至 /usr/local/bin/（vps_info / vps_restart / vps_reset / vps_update / vps_restore / vps_uninstall）。"
+  ok "已自包含安装 7 个快捷命令至 /usr/local/bin/（vps_info / vps_restart / vps_reset / vps_reset_pwd / vps_update / vps_restore / vps_uninstall）。"
 }
 
 extract_binary_from_archive() {
@@ -1573,6 +1867,7 @@ main() {
 
   check_root
   check_os_and_arch
+  maybe_switch_non_cdn_apt_source
   ensure_base_packages
   check_existing_install
   choose_preferred_source
@@ -1688,7 +1983,7 @@ main() {
   # 7. 初始化 nftables 独立防火墙表（锁定 SSH + 面板 + 80 + 443）
   setup_nftables "${PANEL_PORT}"
 
-  # 8. 注册并启动 systemd 三大服务 + 安装 6 个快捷命令
+  # 8. 注册并启动 systemd 三大服务 + 安装 7 个快捷命令
   write_systemd_units
   install_cli_shortcuts
 
@@ -1730,9 +2025,10 @@ main() {
   echo "  请登录面板后前往「代理服务」按需创建节点。"
   echo ""
   echo "  【常用快捷命令】"
-  echo "  vps_info       — 查看面板地址、状态、首选源与系统资源摘要"
+  echo "  vps_info       — 查看公网/本机 IP、完整 URL、用户名、2FA 状态与资源摘要"
   echo "  vps_restart    — 重启面板服务（可选同时重载 Xray / Caddy）"
   echo "  vps_reset      — 重置账密/端口/入口路径，或紧急关 2FA 与解锁"
+  echo "  vps_reset_pwd  — 仅本机 root 重置管理员密码（更新哈希立即生效）"
   echo "  vps_update     — 按首选源验签升级面板主程序（保留数据）"
   echo "  vps_restore    — 换机一键搬家/紧急还原向导（GitHub / FTPS / 本地加密包）"
   echo "  vps_uninstall  — 安全卸载（保留数据或彻底清理）"

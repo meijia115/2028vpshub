@@ -388,6 +388,112 @@ func TestAdvancedModeFullParams(t *testing.T) {
 	}
 }
 
+func TestAdvancedFieldsAndNoOverwriteWithSimple(t *testing.T) {
+	st, _, mgr, _ := newTestEnv(t)
+	defer mgr.WaitPendingReload()
+
+	seedSite(t, st, "blog.example.com", true, false, true)
+	u1, _ := proxy.GenerateUUID()
+	u2, _ := proxy.GenerateUUID()
+	kp, _ := proxy.GenerateX25519KeyPair()
+	xver1 := 1
+
+	res, err := mgr.SaveAdvanced(context.Background(), proxy.AdvancedSaveRequest{
+		Scheme:          proxy.SchemeVision,
+		TargetType:      proxy.TargetSelfSteal,
+		SelfStealDomain: "blog.example.com",
+		ServerAddress:   "blog.example.com",
+		Fingerprint:     "safari",
+		SpiderX:         "/assets",
+		Xver:            &xver1,
+		DomainStrategy:  "UseIPv4",
+		Sniffing: &proxy.XraySniffing{
+			Enabled:      true,
+			DestOverride: []string{"http", "tls", "fakedns"},
+			RouteOnly:    false,
+		},
+		Clients: []proxy.XrayClient{
+			{ID: u1, Email: "alice", Flow: "xtls-rprx-vision"},
+			{ID: u2, Email: "bob", Flow: "none"},
+		},
+		ServerNames:  []string{"blog.example.com", "alt.example.com"},
+		PrivateKey:   kp.PrivateKey,
+		ShortIDs:     []string{"11223344", "aabbccdd"},
+		MaxTimeDiff:  30000,
+		MinClientVer: "1.8.24",
+		MLDSA65Seed:  "pq-seed",
+	})
+	if err != nil {
+		t.Fatalf("SaveAdvanced 新字段保存失败: %v", err)
+	}
+	parsed := res.Snapshot.State
+	if parsed.DomainStrategy != "UseIPv4" {
+		t.Fatalf("expected domainStrategy UseIPv4, got %q", parsed.DomainStrategy)
+	}
+	if parsed.Sniffing == nil || !parsed.Sniffing.Enabled || parsed.Sniffing.RouteOnly || len(parsed.Sniffing.DestOverride) != 3 {
+		t.Fatalf("unexpected sniffing parsed: %+v", parsed.Sniffing)
+	}
+	if parsed.Clients[0].Flow != "xtls-rprx-vision" || parsed.Clients[1].Flow != "" {
+		t.Fatalf("unexpected client flow values: %+v", parsed.Clients)
+	}
+	if !strings.Contains(res.Snapshot.ShareLinks[0].Link, "spx=%2Fassets") {
+		t.Fatalf("share link missing spx param: %s", res.Snapshot.ShareLinks[0].Link)
+	}
+
+	// 再用小白模式保存备注与指纹，验证绝不覆盖多用户、额外 SNI/ShortID、sniffing、domainStrategy、spiderX 与防探测参数
+	res2, err := mgr.SaveSimple(context.Background(), proxy.SimpleSaveRequest{
+		Scheme:          proxy.SchemeVision,
+		TargetType:      proxy.TargetSelfSteal,
+		SelfStealDomain: "blog.example.com",
+		ServerAddress:   "blog.example.com",
+		Fingerprint:     "chrome",
+		Remark:          "UpdatedRemark",
+	})
+	if err != nil {
+		t.Fatalf("SaveSimple 合并保存失败: %v", err)
+	}
+	p2 := res2.Snapshot.State
+	if len(p2.Clients) != 2 || len(p2.ServerNames) != 2 || len(p2.ShortIDs) != 2 {
+		t.Fatalf("SaveSimple 覆盖了多用户/多SNI/多ShortID: clients=%d snis=%d sids=%d", len(p2.Clients), len(p2.ServerNames), len(p2.ShortIDs))
+	}
+	if p2.DomainStrategy != "UseIPv4" || p2.MaxTimeDiff != 30000 || p2.MinClientVer != "1.8.24" || p2.MLDSA65Seed != "pq-seed" {
+		t.Fatalf("SaveSimple 覆盖了专业字段: %+v", p2)
+	}
+	if p2.Sniffing == nil || p2.Sniffing.RouteOnly || len(p2.Sniffing.DestOverride) != 3 {
+		t.Fatalf("SaveSimple 覆盖了 sniffing: %+v", p2.Sniffing)
+	}
+	if res2.Snapshot.Meta.SpiderX != "/assets" || res2.Snapshot.Meta.Fingerprint != "chrome" || res2.Snapshot.Meta.Remark != "UpdatedRemark" {
+		t.Fatalf("SaveSimple meta 合并异常: %+v", res2.Snapshot.Meta)
+	}
+
+	// 校验非法参数被拒绝
+	badXver := 5
+	if _, err := mgr.SaveAdvanced(context.Background(), proxy.AdvancedSaveRequest{
+		Scheme:         proxy.SchemeVision,
+		TargetType:     proxy.TargetExternal,
+		ExternalTarget: "www.microsoft.com:443",
+		Xver:           &badXver,
+		Clients:        []proxy.XrayClient{{ID: u1}},
+		ServerNames:    []string{"www.microsoft.com"},
+		PrivateKey:     kp.PrivateKey,
+		ShortIDs:       []string{"11223344"},
+	}); err == nil {
+		t.Fatal("非法 xver=5 应被拒绝")
+	}
+	if _, err := mgr.SaveAdvanced(context.Background(), proxy.AdvancedSaveRequest{
+		Scheme:         proxy.SchemeVision,
+		TargetType:     proxy.TargetExternal,
+		ExternalTarget: "www.microsoft.com:443",
+		DomainStrategy: "InvalidMode",
+		Clients:        []proxy.XrayClient{{ID: u1}},
+		ServerNames:    []string{"www.microsoft.com"},
+		PrivateKey:     kp.PrivateKey,
+		ShortIDs:       []string{"11223344"},
+	}); err == nil {
+		t.Fatal("非法 domainStrategy 应被拒绝")
+	}
+}
+
 func TestAtomicValidateFailureAndDelayedRestart(t *testing.T) {
 	st, aud, mgr, cfgPath := newTestEnv(t)
 	seedSite(t, st, "blog.example.com", true, false, true)

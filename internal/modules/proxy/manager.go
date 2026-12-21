@@ -53,9 +53,11 @@ type XraySnapshot struct {
 	SelfStealCandidates  []SelfStealCandidate  `json:"self_steal_candidates"`
 	BlockedPanelDomains  []string              `json:"blocked_panel_domains"`
 	RecommendedDecoys    []ExternalDecoyPreset `json:"recommended_decoys"`
-	AllowedFingerprints  []string              `json:"allowed_fingerprints"`
-	AllowedXHTTPModes    []string              `json:"allowed_xhttp_modes"`
-	ShareLinks           []ShareLinkItem       `json:"share_links"`
+	AllowedFingerprints      []string              `json:"allowed_fingerprints"`
+	AllowedXHTTPModes        []string              `json:"allowed_xhttp_modes"`
+	AllowedDomainStrategies  []string              `json:"allowed_domain_strategies"`
+	AllowedSniffDestOverride []string              `json:"allowed_sniff_dest_override"`
+	ShareLinks               []ShareLinkItem       `json:"share_links"`
 	ServerAddressMissing bool                  `json:"server_address_missing"`
 	LastReloadError      string                `json:"last_reload_error,omitempty"`
 	ReloadPending        bool                  `json:"reload_pending"`
@@ -85,7 +87,11 @@ type AdvancedSaveRequest struct {
 	ExternalTarget        string               `json:"external_target"`
 	ServerAddress         string               `json:"server_address"`
 	Fingerprint           string               `json:"fingerprint"`
+	SpiderX               string               `json:"spider_x"`
 	Remark                string               `json:"remark"`
+	Xver                  *int                 `json:"xver"`
+	Sniffing              *XraySniffing        `json:"sniffing"`
+	DomainStrategy        string               `json:"domain_strategy"`
 	Clients               []XrayClient         `json:"clients"`
 	ServerNames           []string             `json:"server_names"`
 	PrivateKey            string               `json:"private_key"`
@@ -358,6 +364,7 @@ func (m *Manager) Snapshot(ctx context.Context) (XraySnapshot, error) {
 				ShortID:     primarySID,
 				XHTTPMode:   parsed.XHTTPMode,
 				XHTTPPath:   parsed.XHTTPPath,
+				SpiderX:     meta.SpiderX,
 				Remark:      remark,
 			})
 			qr := ""
@@ -393,9 +400,11 @@ func (m *Manager) Snapshot(ctx context.Context) (XraySnapshot, error) {
 		SelfStealCandidates:  candidates,
 		BlockedPanelDomains:  BlockedDomainsList(blocked),
 		RecommendedDecoys:    RecommendedExternalDecoys,
-		AllowedFingerprints:  AllowedFingerprints,
-		AllowedXHTTPModes:    AllowedXHTTPModes,
-		ShareLinks:           shareLinks,
+		AllowedFingerprints:      AllowedFingerprints,
+		AllowedXHTTPModes:        AllowedXHTTPModes,
+		AllowedDomainStrategies:  AllowedDomainStrategies,
+		AllowedSniffDestOverride: AllowedSniffDestOverride,
+		ShareLinks:               shareLinks,
 		ServerAddressMissing: addrMissing,
 		LastReloadError:      lastErr,
 		ReloadPending:        pending,
@@ -409,6 +418,7 @@ func (m *Manager) SaveSimple(ctx context.Context, req SimpleSaveRequest) (SaveRe
 		return SaveResult{}, err
 	}
 	existingParsed, existingRouting, existingLog := m.readExistingBase()
+	existingMeta := m.loadMeta(ctx)
 
 	scheme := strings.ToLower(strings.TrimSpace(req.Scheme))
 	if scheme == "" {
@@ -480,19 +490,35 @@ func (m *Manager) SaveSimple(ctx context.Context, req SimpleSaveRequest) (SaveRe
 		return SaveResult{}, fmt.Errorf("不支持的伪装目标类型：%q", req.TargetType)
 	}
 
+	var clients []XrayClient
 	uuid := strings.TrimSpace(req.UUID)
-	if uuid == "" {
-		if existingParsed.Configured && len(existingParsed.Clients) > 0 {
-			uuid = existingParsed.Clients[0].ID
-		} else {
+	if existingParsed.Configured && len(existingParsed.Clients) > 0 {
+		clients = make([]XrayClient, len(existingParsed.Clients))
+		copy(clients, existingParsed.Clients)
+		if uuid != "" {
+			if err := ValidateUUID(uuid); err != nil {
+				return SaveResult{}, err
+			}
+			clients[0].ID = uuid
+		} else if err := ValidateUUID(clients[0].ID); err != nil {
+			return SaveResult{}, err
+		}
+		if scheme == SchemeXHTTP {
+			for i := range clients {
+				clients[i].Flow = ""
+			}
+		}
+	} else {
+		if uuid == "" {
 			uuid, err = GenerateUUID()
 			if err != nil {
 				return SaveResult{}, err
 			}
 		}
-	}
-	if err := ValidateUUID(uuid); err != nil {
-		return SaveResult{}, err
+		if err := ValidateUUID(uuid); err != nil {
+			return SaveResult{}, err
+		}
+		clients = []XrayClient{{ID: uuid}}
 	}
 
 	privKey := strings.TrimSpace(req.PrivateKey)
@@ -508,39 +534,94 @@ func (m *Manager) SaveSimple(ctx context.Context, req SimpleSaveRequest) (SaveRe
 		}
 	}
 
+	var shortIDs []string
 	shortID := strings.ToLower(strings.TrimSpace(req.ShortID))
-	if shortID == "" {
-		if existingParsed.Configured && len(existingParsed.ShortIDs) > 0 && existingParsed.ShortIDs[0] != "" {
-			shortID = existingParsed.ShortIDs[0]
-		} else {
+	if existingParsed.Configured && len(existingParsed.ShortIDs) > 0 {
+		shortIDs = append([]string{}, existingParsed.ShortIDs...)
+		if shortID != "" {
+			if err := ValidateShortID(shortID, false); err != nil {
+				return SaveResult{}, err
+			}
+			shortIDs[0] = shortID
+		}
+	} else {
+		if shortID == "" {
 			shortID, err = GenerateShortID(12)
 			if err != nil {
 				return SaveResult{}, err
 			}
 		}
+		if err := ValidateShortID(shortID, false); err != nil {
+			return SaveResult{}, err
+		}
+		shortIDs = []string{shortID}
 	}
-	if err := ValidateShortID(shortID, false); err != nil {
-		return SaveResult{}, err
+
+	// 同类型切换时保留额外 serverNames，跨类型（如自偷切外部）则避免混用不匹配域名
+	if existingParsed.Configured && existingParsed.TargetType == targetType && len(existingParsed.ServerNames) > 1 {
+		mergedSNI := append([]string{}, serverNames...)
+		for _, sn := range existingParsed.ServerNames {
+			norm := strings.ToLower(strings.TrimSpace(sn))
+			if norm == "" || strings.EqualFold(norm, serverNames[0]) {
+				continue
+			}
+			if _, isBlocked := blocked[norm]; isBlocked {
+				continue
+			}
+			mergedSNI = append(mergedSNI, norm)
+		}
+		serverNames = mergedSNI
 	}
 
 	xPath := DefaultXHTTPPath
 	xMode := DefaultXHTTPMode
-	if existingParsed.Configured && existingParsed.XHTTPPath != "" {
-		xPath = existingParsed.XHTTPPath
+	var (
+		sniffing       *XraySniffing
+		domainStrategy string
+		maxTimeDiff    int64
+		minClientVer   string
+		maxClientVer   string
+		mldsa65Seed    string
+		limitUp        *LimitFallbackConfig
+		limitDown      *LimitFallbackConfig
+	)
+	if existingParsed.Configured {
+		if existingParsed.XHTTPPath != "" {
+			xPath = existingParsed.XHTTPPath
+		}
+		if existingParsed.XHTTPMode != "" {
+			xMode = existingParsed.XHTTPMode
+		}
+		sniffing = existingParsed.Sniffing
+		domainStrategy = existingParsed.DomainStrategy
+		maxTimeDiff = existingParsed.MaxTimeDiff
+		minClientVer = existingParsed.MinClientVer
+		maxClientVer = existingParsed.MaxClientVer
+		mldsa65Seed = existingParsed.MLDSA65Seed
+		limitUp = existingParsed.LimitFallbackUpload
+		limitDown = existingParsed.LimitFallbackDownload
 	}
 
 	cfgBytes, err := BuildXrayConfig(BuildXrayConfigSpec{
-		Scheme:          scheme,
-		Target:          target,
-		Xver:            xver,
-		Clients:         []XrayClient{{ID: uuid}},
-		ServerNames:     serverNames,
-		PrivateKey:      privKey,
-		ShortIDs:        []string{shortID},
-		XHTTPMode:       xMode,
-		XHTTPPath:       xPath,
-		ExistingRouting: existingRouting,
-		ExistingLog:     existingLog,
+		Scheme:                scheme,
+		Target:                target,
+		Xver:                  xver,
+		Clients:               clients,
+		ServerNames:           serverNames,
+		PrivateKey:            privKey,
+		ShortIDs:              shortIDs,
+		XHTTPMode:             xMode,
+		XHTTPPath:             xPath,
+		Sniffing:              sniffing,
+		DomainStrategy:        domainStrategy,
+		MaxTimeDiff:           maxTimeDiff,
+		MinClientVer:          minClientVer,
+		MaxClientVer:          maxClientVer,
+		MLDSA65Seed:           mldsa65Seed,
+		LimitFallbackUpload:   limitUp,
+		LimitFallbackDownload: limitDown,
+		ExistingRouting:       existingRouting,
+		ExistingLog:           existingLog,
 	})
 	if err != nil {
 		return SaveResult{}, err
@@ -554,6 +635,7 @@ func (m *Manager) SaveSimple(ctx context.Context, req SimpleSaveRequest) (SaveRe
 		ExternalTarget:  externalTarget,
 		ServerAddress:   strings.TrimSpace(req.ServerAddress),
 		Fingerprint:     fp,
+		SpiderX:         existingMeta.SpiderX,
 		Remark:          strings.TrimSpace(req.Remark),
 		UpdatedAt:       time.Now().UTC().Format(time.RFC3339),
 	}
@@ -579,6 +661,10 @@ func (m *Manager) SaveAdvanced(ctx context.Context, req AdvancedSaveRequest) (Sa
 		scheme = SchemeVision
 	}
 	fp, err := ValidateFingerprint(req.Fingerprint)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	spiderX, err := ValidateSpiderX(req.SpiderX)
 	if err != nil {
 		return SaveResult{}, err
 	}
@@ -652,6 +738,13 @@ func (m *Manager) SaveAdvanced(ctx context.Context, req AdvancedSaveRequest) (Sa
 		shortIDs = existingParsed.ShortIDs
 	}
 
+	if req.Xver != nil {
+		if err := ValidateXver(*req.Xver); err != nil {
+			return SaveResult{}, err
+		}
+		xver = *req.Xver
+	}
+
 	if req.MaxTimeDiff < 0 {
 		return SaveResult{}, errors.New("maxTimeDiff 不能为负数")
 	}
@@ -666,6 +759,8 @@ func (m *Manager) SaveAdvanced(ctx context.Context, req AdvancedSaveRequest) (Sa
 		ShortIDs:              shortIDs,
 		XHTTPMode:             req.XHTTPMode,
 		XHTTPPath:             req.XHTTPPath,
+		Sniffing:              req.Sniffing,
+		DomainStrategy:        req.DomainStrategy,
 		MaxTimeDiff:           req.MaxTimeDiff,
 		MinClientVer:          req.MinClientVer,
 		MaxClientVer:          req.MaxClientVer,
@@ -687,6 +782,7 @@ func (m *Manager) SaveAdvanced(ctx context.Context, req AdvancedSaveRequest) (Sa
 		ExternalTarget:  externalTarget,
 		ServerAddress:   strings.TrimSpace(req.ServerAddress),
 		Fingerprint:     fp,
+		SpiderX:         spiderX,
 		Remark:          strings.TrimSpace(req.Remark),
 		UpdatedAt:       time.Now().UTC().Format(time.RFC3339),
 	}

@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -64,6 +66,8 @@ func run(args []string) error {
 			return cmdInit(args[1:])
 		case "reset":
 			return cmdReset(args[1:])
+		case "reset-pwd":
+			return cmdResetPwd(args[1:])
 		case "restore":
 			return cmdRestore(args[1:])
 		case "serve":
@@ -412,10 +416,189 @@ func cmdInit(args []string) error {
 	return nil
 }
 
+const passwordHashNotice = "密码为 bcrypt 加密哈希存储，不可明文回显；忘记密码请执行 vps_reset_pwd"
+
+type hostIPInfo struct {
+	IPv4       string
+	IPv4Source string // public_probe | interface_fallback | unavailable
+	IPv6       string
+	IPv6Source string // public_probe | interface_fallback | unavailable
+}
+
+var (
+	infoIPv4ProbeURLs = []string{"https://api.ipify.org", "https://ipv4.icanhazip.com"}
+	infoIPv6ProbeURLs = []string{"https://api6.ipify.org", "https://ipv6.icanhazip.com"}
+)
+
+func ipSourceLabel(src string) string {
+	switch src {
+	case "public_probe":
+		return "公网探测"
+	case "interface_fallback":
+		return "本机网卡回退"
+	default:
+		return "未检测到"
+	}
+}
+
+func detectHostIPs(skipProbe bool) hostIPInfo {
+	localV4, localV6 := detectLocalInterfaceIPs()
+	res := hostIPInfo{
+		IPv4:       localV4,
+		IPv4Source: "unavailable",
+		IPv6:       localV6,
+		IPv6Source: "unavailable",
+	}
+	if localV4 != "" {
+		res.IPv4Source = "interface_fallback"
+	}
+	if localV6 != "" {
+		res.IPv6Source = "interface_fallback"
+	}
+	if skipProbe {
+		return res
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	var p4, p6 string
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		p4 = probePublicIP(ctx, "tcp4", infoIPv4ProbeURLs, false)
+	}()
+	go func() {
+		defer wg.Done()
+		p6 = probePublicIP(ctx, "tcp6", infoIPv6ProbeURLs, true)
+	}()
+	wg.Wait()
+
+	if p4 != "" {
+		res.IPv4 = p4
+		res.IPv4Source = "public_probe"
+	}
+	if p6 != "" {
+		res.IPv6 = p6
+		res.IPv6Source = "public_probe"
+	}
+	return res
+}
+
+func probePublicIP(ctx context.Context, network string, urls []string, wantV6 bool) string {
+	dialer := &net.Dialer{Timeout: 1200 * time.Millisecond}
+	client := &http.Client{
+		Timeout: 1800 * time.Millisecond,
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
+				return dialer.DialContext(dctx, network, addr)
+			},
+			DisableKeepAlives: true,
+		},
+	}
+	for _, rawURL := range urls {
+		if ctx.Err() != nil {
+			return ""
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		var buf [128]byte
+		n, _ := resp.Body.Read(buf[:])
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || n == 0 {
+			continue
+		}
+		cand := strings.TrimSpace(string(buf[:n]))
+		addr, err := netip.ParseAddr(cand)
+		if err != nil || !addr.IsValid() || addr.IsLoopback() || addr.IsLinkLocalUnicast() {
+			continue
+		}
+		if wantV6 && !addr.Is6() {
+			continue
+		}
+		if !wantV6 && !addr.Is4() {
+			continue
+		}
+		return addr.String()
+	}
+	return ""
+}
+
+func detectLocalInterfaceIPs() (v4, v6 string) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "", ""
+	}
+	var privV4, privV6 string
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(ipNet.IP)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsMulticast() {
+			continue
+		}
+		if addr.Is4() {
+			if !addr.IsPrivate() && v4 == "" {
+				v4 = addr.String()
+			} else if privV4 == "" {
+				privV4 = addr.String()
+			}
+		} else if addr.Is6() {
+			if !addr.IsPrivate() && v6 == "" {
+				v6 = addr.String()
+			} else if privV6 == "" {
+				privV6 = addr.String()
+			}
+		}
+	}
+	if v4 == "" {
+		v4 = privV4
+	}
+	if v6 == "" {
+		v6 = privV6
+	}
+	return v4, v6
+}
+
+func buildPanelURLs(settings config.Settings, ips hostIPInfo) map[string]string {
+	urls := map[string]string{}
+	entry := settings.EntryPath
+	if entry == "" {
+		entry = "/"
+	}
+	if !strings.HasSuffix(entry, "/") {
+		entry += "/"
+	}
+	if ips.IPv4 != "" {
+		urls["ipv4"] = fmt.Sprintf("https://%s:%d%s", ips.IPv4, settings.Port, entry)
+	}
+	if ips.IPv6 != "" {
+		urls["ipv6"] = fmt.Sprintf("https://[%s]:%d%s", ips.IPv6, settings.Port, entry)
+	}
+	if settings.BoundDomain != "" {
+		urls["domain"] = fmt.Sprintf("https://%s%s", settings.BoundDomain, entry)
+	}
+	return urls
+}
+
 func cmdInfo(args []string) error {
 	fs := flag.NewFlagSet("info", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", "/var/lib/vpshub", "面板数据目录")
 	asJSON := fs.Bool("json", false, "以 JSON 格式输出（便于脚本解析）")
+	noIPProbe := fs.Bool("no-ip-probe", false, "跳过外网公网 IP 探测，仅使用本机网卡回退")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -436,6 +619,8 @@ func cmdInfo(args []string) error {
 		return err
 	}
 	remainCodes, _ := st.CountRemainingRecoveryCodes(ctx)
+	ips := detectHostIPs(*noIPProbe)
+	panelURLs := buildPanelURLs(settings, ips)
 
 	if *asJSON {
 		out := map[string]any{
@@ -443,10 +628,16 @@ func cmdInfo(args []string) error {
 			"commit":                   Commit,
 			"data_dir":                 paths.DataDir,
 			"db_path":                  paths.DBPath,
+			"public_ipv4":              ips.IPv4,
+			"ipv4_source":              ips.IPv4Source,
+			"public_ipv6":              ips.IPv6,
+			"ipv6_source":              ips.IPv6Source,
+			"panel_urls":               panelURLs,
 			"port":                     settings.Port,
 			"entry_path":               settings.EntryPath,
 			"preferred_source":         settings.PreferredSource,
 			"admin_username":           settings.AdminUsername,
+			"password_notice":          passwordHashNotice,
 			"bound_domain":             settings.BoundDomain,
 			"domain_login_verified":    settings.DomainLoginVerified,
 			"disable_ip_access":        settings.DisableIPAccess,
@@ -466,21 +657,168 @@ func cmdInfo(args []string) error {
 	fmt.Println("=== VPS Hub 面板信息 ===")
 	fmt.Printf("版本：%s (%s)\n", Version, Commit)
 	fmt.Printf("数据目录：%s\n", paths.DataDir)
+	if ips.IPv4 != "" {
+		fmt.Printf("公网 IPv4：%s（%s）\n", ips.IPv4, ipSourceLabel(ips.IPv4Source))
+	} else {
+		fmt.Println("公网 IPv4：未检测到")
+	}
+	if ips.IPv6 != "" {
+		fmt.Printf("公网 IPv6：%s（%s）\n", ips.IPv6, ipSourceLabel(ips.IPv6Source))
+	} else {
+		fmt.Println("公网 IPv6：未检测到")
+	}
 	fmt.Printf("监听端口：%d\n", settings.Port)
-	fmt.Printf("入口路径：%s\n", settings.EntryPath)
-	fmt.Printf("IP 访问参考：https://<服务器IP>:%d%s\n", settings.Port, settings.EntryPath)
+	fmt.Printf("安全入口路径：%s\n", settings.EntryPath)
+	if u4, ok := panelURLs["ipv4"]; ok {
+		suffix := ""
+		if settings.DisableIPAccess {
+			suffix = "（注意：当前已关闭 IP 公网访问）"
+		}
+		fmt.Printf("面板访问 URL（IPv4）：%s%s\n", u4, suffix)
+	} else {
+		fmt.Printf("面板访问 URL（参考）：https://<服务器IP>:%d%s/\n", settings.Port, settings.EntryPath)
+	}
+	if u6, ok := panelURLs["ipv6"]; ok {
+		fmt.Printf("面板访问 URL（IPv6）：%s\n", u6)
+	}
 	if settings.BoundDomain != "" {
-		fmt.Printf("绑定域名：%s（已通过域名登录验证：%v，已关闭 IP 访问：%v）\n",
-			settings.BoundDomain, settings.DomainLoginVerified, settings.DisableIPAccess)
+		fmt.Printf("面板访问 URL（域名）：%s（已验证登录：%v，已关闭 IP 访问：%v）\n",
+			panelURLs["domain"], settings.DomainLoginVerified, settings.DisableIPAccess)
 	} else {
 		fmt.Println("绑定域名：未绑定")
 	}
 	fmt.Printf("管理员用户名：%s\n", settings.AdminUsername)
+	fmt.Printf("管理员密码：%s\n", passwordHashNotice)
 	fmt.Printf("首选下载源：%s\n", settings.PreferredSource)
-	fmt.Printf("2FA 动态码：enabled=%v（剩余应急恢复码：%d）\n", settings.TOTPEnabled, remainCodes)
+	totpLabel := "未启用"
+	if settings.TOTPEnabled {
+		totpLabel = "已启用"
+	}
+	fmt.Printf("2FA 动态码：%s（剩余应急恢复码：%d）\n", totpLabel, remainCodes)
 	fmt.Printf("人机验证：provider=%s enabled=%v\n", settings.CaptchaProvider, settings.CaptchaEnabled)
 	fmt.Printf("会话空闲退出：%d 分钟 | 防爆破：%d 次失败锁定 %d 分钟\n",
 		settings.SessionIdleMinutes, settings.MaxLoginFailures, settings.LockoutMinutes)
+	return nil
+}
+
+func promptHiddenLine(reader *bufio.Reader, label string) string {
+	fi, err := os.Stdin.Stat()
+	isTTY := err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+	if isTTY {
+		if sttyBin, lerr := exec.LookPath("stty"); lerr == nil {
+			fmt.Printf("%s（输入已隐藏）: ", label)
+			off := exec.Command(sttyBin, "-echo")
+			off.Stdin = os.Stdin
+			if off.Run() == nil {
+				defer func() {
+					on := exec.Command(sttyBin, "echo")
+					on.Stdin = os.Stdin
+					_ = on.Run()
+					fmt.Println()
+				}()
+				line, _ := reader.ReadString('\n')
+				return strings.TrimSpace(line)
+			}
+			fmt.Println()
+		}
+	}
+	fmt.Printf("%s: ", label)
+	line, _ := reader.ReadString('\n')
+	return strings.TrimSpace(line)
+}
+
+func cmdResetPwd(args []string) error {
+	fs := flag.NewFlagSet("reset-pwd", flag.ContinueOnError)
+	dataDir := fs.String("data-dir", "/var/lib/vpshub", "面板数据目录")
+	genRandom := fs.Bool("random", false, "直接生成 16 位强随机密码并写入数据库")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	paths := config.ResolvePaths(*dataDir)
+	if !fileExists(paths.DBPath) {
+		return fmt.Errorf("未找到面板数据库：%s", paths.DBPath)
+	}
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	var (
+		newPass   string
+		generated bool
+	)
+	if *genRandom {
+		newPass, err = config.RandomPassword(16)
+		if err != nil {
+			return err
+		}
+		generated = true
+	} else if envPass := os.Getenv("VPSHUB_NEW_PASSWORD"); envPass != "" {
+		newPass = envPass
+	} else {
+		reader := bufio.NewReader(os.Stdin)
+		fmt.Println("=== VPS Hub 管理员密码重置（仅本机 root）===")
+		fmt.Println("1) 手动输入新密码（8–128 位，隐藏输入并二次确认）")
+		fmt.Println("2) 自动生成 16 位强随机密码")
+		fmt.Print("请选择编号 [1-2，默认 1]: ")
+		choice, _ := reader.ReadString('\n')
+		switch strings.TrimSpace(choice) {
+		case "", "1":
+			p1 := promptHiddenLine(reader, "请输入新密码")
+			if err := config.ValidatePassword(p1); err != nil {
+				return err
+			}
+			p2 := promptHiddenLine(reader, "请再次确认新密码")
+			if p1 != p2 {
+				return errors.New("两次输入的密码不一致，已取消修改")
+			}
+			newPass = p1
+		case "2":
+			newPass, err = config.RandomPassword(16)
+			if err != nil {
+				return err
+			}
+			generated = true
+		default:
+			return errors.New("已取消或选项无效")
+		}
+	}
+
+	if err := config.ValidatePassword(newPass); err != nil {
+		return err
+	}
+	hash, err := store.HashPassword(newPass)
+	if err != nil {
+		return fmt.Errorf("计算密码哈希失败: %w", err)
+	}
+
+	ctx := context.Background()
+	if err := st.UpdateAdminCredentials(ctx, "", hash); err != nil {
+		return fmt.Errorf("更新数据库密码哈希失败: %w", err)
+	}
+	if err := st.DeleteAllSessions(ctx); err != nil {
+		return fmt.Errorf("清空旧登录会话失败: %w", err)
+	}
+	if err := st.ClearAllLockouts(ctx); err != nil {
+		return fmt.Errorf("清除防爆破锁定失败: %w", err)
+	}
+
+	aud := audit.New(st)
+	modeDesc := "手动设置"
+	if generated {
+		modeDesc = "随机生成"
+	}
+	_ = aud.Log(ctx, "cli:vps_reset_pwd", "local", "auth", "cli_reset_pwd",
+		fmt.Sprintf("通过本机终端重置管理员密码（%s），已清空旧会话并解除防爆破锁定", modeDesc))
+
+	fmt.Println("[OK] 管理员密码哈希已更新至 SQLite 数据库，立即生效（无需重启 vpshub 服务）。")
+	fmt.Println("     已自动清空所有旧登录会话，并解除全部 IP 防爆破临时锁定。")
+	if generated {
+		fmt.Printf("     新生成的随机密码：%s\n", newPass)
+		fmt.Println("     请妥善保存（本密码不会以明文保存在任何文件或日志中）。")
+	}
 	return nil
 }
 

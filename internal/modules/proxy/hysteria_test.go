@@ -278,3 +278,97 @@ func TestParseDefaultInterface(t *testing.T) {
 		t.Fatalf("expected enp0s3, got %q", got)
 	}
 }
+
+func TestHysteriaAdvancedFieldsValidationAndNoOverwrite(t *testing.T) {
+	ctx := context.Background()
+	mgr, _, _, certPath, keyPath := setupHysteriaTestEnv(t)
+
+	// 1. 专业模式写入完整高级字段
+	snap, err := mgr.SaveAdvanced(ctx, HysteriaAdvancedRequest{
+		Config: HysteriaConfig{
+			Listen: ":443",
+			TLS: &HysteriaTLS{
+				Cert:       certPath,
+				Key:        keyPath,
+				SNIGuard:   "dns-san",
+				MinVersion: "1.2",
+				MaxVersion: "1.3",
+			},
+			Auth: &HysteriaAuth{
+				Type:     "userpass",
+				UserPass: map[string]string{"alice": "pass1", "bob": "pass2"},
+			},
+			Obfs: &HysteriaObfs{
+				Type:  "gecko",
+				Gecko: &HysteriaObfsGecko{Password: "gecko-pw", Min: 64, Max: 512},
+			},
+			Masquerade: &HysteriaMasquerade{
+				Type:       "string",
+				String:     &HysteriaMasqString{Content: "ok", StatusCode: 200},
+				ForceHTTPS: true,
+			},
+			Bandwidth:             &HysteriaBandwidth{Up: "50 mbps", Down: "100 mbps"},
+			IgnoreClientBandwidth: false,
+			QUIC:                  &HysteriaQUIC{MaxIdleTimeout: "45s", DisablePathMTUDiscovery: true},
+			ACL:                   &HysteriaACL{Inline: []string{"reject(geoip:cn)", "direct(all)"}},
+			TrafficStats:          &HysteriaTrafficStat{Listen: "127.0.0.1:9999", Secret: "sec"},
+			SpeedTest:             true,
+			UDPIdleTimeout:        "90s",
+			Sniff:                 &HysteriaSniff{Enable: true, Timeout: "2s", RewriteDomain: true},
+			Outbounds:             []any{map[string]any{"name": "direct", "type": "direct", "direct": map[string]any{"mode": 46}}},
+		},
+		CertDomain:    "hy2.example.com",
+		ServerAddress: "hy2.example.com",
+		Remark:        "AdvHy2",
+	})
+	if err != nil {
+		t.Fatalf("SaveAdvanced full config failed: %v", err)
+	}
+	if snap.Config == nil || snap.Config.Auth.Type != "userpass" || !snap.Config.QUIC.DisablePathMTUDiscovery {
+		t.Fatalf("unexpected advanced config persisted: %+v", snap.Config)
+	}
+
+	// 2. 小白模式仅改备注/地址并保留 obfs 开启时，绝不覆盖 userpass / bandwidth / quic / acl / trafficStats / sniff / gecko min/max / outbounds
+	snap2, err := mgr.SaveSimple(ctx, HysteriaSimpleRequest{
+		Listen:        ":443",
+		CertDomain:    "hy2.example.com",
+		CertPath:      certPath,
+		KeyPath:       keyPath,
+		ObfsEnabled:   true,
+		ServerAddress: "hy2.example.com",
+		Remark:        "RenamedHy2",
+	})
+	if err != nil {
+		t.Fatalf("SaveSimple merge failed: %v", err)
+	}
+	c := snap2.Config
+	if c.Auth == nil || c.Auth.Type != "userpass" || len(c.Auth.UserPass) != 2 {
+		t.Fatalf("SaveSimple overwrote userpass auth: %+v", c.Auth)
+	}
+	if c.Obfs == nil || c.Obfs.Type != "gecko" || c.Obfs.Gecko.Min != 64 || c.Obfs.Gecko.Max != 512 {
+		t.Fatalf("SaveSimple overwrote gecko obfs: %+v", c.Obfs)
+	}
+	if c.Bandwidth == nil || c.Bandwidth.Up != "50 mbps" || c.ACL == nil || len(c.ACL.Inline) != 2 || c.TrafficStats == nil || !c.SpeedTest || c.UDPIdleTimeout != "90s" {
+		t.Fatalf("SaveSimple overwrote advanced fields: %+v", c)
+	}
+	if c.Masquerade == nil || c.Masquerade.Type != "string" || !c.Masquerade.ForceHTTPS {
+		t.Fatalf("SaveSimple overwrote masquerade: %+v", c.Masquerade)
+	}
+	if len(c.Outbounds) != 1 {
+		t.Fatalf("expected outbounds preserved, got %+v", c.Outbounds)
+	}
+
+	// 3. 校验新增非法字段拦截
+	badCases := []HysteriaConfig{
+		{Listen: ":443", TLS: &HysteriaTLS{Cert: certPath, Key: keyPath, MinVersion: "1.0"}, Auth: &HysteriaAuth{Type: "password", Password: "pw"}},
+		{Listen: ":443", TLS: &HysteriaTLS{Cert: certPath, Key: keyPath}, Auth: &HysteriaAuth{Type: "password", Password: "pw"}, Masquerade: &HysteriaMasquerade{Type: "string", String: &HysteriaMasqString{StatusCode: 999}}},
+		{Listen: ":443", TLS: &HysteriaTLS{Cert: certPath, Key: keyPath}, Auth: &HysteriaAuth{Type: "password", Password: "pw"}, UDPIdleTimeout: "bad"},
+		{Listen: ":443", TLS: &HysteriaTLS{Cert: certPath, Key: keyPath}, Auth: &HysteriaAuth{Type: "password", Password: "pw"}, TrafficStats: &HysteriaTrafficStat{Listen: "not-a-port"}},
+		{Listen: ":443", TLS: &HysteriaTLS{Cert: certPath, Key: keyPath}, Auth: &HysteriaAuth{Type: "password", Password: "pw"}, Sniff: &HysteriaSniff{Enable: true, Timeout: "abc"}},
+	}
+	for i, bc := range badCases {
+		if _, err := ValidateHysteriaConfig(bc, ValidateHysteriaOptions{SkipFileExists: true}); err == nil {
+			t.Fatalf("bad config case #%d should fail validation: %+v", i+1, bc)
+		}
+	}
+}
