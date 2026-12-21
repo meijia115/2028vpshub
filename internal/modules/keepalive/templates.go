@@ -39,8 +39,9 @@ type Step struct {
 	CaptchaType  string `json:"captcha_type,omitempty"`  // solve_captcha: image | recaptcha | turnstile
 	SiteKey      string `json:"site_key,omitempty"`      // 可选：显式指定 reCAPTCHA/Turnstile sitekey
 	TargetInput  string `json:"target_input,omitempty"`  // solve_captcha(image): 验证码填入的目标输入框选择器
-	URLContains  string `json:"url_contains,omitempty"`  // assert 使用
-	TextContains string `json:"text_contains,omitempty"` // assert 使用
+	URLContains    string `json:"url_contains,omitempty"`     // assert/wait 使用
+	NotURLContains string `json:"not_url_contains,omitempty"` // assert/wait 使用：落地 URL 不得包含（如 /login）
+	TextContains   string `json:"text_contains,omitempty"`    // assert 使用
 	NotText      string `json:"not_text,omitempty"`      // assert 使用
 	TimeoutSec   int    `json:"timeout_sec,omitempty"`   // wait / solve_captcha 超时秒数
 	Seconds      int    `json:"seconds,omitempty"`       // sleep 秒数（上限 60s）
@@ -89,10 +90,11 @@ func BuiltinTemplates() []Template {
 				{Key: "password", Label: "登录密码", Placeholder: "留空保持原密码不变", Secret: true, Required: true},
 			},
 			LoggedInAssert: Step{
-				Action:   "assert",
-				Selector: "a[href*='logout'], .menu-user, form[action*='logout']",
-				NotText:  "Sign in to Alwaysdata",
-				Note:     "确认页面存在退出链接或用户菜单，判定为已登录",
+				Action:         "assert",
+				Selector:       "a[href*='logout'], .menu-user, form[action*='logout']",
+				NotURLContains: "/login",
+				NotText:        "Sign in to Alwaysdata",
+				Note:           "确认不在登录页且存在退出链接或用户菜单，判定为已登录",
 			},
 			BrowseSteps: []Step{
 				{Action: "scroll", Note: "模拟人类向下轻度浏览仪表盘"},
@@ -108,7 +110,7 @@ func BuiltinTemplates() []Template {
 				{Action: "solve_captcha", CaptchaType: "turnstile", Optional: true, TimeoutSec: 90, Note: "若出现 Turnstile 验证则自动求解"},
 				{Action: "click", Selector: "button[type='submit'], input[type='submit']", Note: "点击登录按钮"},
 				{Action: "wait", Selector: "a[href*='logout'], .menu-user, form[action*='logout']", TimeoutSec: 25, Note: "等待进入控制台"},
-				{Action: "assert", Selector: "a[href*='logout'], .menu-user, form[action*='logout']", Note: "断言登录成功"},
+				{Action: "assert", Selector: "a[href*='logout'], .menu-user, form[action*='logout']", NotURLContains: "/login", Note: "断言登录成功且不在登录页"},
 				{Action: "scroll", Note: "登录后轻度浏览页面"},
 			},
 		},
@@ -127,10 +129,12 @@ func BuiltinTemplates() []Template {
 				{Key: "password", Label: "登录密码", Placeholder: "留空保持原密码不变", Secret: true, Required: true},
 			},
 			LoggedInAssert: Step{
-				Action:      "assert",
-				URLContains: "/panel",
-				NotText:     "Sign In",
-				Note:        "确认位于 /panel 控制台且不是登录页",
+				Action:         "assert",
+				Selector:       "a[href*='logout'], a[href*='/logout'], button[aria-label*='logout' i], .services, a[href*='/panel/services']",
+				URLContains:    "/panel",
+				NotURLContains: "/login",
+				NotText:        "Sign In",
+				Note:           "确认位于 /panel 控制台、不在登录页且包含控制台特征元素",
 			},
 			BrowseSteps: []Step{
 				{Action: "scroll", Note: "轻度浏览控制台页面"},
@@ -147,7 +151,7 @@ func BuiltinTemplates() []Template {
 				{Action: "solve_captcha", CaptchaType: "turnstile", Optional: true, TimeoutSec: 120, Note: "若出现 Turnstile 则自动求解"},
 				{Action: "click", Selector: "button[type='submit'], input[type='submit']", Note: "点击登录"},
 				{Action: "wait", TimeoutSec: 25, URLContains: "/panel", Note: "等待跳转到面板"},
-				{Action: "assert", URLContains: "/panel", NotText: "Sign In", Note: "断言登录成功"},
+				{Action: "assert", Selector: "a[href*='logout'], a[href*='/logout'], button[aria-label*='logout' i], .services, a[href*='/panel/services']", URLContains: "/panel", NotURLContains: "/login", NotText: "Sign In", Note: "断言登录成功且包含控制台特征元素"},
 				{Action: "scroll", Note: "登录后模拟轻度浏览"},
 			},
 		},
@@ -191,8 +195,9 @@ func ValidateStep(s Step) error {
 			return err
 		}
 	case "wait":
-		if strings.TrimSpace(s.Selector) == "" && strings.TrimSpace(s.URLContains) == "" && strings.TrimSpace(s.TextContains) == "" {
-			return errors.New("wait 步骤至少需要 selector、url_contains 或 text_contains 之一")
+		if strings.TrimSpace(s.Selector) == "" && strings.TrimSpace(s.URLContains) == "" &&
+			strings.TrimSpace(s.NotURLContains) == "" && strings.TrimSpace(s.TextContains) == "" {
+			return errors.New("wait 步骤至少需要 selector、url_contains、not_url_contains 或 text_contains 之一")
 		}
 	case "fill":
 		if strings.TrimSpace(s.Selector) == "" {
@@ -215,7 +220,7 @@ func ValidateStep(s Step) error {
 		}
 	case "assert":
 		if strings.TrimSpace(s.Selector) == "" && strings.TrimSpace(s.URLContains) == "" &&
-			strings.TrimSpace(s.TextContains) == "" && strings.TrimSpace(s.NotText) == "" {
+			strings.TrimSpace(s.NotURLContains) == "" && strings.TrimSpace(s.TextContains) == "" && strings.TrimSpace(s.NotText) == "" {
 			return errors.New("assert 步骤至少需要一项断言条件")
 		}
 	case "scroll":

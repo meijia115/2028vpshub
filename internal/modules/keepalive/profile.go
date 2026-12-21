@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	DefaultProfilesRoot = "/var/lib/vpshub/keepalive/profiles"
-	identityFileName    = "identity.json"
+	DefaultProfilesRoot  = "/var/lib/vpshub/keepalive/profiles"
+	identityFileName     = "identity.json"
+	latestScreenshotName = "latest_screenshot.png"
 )
 
 var taskIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{2,63}$`)
@@ -256,6 +257,63 @@ func RemoveProfile(root, taskID string) error {
 		return err
 	}
 	return os.RemoveAll(dir)
+}
+
+// ScreenshotPath 返回任务最近一次运行凭证截图的固定路径（每任务仅覆盖保留 1 张）。
+func ScreenshotPath(root, taskID string) (string, error) {
+	dir, err := ProfileDir(root, taskID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, latestScreenshotName), nil
+}
+
+// SaveLatestScreenshot 原子覆盖保存任务最近一次运行截图（0600）。
+func SaveLatestScreenshot(root, taskID string, png []byte) error {
+	if len(png) == 0 {
+		return nil
+	}
+	dst, err := ScreenshotPath(root, taskID)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".screenshot-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(png); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+// HasLatestScreenshot 检查任务是否已留存最近一次运行凭证截图。
+func HasLatestScreenshot(root, taskID string) bool {
+	p, err := ScreenshotPath(root, taskID)
+	if err != nil {
+		return false
+	}
+	fi, err := os.Stat(p)
+	return err == nil && !fi.IsDir() && fi.Size() > 0
 }
 
 // InspectProfile 返回隔离区当前占用体积与固定设备身份。

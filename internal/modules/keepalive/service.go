@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -83,6 +84,8 @@ type TaskView struct {
 	Enabled           bool              `json:"enabled"`
 	ScheduleMode      string            `json:"schedule_mode"`
 	ScheduleDays      []int             `json:"schedule_days"`
+	IntervalDays      int               `json:"interval_days"`
+	DayOfMonth        int               `json:"day_of_month"`
 	WindowStart       string            `json:"window_start"`
 	WindowEnd         string            `json:"window_end"`
 	Username          string            `json:"username"`
@@ -99,6 +102,7 @@ type TaskView struct {
 	Running           bool              `json:"running"`
 	Queued            bool              `json:"queued"`
 	Profile           ProfileInfo       `json:"profile"`
+	HasScreenshot     bool              `json:"has_screenshot"`
 	CreatedAt         string            `json:"created_at"`
 	UpdatedAt         string            `json:"updated_at"`
 	ExtraFields       map[string]string `json:"extra_fields,omitempty"`
@@ -111,6 +115,8 @@ type SaveTaskRequest struct {
 	Enabled          bool              `json:"enabled"`
 	ScheduleMode     string            `json:"schedule_mode"`
 	ScheduleDays     []int             `json:"schedule_days"`
+	IntervalDays     int               `json:"interval_days"`
+	DayOfMonth       int               `json:"day_of_month"`
 	WindowStart      string            `json:"window_start"`
 	WindowEnd        string            `json:"window_end"`
 	Username         string            `json:"username"`
@@ -344,7 +350,7 @@ func (s *Service) enqueueDueTasks() {
 			continue
 		}
 		if strings.TrimSpace(t.NextRunAt) == "" {
-			next := ComputeNextRun(now, t.ScheduleMode, t.ScheduleDays, t.WindowStart, t.WindowEnd, s.RandIntFn)
+			next := ComputeNextRunEx(now, t.ScheduleMode, t.ScheduleDays, t.IntervalDays, t.DayOfMonth, t.WindowStart, t.WindowEnd, s.RandIntFn)
 			_ = s.Store.UpdateKeepaliveTaskRuntime(ctx, t.ID, t.LastRunAt, t.LastStatus, t.LastMessage, t.LastReusedSession, next.Format(time.RFC3339), t.DeferCount)
 			continue
 		}
@@ -583,6 +589,8 @@ func (s *Service) toTaskView(r store.KeepaliveTaskRecord, tplMap map[string]Temp
 		Enabled:           r.Enabled,
 		ScheduleMode:      r.ScheduleMode,
 		ScheduleDays:      r.ScheduleDays,
+		IntervalDays:      r.IntervalDays,
+		DayOfMonth:        r.DayOfMonth,
 		WindowStart:       r.WindowStart,
 		WindowEnd:         r.WindowEnd,
 		Username:          r.Credentials["username"],
@@ -599,6 +607,7 @@ func (s *Service) toTaskView(r store.KeepaliveTaskRecord, tplMap map[string]Temp
 		Running:           runningID == r.ID,
 		Queued:            queued[r.ID],
 		Profile:           InspectProfile(s.profilesRoot(), r.ID),
+		HasScreenshot:     HasLatestScreenshot(s.profilesRoot(), r.ID),
 		CreatedAt:         r.CreatedAt,
 		UpdatedAt:         r.UpdatedAt,
 		ExtraFields:       extras,
@@ -621,7 +630,7 @@ func (s *Service) CreateTask(ctx context.Context, req SaveTaskRequest) (TaskView
 		return TaskView{}, err
 	}
 	if rec.Enabled {
-		rec.NextRunAt = ComputeNextRun(s.now(), rec.ScheduleMode, rec.ScheduleDays, rec.WindowStart, rec.WindowEnd, s.RandIntFn).Format(time.RFC3339)
+		rec.NextRunAt = ComputeNextRunEx(s.now(), rec.ScheduleMode, rec.ScheduleDays, rec.IntervalDays, rec.DayOfMonth, rec.WindowStart, rec.WindowEnd, s.RandIntFn).Format(time.RFC3339)
 	}
 
 	// 预先建立隔离区并持久化固定设备身份
@@ -658,8 +667,9 @@ func (s *Service) UpdateTask(ctx context.Context, id string, req SaveTaskRequest
 	}
 	if rec.Enabled {
 		if !existing.Enabled || existing.NextRunAt == "" || existing.ScheduleMode != rec.ScheduleMode ||
+			existing.IntervalDays != rec.IntervalDays || existing.DayOfMonth != rec.DayOfMonth ||
 			existing.WindowStart != rec.WindowStart || existing.WindowEnd != rec.WindowEnd {
-			rec.NextRunAt = ComputeNextRun(s.now(), rec.ScheduleMode, rec.ScheduleDays, rec.WindowStart, rec.WindowEnd, s.RandIntFn).Format(time.RFC3339)
+			rec.NextRunAt = ComputeNextRunEx(s.now(), rec.ScheduleMode, rec.ScheduleDays, rec.IntervalDays, rec.DayOfMonth, rec.WindowStart, rec.WindowEnd, s.RandIntFn).Format(time.RFC3339)
 			rec.DeferCount = 0
 		}
 	} else {
@@ -721,8 +731,8 @@ func (s *Service) buildTaskRecord(id string, existing store.KeepaliveTaskRecord,
 	if mode == "" {
 		mode = "daily"
 	}
-	if mode != "daily" && mode != "weekly" {
-		return store.KeepaliveTaskRecord{}, errors.New("调度周期仅支持 daily（每天）或 weekly（按周）")
+	if mode != "daily" && mode != "weekly" && mode != "interval_days" && mode != "monthly" {
+		return store.KeepaliveTaskRecord{}, errors.New("调度周期仅支持 daily（每天）、weekly（按周）、interval_days（按间隔天数）或 monthly（每月指定日期）")
 	}
 	var days []int
 	seen := map[int]bool{}
@@ -734,6 +744,22 @@ func (s *Service) buildTaskRecord(id string, existing store.KeepaliveTaskRecord,
 	}
 	if mode == "weekly" && len(days) == 0 {
 		return store.KeepaliveTaskRecord{}, errors.New("按周调度时请至少勾选一天")
+	}
+	intervalDays := req.IntervalDays
+	if mode == "interval_days" {
+		if intervalDays < 1 || intervalDays > 90 {
+			return store.KeepaliveTaskRecord{}, errors.New("间隔天数须在 1–90 天之间")
+		}
+	} else if intervalDays < 0 || intervalDays > 90 {
+		intervalDays = 0
+	}
+	dayOfMonth := req.DayOfMonth
+	if mode == "monthly" {
+		if dayOfMonth < 1 || dayOfMonth > 28 {
+			return store.KeepaliveTaskRecord{}, errors.New("每月执行日期须在 1–28 日之间")
+		}
+	} else if dayOfMonth < 1 || dayOfMonth > 28 {
+		dayOfMonth = 1
 	}
 
 	winStart := strings.TrimSpace(req.WindowStart)
@@ -802,6 +828,8 @@ func (s *Service) buildTaskRecord(id string, existing store.KeepaliveTaskRecord,
 		Enabled:           req.Enabled,
 		ScheduleMode:      mode,
 		ScheduleDays:      days,
+		IntervalDays:      intervalDays,
+		DayOfMonth:        dayOfMonth,
 		WindowStart:       winStart,
 		WindowEnd:         winEnd,
 		Credentials:       creds,
@@ -931,7 +959,7 @@ func (s *Service) runJob(parentCtx context.Context, job queuedJob) {
 	if !env.CanRun {
 		nextStr := task.NextRunAt
 		if task.Enabled {
-			nextStr = ComputeNextRun(startedAt, task.ScheduleMode, task.ScheduleDays, task.WindowStart, task.WindowEnd, s.RandIntFn).Format(time.RFC3339)
+			nextStr = ComputeNextRunEx(startedAt, task.ScheduleMode, task.ScheduleDays, task.IntervalDays, task.DayOfMonth, task.WindowStart, task.WindowEnd, s.RandIntFn).Format(time.RFC3339)
 		}
 		_, _ = s.Store.AppendKeepaliveRun(ctx, store.KeepaliveRunRecord{
 			TaskID:      task.ID,
@@ -1039,7 +1067,7 @@ func (s *Service) deferOrSkipBusy(ctx context.Context, task store.KeepaliveTaskR
 			reason, nextTime.In(time.Local).Format("15:04"), newDefer, maxAutoDefers)
 	} else {
 		newDefer = 0
-		nextTime = ComputeNextRun(startedAt, task.ScheduleMode, task.ScheduleDays, task.WindowStart, task.WindowEnd, s.RandIntFn)
+		nextTime = ComputeNextRunEx(startedAt, task.ScheduleMode, task.ScheduleDays, task.IntervalDays, task.DayOfMonth, task.WindowStart, task.WindowEnd, s.RandIntFn)
 		summary = fmt.Sprintf("%s，连续顺延已达上限（%d 次），跳过本轮并安排至下次正常窗口", reason, maxAutoDefers)
 	}
 	nextStr := task.NextRunAt
@@ -1091,9 +1119,18 @@ func (s *Service) recordRunResult(ctx context.Context, task store.KeepaliveTaskR
 		}
 	}
 
+	hasScreenshot := false
+	if len(out.ScreenshotPNG) > 0 {
+		if serr := SaveLatestScreenshot(s.profilesRoot(), task.ID, out.ScreenshotPNG); serr == nil {
+			hasScreenshot = true
+		} else {
+			out.Logs = append(out.Logs, fmt.Sprintf("[%s] 保存凭证截图失败：%v", s.now().Format("15:04:05"), serr))
+		}
+	}
+
 	nextStr := ""
 	if task.Enabled {
-		nextStr = ComputeNextRun(finishedAt, task.ScheduleMode, task.ScheduleDays, task.WindowStart, task.WindowEnd, s.RandIntFn).Format(time.RFC3339)
+		nextStr = ComputeNextRunEx(finishedAt, task.ScheduleMode, task.ScheduleDays, task.IntervalDays, task.DayOfMonth, task.WindowStart, task.WindowEnd, s.RandIntFn).Format(time.RFC3339)
 	}
 	_, _ = s.Store.AppendKeepaliveRun(ctx, store.KeepaliveRunRecord{
 		TaskID:          task.ID,
@@ -1108,10 +1145,38 @@ func (s *Service) recordRunResult(ctx context.Context, task store.KeepaliveTaskR
 		AlertSent:       alertSent,
 		Summary:         out.Summary,
 		LogsText:        strings.Join(out.Logs, "\n"),
+		FinalURL:        out.FinalURL,
+		PageTitle:       out.PageTitle,
+		HasScreenshot:   hasScreenshot,
 	}, keepRunsPerTask)
 	_ = s.Store.UpdateKeepaliveTaskRuntime(ctx, task.ID, finishedAt.Format(time.RFC3339), status, out.Summary, out.ReusedSession, nextStr, 0)
-	s.audit(ctx, "system", "", "run_"+status, fmt.Sprintf("任务=%s 复用登录态=%v 释放缓存=%dB 告警=%v 摘要=%s",
-		task.Name, out.ReusedSession, freedBytes, alertSent, out.Summary))
+	s.audit(ctx, "system", "", "run_"+status, fmt.Sprintf("任务=%s 复用登录态=%v 释放缓存=%dB 告警=%v 落地页=%s 摘要=%s",
+		task.Name, out.ReusedSession, freedBytes, alertSent, out.FinalURL, out.Summary))
+}
+
+// GetLatestScreenshot 读取指定任务最近一次留存的凭证截图（PNG）。
+func (s *Service) GetLatestScreenshot(ctx context.Context, id string) ([]byte, error) {
+	cleanID, err := ValidateTaskID(id)
+	if err != nil {
+		return nil, err
+	}
+	if s.Store != nil {
+		if _, err := s.Store.GetKeepaliveTask(ctx, cleanID); err != nil {
+			return nil, err
+		}
+	}
+	p, err := ScreenshotPath(s.profilesRoot(), cleanID)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, store.ErrNotFound
+		}
+		return nil, err
+	}
+	return data, nil
 }
 
 // ListRuns 返回指定任务最近的运行历史。

@@ -360,6 +360,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/keepalive/tasks/{id}/run", s.requireAuth(http.HandlerFunc(s.keepalive.HandleRunTask)))
 	s.mux.Handle("POST /api/keepalive/tasks/{id}/reset-profile", s.requireAuth(http.HandlerFunc(s.keepalive.HandleResetProfile)))
 	s.mux.Handle("GET /api/keepalive/tasks/{id}/runs", s.requireAuth(http.HandlerFunc(s.keepalive.HandleListRuns)))
+	s.mux.Handle("GET /api/keepalive/tasks/{id}/screenshot", s.requireAuth(http.HandlerFunc(s.keepalive.HandleScreenshot)))
 
 	// 模块 9（M5.2）：多地 AES-256 加密备份与新机一键搬家还原
 	s.mux.Handle("GET /api/backup/status", s.requireAuth(http.HandlerFunc(s.backup.HandleStatus)))

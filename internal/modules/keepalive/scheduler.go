@@ -21,9 +21,14 @@ func ParseHHMM(raw string) (int, error) {
 	return h*60 + m, nil
 }
 
-// ComputeNextRun 在指定按天/周策略和随机时间窗口内计算下一次执行时间（UTC RFC3339）。
-// 若当前时间尚未超过今日窗口结束时间且今日匹配，则从当前+1分钟到窗口结束之间随机选点（避免新建立即触发）。
+// ComputeNextRun 在指定按天/按周策略和随机时间窗口内计算下一次执行时间（UTC RFC3339）。
+// 兼容旧调用方；新模式请使用 ComputeNextRunEx。
 func ComputeNextRun(now time.Time, mode string, days []int, windowStart, windowEnd string, randIntFn func(int) int) time.Time {
+	return ComputeNextRunEx(now, mode, days, 0, 1, windowStart, windowEnd, randIntFn)
+}
+
+// ComputeNextRunEx 支持 daily / weekly / interval_days（每 N 天 1..90）/ monthly（每月 1..28 日）。
+func ComputeNextRunEx(now time.Time, mode string, days []int, intervalDays, dayOfMonth int, windowStart, windowEnd string, randIntFn func(int) int) time.Time {
 	if randIntFn == nil {
 		randIntFn = cryptoRandInt
 	}
@@ -40,8 +45,56 @@ func ComputeNextRun(now time.Time, mode string, days []int, windowStart, windowE
 		endMin = startMin
 	}
 
+	pickInDay := func(day time.Time, isToday bool) (time.Time, bool) {
+		winStart := day.Add(time.Duration(startMin) * time.Minute)
+		winEnd := day.Add(time.Duration(endMin) * time.Minute)
+		if isToday {
+			minAllowed := local.Add(2 * time.Minute)
+			if minAllowed.After(winEnd) {
+				return time.Time{}, false
+			}
+			if minAllowed.After(winStart) {
+				winStart = minAllowed
+			}
+		}
+		spanSec := int(winEnd.Sub(winStart).Seconds())
+		if spanSec <= 0 {
+			return winStart.UTC(), true
+		}
+		return winStart.Add(time.Duration(randIntFn(spanSec+1)) * time.Second).UTC(), true
+	}
+
+	m := strings.ToLower(strings.TrimSpace(mode))
+	switch m {
+	case "interval_days":
+		if intervalDays < 1 || intervalDays > 90 {
+			intervalDays = 7
+		}
+		targetDay := time.Date(local.Year(), local.Month(), local.Day()+intervalDays, 0, 0, 0, 0, local.Location())
+		next, _ := pickInDay(targetDay, false)
+		return next
+
+	case "monthly":
+		if dayOfMonth < 1 || dayOfMonth > 28 {
+			dayOfMonth = 1
+		}
+		for mOff := 0; mOff <= 3; mOff++ {
+			targetDay := time.Date(local.Year(), local.Month()+time.Month(mOff), dayOfMonth, 0, 0, 0, 0, local.Location())
+			if targetDay.Before(time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, local.Location())) {
+				continue
+			}
+			isToday := targetDay.Year() == local.Year() && targetDay.Month() == local.Month() && targetDay.Day() == local.Day()
+			if next, ok := pickInDay(targetDay, isToday); ok {
+				return next
+			}
+		}
+		targetDay := time.Date(local.Year(), local.Month()+1, dayOfMonth, 0, 0, 0, 0, local.Location())
+		next, _ := pickInDay(targetDay, false)
+		return next
+	}
+
 	dayAllowed := func(wd time.Weekday) bool {
-		if strings.ToLower(strings.TrimSpace(mode)) != "weekly" || len(days) == 0 {
+		if m != "weekly" || len(days) == 0 {
 			return true
 		}
 		target := int(wd)
@@ -58,22 +111,9 @@ func ComputeNextRun(now time.Time, mode string, days []int, windowStart, windowE
 		if !dayAllowed(day.Weekday()) {
 			continue
 		}
-		winStart := day.Add(time.Duration(startMin) * time.Minute)
-		winEnd := day.Add(time.Duration(endMin) * time.Minute)
-		if offset == 0 {
-			minAllowed := local.Add(2 * time.Minute)
-			if minAllowed.After(winEnd) {
-				continue
-			}
-			if minAllowed.After(winStart) {
-				winStart = minAllowed
-			}
+		if next, ok := pickInDay(day, offset == 0); ok {
+			return next
 		}
-		spanSec := int(winEnd.Sub(winStart).Seconds())
-		if spanSec <= 0 {
-			return winStart.UTC()
-		}
-		return winStart.Add(time.Duration(randIntFn(spanSec+1)) * time.Second).UTC()
 	}
 	return local.Add(24 * time.Hour).UTC()
 }

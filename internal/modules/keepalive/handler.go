@@ -168,6 +168,21 @@ func (h *Handler) HandleListRuns(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "runs": runs})
 }
 
+// HandleScreenshot 返回指定任务最近一次运行留存的 PNG 凭证截图（需鉴权）。
+func (h *Handler) HandleScreenshot(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	data, err := h.Service.GetLatestScreenshot(r.Context(), id)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
 func writeServiceErr(w http.ResponseWriter, err error) {
 	var ke *KeepaliveError
 	if errors.As(err, &ke) {

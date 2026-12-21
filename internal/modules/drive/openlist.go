@@ -35,6 +35,7 @@ const (
 	DefaultOpenListMountPath = "/Teldrive"
 	DefaultOpenListRemark    = "Teldrive 2.0 (Rclone WebDAV)"
 	DefaultOpenListTempDir   = "data/temp"
+	OpenListWebDAVDriver     = "WebDav"
 )
 
 // OpenListConfig 持久化 OpenList 非敏感向导元数据（严禁保存管理员密码）。
@@ -282,7 +283,7 @@ func (m *Manager) buildOpenListView(ctx context.Context, cfg OpenListConfig, wdC
 		addr = DefaultWebDAVAddr
 	}
 	preview := OpenListMountPreview{
-		Driver:              "WebDAV",
+		Driver:              OpenListWebDAVDriver,
 		MountPath:           normalizeMountPath(cfg.MountPath),
 		Order:               0,
 		Remark:              defaultStr(cfg.Remark, DefaultOpenListRemark),
@@ -576,32 +577,29 @@ func (m *Manager) MountOpenListWebDAV(ctx context.Context, req MountWebDAVReques
 		return MountWebDAVResult{}, err
 	}
 
-	// 预检是否已存在同名挂载路径
+	// 预检是否已存在同名挂载路径（严禁静默吞掉列表查询错误）
 	items, listErr := m.openListListStorages(ctx, baseURL, token)
+	if listErr != nil {
+		return MountWebDAVResult{}, fmt.Errorf("读取 OpenList 现有存储列表失败：%w", listErr)
+	}
 	var existingID int64
-	if listErr == nil {
-		for _, it := range items {
-			if normalizeMountPath(it.MountPath) == mountPath {
-				existingID = it.ID
-				break
-			}
+	for _, it := range items {
+		if normalizeMountPath(it.MountPath) == mountPath {
+			existingID = it.ID
+			break
 		}
 	}
 	if existingID > 0 && !req.Overwrite {
 		return MountWebDAVResult{}, fmt.Errorf("OpenList 中已存在挂载路径 %s（ID=%d），如需更新配置请勾选「覆盖更新同名挂载」后重试", mountPath, existingID)
 	}
 
-	// OpenList v4 规范：addition 必须是 JSON 编码后的字符串
+	// OpenList v4.2.10 WebDav 标准 addition 仅保留 6 个字段，且须为 JSON 编码后的字符串
 	additionMap := map[string]any{
 		"vendor":                   "other",
 		"address":                  strings.TrimRight(davAddr, "/"),
 		"username":                 davUser,
 		"password":                 davPass,
 		"root_folder_path":         rootFolder,
-		"order_by":                 "",
-		"order_direction":          "",
-		"nextcloud_chunking":       false,
-		"nextcloud_upload_time_out": 0,
 		"tls_insecure_skip_verify": false,
 	}
 	additionJSON, err := json.Marshal(additionMap)
@@ -617,7 +615,7 @@ func (m *Manager) MountOpenListWebDAV(ctx context.Context, req MountWebDAVReques
 		"web_proxy":        webProxy,
 		"webdav_policy":    webdavPolicy,
 		"down_proxy_url":   "",
-		"driver":           "WebDAV",
+		"driver":           OpenListWebDAVDriver,
 		"addition":         string(additionJSON),
 	}
 

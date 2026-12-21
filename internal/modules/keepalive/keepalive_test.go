@@ -526,4 +526,119 @@ func TestServiceReuseSessionDeferAndFailAlertWithPNG(t *testing.T) {
 	if strings.Contains(runs[0].LogsText, "SuperSecretPw!") {
 		t.Fatal("password leaked into run logs")
 	}
+	if !runs[0].HasScreenshot || !HasLatestScreenshot(svc.ProfilesRoot, task.ID) {
+		t.Fatalf("expected latest screenshot saved on disk, run=%+v", runs[0])
+	}
+	ssData, err := svc.GetLatestScreenshot(context.Background(), task.ID)
+	if err != nil || !bytes.Equal(ssData, fakePNG) {
+		t.Fatalf("unexpected saved screenshot: err=%v len=%d", err, len(ssData))
+	}
+}
+
+func TestScheduleIntervalDaysMonthlyAndEvidence(t *testing.T) {
+	zeroRand := func(int) int { return 0 }
+	base := time.Date(2026, 3, 10, 10, 0, 0, 0, time.Local)
+
+	nextInterval := ComputeNextRunEx(base, "interval_days", nil, 7, 1, "09:00", "11:00", zeroRand).In(time.Local)
+	if nextInterval.Year() != 2026 || nextInterval.Month() != 3 || nextInterval.Day() != 17 || nextInterval.Hour() != 9 {
+		t.Fatalf("expected +7 days at 09:00, got %v", nextInterval)
+	}
+
+	nextMonthly := ComputeNextRunEx(base, "monthly", nil, 0, 15, "08:30", "10:00", zeroRand).In(time.Local)
+	if nextMonthly.Month() != 3 || nextMonthly.Day() != 15 || nextMonthly.Hour() != 8 || nextMonthly.Minute() != 30 {
+		t.Fatalf("expected same-month 15th at 08:30, got %v", nextMonthly)
+	}
+	nextMonthlyRoll := ComputeNextRunEx(base, "monthly", nil, 0, 5, "08:30", "10:00", zeroRand).In(time.Local)
+	if nextMonthlyRoll.Month() != 4 || nextMonthlyRoll.Day() != 5 {
+		t.Fatalf("expected next-month 5th, got %v", nextMonthlyRoll)
+	}
+
+	// 内置模板必须包含 not_url_contains=/login，x10hosting 必须有控制台特征选择器
+	for _, id := range []string{"alwaysdata", "x10hosting"} {
+		tpl, ok := FindTemplate(t.TempDir(), id)
+		if !ok {
+			t.Fatalf("missing builtin template %s", id)
+		}
+		if tpl.LoggedInAssert.NotURLContains != "/login" {
+			t.Fatalf("template %s missing not_url_contains=/login: %+v", id, tpl.LoggedInAssert)
+		}
+		if id == "x10hosting" && strings.TrimSpace(tpl.LoggedInAssert.Selector) == "" {
+			t.Fatalf("x10hosting logged_in_assert must define selector")
+		}
+	}
+
+	// not_url_contains 断言必须拦截被重定向回 /login 的页面
+	loginDrv := &mockDriver{url: "https://x10hosting.com/login?next=/panel"}
+	if err := evalAssert(context.Background(), loginDrv, Step{
+		Action:         "assert",
+		URLContains:    "/panel",
+		NotURLContains: "/login",
+	}); err == nil {
+		t.Fatal("expected not_url_contains to fail on /login?next=/panel")
+	}
+
+	// 成功运行也必须记录 final_url、page_title 并覆盖保存最近 1 张截图
+	dbPath := filepath.Join(t.TempDir(), "ev.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	svc := NewService(st, audit.New(st), heavylock.New())
+	svc.ProfilesRoot = t.TempDir()
+	svc.PluginsDir = t.TempDir()
+	svc.HostProbe = func() appstore.HostFacts {
+		return appstore.HostFacts{MemTotalMB: 2048, SwapTotalMB: 2048, DiskFreeMB: 8000}
+	}
+	svc.ChromiumProbe = func() string { return "/usr/bin/chromium" }
+
+	task, err := svc.CreateTask(context.Background(), SaveTaskRequest{
+		Name:         "Interval Task",
+		TemplateID:   "alwaysdata",
+		Enabled:      true,
+		ScheduleMode: "interval_days",
+		IntervalDays: 7,
+		WindowStart:  "08:00",
+		WindowEnd:    "20:00",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	okPNG := []byte("\x89PNG\r\n\x1a\nOKSHOT")
+	svc.LaunchFn = func(_ context.Context, _ string, _ string, _ DeviceIdentity, _ time.Duration) (BrowserDriver, error) {
+		return &mockDriver{
+			url:        "https://admin.alwaysdata.com/dashboard",
+			screenshot: okPNG,
+			evalFn: func(expr string) (string, error) {
+				switch expr {
+				case "location.href":
+					return "https://admin.alwaysdata.com/dashboard", nil
+				case "document.title":
+					return "Alwaysdata Admin", nil
+				default:
+					if strings.Contains(expr, "querySelector") {
+						return "OK", nil
+					}
+					return "", nil
+				}
+			},
+		}, nil
+	}
+	svc.runJob(context.Background(), queuedJob{taskID: task.ID, triggerMode: "manual"})
+	runs, err := svc.ListRuns(context.Background(), task.ID, 5)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("expected 1 run, err=%v len=%d", err, len(runs))
+	}
+	if runs[0].Status != "ok" || runs[0].FinalURL != "https://admin.alwaysdata.com/dashboard" ||
+		runs[0].PageTitle != "Alwaysdata Admin" || !runs[0].HasScreenshot {
+		t.Fatalf("unexpected run evidence: %+v", runs[0])
+	}
+	if !strings.Contains(runs[0].LogsText, "Alwaysdata Admin") {
+		t.Fatalf("expected page title in logs_text: %s", runs[0].LogsText)
+	}
+	gotPNG, err := svc.GetLatestScreenshot(context.Background(), task.ID)
+	if err != nil || !bytes.Equal(gotPNG, okPNG) {
+		t.Fatalf("expected ok screenshot saved, err=%v len=%d", err, len(gotPNG))
+	}
 }

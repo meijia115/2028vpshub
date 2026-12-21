@@ -235,6 +235,7 @@ type Manager struct {
 	RcloneConfigPath   string
 	RcloneHomeDir      string
 	WebDAVEnvPath      string
+	WebDAVHtpasswdPath string
 	WebDAVUnitPath     string
 	WebDAVUnit         string
 	OpenListBin        string
@@ -278,6 +279,7 @@ func NewManager(st *store.Store, aud *audit.Logger, appSvc *appstore.Service, si
 		RcloneBin:          DefaultRcloneBin,
 		RcloneConfigPath:   DefaultRcloneConfig,
 		WebDAVEnvPath:      DefaultWebDAVEnvPath,
+		WebDAVHtpasswdPath: DefaultWebDAVHtpasswd,
 		WebDAVUnitPath:     DefaultWebDAVUnitPath,
 		WebDAVUnit:         DefaultWebDAVUnit,
 		PGLocalBin:         DefaultPGLocalBin,
@@ -1412,16 +1414,32 @@ func (m *Manager) probeHTTPHealth(ctx context.Context, listenAddr string) (bool,
 	if cli == nil {
 		cli = &http.Client{Timeout: 2 * time.Second}
 	}
+	var lastStatus int
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+target+"/", nil)
-		if err == nil {
-			resp, rerr := cli.Do(req)
-			if rerr == nil {
+		// 优先探测 /healthz（要求 200 <= status < 400）
+		if req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+target+"/healthz", nil); err == nil {
+			if resp, rerr := cli.Do(req); rerr == nil {
 				_ = resp.Body.Close()
-				return true, fmt.Sprintf("服务已监听 %s（HTTP %d）", target, resp.StatusCode)
+				if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+					return true, fmt.Sprintf("服务已监听 %s（/healthz HTTP %d）", target, resp.StatusCode)
+				}
+				lastStatus = resp.StatusCode
+			}
+		}
+		// 回退探测 /（要求 status < 500，不再仅以 err == nil 判健康）
+		if req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+target+"/", nil); err == nil {
+			if resp, rerr := cli.Do(req); rerr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+					return true, fmt.Sprintf("服务已监听 %s（HTTP %d）", target, resp.StatusCode)
+				}
+				lastStatus = resp.StatusCode
 			}
 		}
 		if time.Now().After(deadline) {
+			if lastStatus > 0 {
+				return false, fmt.Sprintf("服务已监听 %s，但健康检查返回异常状态（HTTP %d）", target, lastStatus)
+			}
 			return false, fmt.Sprintf("服务进程已启动，但暂未响应 %s，请前往软件商城查看 Teldrive 日志", target)
 		}
 		select {

@@ -313,6 +313,18 @@ func (s *Service) inspectApp(ctx context.Context, spec AppSpec, facts HostFacts)
 	_, statErr := os.Stat(binPath)
 	installed := statErr == nil
 
+	if installed {
+		if spec.InstallKind == InstallKindAPT && (s.SysRunner != nil || s.RootDir == "") {
+			if known, aptInst := s.isAPTInstalled(ctx, spec); known {
+				installed = aptInst
+			}
+		}
+	} else if spec.InstallKind == InstallKindAPT && (s.SysRunner != nil || s.RootDir == "") {
+		if known, aptInst := s.isAPTInstalled(ctx, spec); known {
+			installed = aptInst
+		}
+	}
+
 	view := AppView{
 		AppSpec:        spec,
 		Installed:      installed,
@@ -362,7 +374,99 @@ func (s *Service) readInstalledVersion(ctx context.Context, spec AppSpec) string
 	return probeBinaryVersion(ctx, spec, s.targetPath(spec.BinaryPath))
 }
 
-var versionTokenRe = regexp.MustCompile(`v?\d+\.\d+\.\d+[A-Za-z0-9._-]*`)
+var versionTokenRe = regexp.MustCompile(`v?\d+\.\d+(?:\.\d+)?[A-Za-z0-9._-]*`)
+var pgVersionRe = regexp.MustCompile(`PostgreSQL\)\s+(\d+\.\d+(?:\.\d+)?)`)
+
+// aptQueryPatterns 返回用于 dpkg-query 判定 APT 软件是否仍处于 installed 状态的包名/通配列表。
+func aptQueryPatterns(spec AppSpec) []string {
+	if spec.ID == "postgresql" {
+		return []string{"postgresql", "postgresql-[0-9]*"}
+	}
+	return spec.APTPackages
+}
+
+// aptPurgePatterns 返回卸载 APT 软件时用于动态发现已安装关联包的通配列表。
+func aptPurgePatterns(spec AppSpec) []string {
+	if spec.ID == "postgresql" {
+		return []string{
+			"postgresql",
+			"postgresql-[0-9]*",
+			"postgresql-client",
+			"postgresql-client-[0-9]*",
+			"postgresql-common",
+			"postgresql-client-common",
+		}
+	}
+	return spec.APTPackages
+}
+
+// listInstalledAPTPackages 调用 dpkg-query 查询匹配的已安装包名（仅返回 db:Status-Status == "installed"）。
+func (s *Service) listInstalledAPTPackages(ctx context.Context, patterns []string) (known bool, installed []string) {
+	if len(patterns) == 0 {
+		return false, nil
+	}
+	qctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	args := append([]string{"-W", "-f=${Package}\t${db:Status-Status}\n"}, patterns...)
+	out, err := s.runCmd(qctx, "dpkg-query", args...)
+	if err != nil && len(out) == 0 {
+		// dpkg-query 命令本身不可用（如非 Debian 测试环境）
+		if errors.Is(err, exec.ErrNotFound) {
+			return false, nil
+		}
+		// 没有任何包匹配时 dpkg-query 会返回 exit 1 且输出 "no packages found"
+		return true, nil
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "dpkg-query:") {
+			continue
+		}
+		pkg, status, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		pkg = strings.TrimSpace(pkg)
+		status = strings.TrimSpace(status)
+		if pkg != "" && status == "installed" && !seen[pkg] {
+			seen[pkg] = true
+			installed = append(installed, pkg)
+		}
+	}
+	return true, installed
+}
+
+func (s *Service) isAPTInstalled(ctx context.Context, spec AppSpec) (known bool, installed bool) {
+	known, pkgs := s.listInstalledAPTPackages(ctx, aptQueryPatterns(spec))
+	if !known {
+		return false, false
+	}
+	return true, len(pkgs) > 0
+}
+
+func (s *Service) resolveAPTUninstallPackages(ctx context.Context, spec AppSpec) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(spec.APTPackages))
+	for _, p := range spec.APTPackages {
+		p = strings.TrimSpace(p)
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	if s.SysRunner != nil || s.RootDir == "" {
+		if known, installed := s.listInstalledAPTPackages(ctx, aptPurgePatterns(spec)); known {
+			for _, p := range installed {
+				if !seen[p] {
+					seen[p] = true
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
+}
 
 func probeBinaryVersion(ctx context.Context, spec AppSpec, binPath string) string {
 	var args []string
@@ -401,6 +505,11 @@ func probeBinaryVersion(ctx context.Context, spec AppSpec, binPath string) strin
 		return ""
 	}
 	text := string(out)
+	if spec.ID == "postgresql" {
+		if pm := pgVersionRe.FindStringSubmatch(text); len(pm) == 2 {
+			return pm[1]
+		}
+	}
 	if m := versionTokenRe.FindString(text); m != "" {
 		if spec.ID == "hysteria" && !strings.HasPrefix(m, "app/") {
 			if !strings.HasPrefix(m, "v") {
@@ -1014,16 +1123,20 @@ func (s *Service) configureAndRegister(ctx context.Context, spec AppSpec) (strin
 	case "rclone":
 		if err := s.writeServiceUnit(ctx, spec, sysops.UnitTemplate{
 			Description:         "Rclone WebDAV Bridge for Teldrive 2.0 (VPS Hub)",
+			After:               []string{"network-online.target", "teldrive.service"},
 			ConditionPathExists: "/etc/rclone/rclone.conf",
 			WorkingDirectory:    "/var/lib/rclone",
 			Environment: []string{
 				`"HOME=/var/lib/rclone"`,
 				`"XDG_CACHE_HOME=/var/lib/rclone/.cache"`,
 			},
-			ExecStart:      spec.BinaryPath + " serve webdav teldrive: --config /etc/rclone/rclone.conf --addr 127.0.0.1:5245 --buffer-size 16M",
+			ExecStart:      spec.BinaryPath + " serve webdav teldrive: --config /etc/rclone/rclone.conf --addr 127.0.0.1:5245 --buffer-size 16M --htpasswd /etc/rclone/webdav.htpasswd",
 			OOMScoreAdjust: spec.OOMScore,
 			Restart:        "on-failure",
 			LimitNOFILE:    65536,
+			ExtraService: []string{
+				"EnvironmentFile=-/etc/rclone/webdav.env",
+			},
 		}); err != nil {
 			return "", err
 		}
@@ -1031,6 +1144,7 @@ func (s *Service) configureAndRegister(ctx context.Context, spec AppSpec) (strin
 	case "openlist":
 		if err := s.writeServiceUnit(ctx, spec, sysops.UnitTemplate{
 			Description:      "OpenList (VPS Hub v4.2.10 musl)",
+			After:            []string{"network-online.target", "rclone-webdav.service"},
 			WorkingDirectory: "/opt/openlist",
 			Environment: []string{
 				`"HOME=/opt/openlist"`,
@@ -1251,9 +1365,26 @@ func (s *Service) UninstallApp(ctx context.Context, id string, keepData bool, ac
 		if !keepData {
 			cmd = "purge"
 		}
-		args := append([]string{"DEBIAN_FRONTEND=noninteractive", "apt-get", cmd, "-y"}, spec.APTPackages...)
+		pkgs := s.resolveAPTUninstallPackages(ctx, spec)
+		args := append([]string{"DEBIAN_FRONTEND=noninteractive", "apt-get", cmd, "-y"}, pkgs...)
 		if out, err := s.runCmd(actx, "env", args...); err != nil {
 			return &AppError{Code: "UNINSTALL_FAILED", Message: fmt.Sprintf("卸载 %s 失败：%s", spec.Name, tailText(string(out), 300)), HTTPStatus: 500}
+		}
+		if !keepData {
+			arCtx, arCancel := context.WithTimeout(ctx, 300*time.Second)
+			defer arCancel()
+			if out, err := s.runCmd(arCtx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "autoremove", "--purge", "-y"); err != nil {
+				return &AppError{Code: "UNINSTALL_FAILED", Message: fmt.Sprintf("清理 %s 依赖失败：%s", spec.Name, tailText(string(out), 300)), HTTPStatus: 500}
+			}
+		}
+		if s.SysRunner != nil || s.RootDir == "" {
+			if known, remaining := s.listInstalledAPTPackages(ctx, aptQueryPatterns(spec)); known && len(remaining) > 0 {
+				return &AppError{
+					Code:       "UNINSTALL_FAILED",
+					Message:    fmt.Sprintf("卸载 %s 未彻底完成，系统中仍残留已安装包：%s", spec.Name, strings.Join(remaining, ", ")),
+					HTTPStatus: 500,
+				}
+			}
 		}
 	} else {
 		if spec.ID == "acme" {

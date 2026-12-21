@@ -237,6 +237,8 @@ func (s *Store) migrate(ctx context.Context) error {
 			enabled INTEGER NOT NULL DEFAULT 0,
 			schedule_mode TEXT NOT NULL DEFAULT 'daily',
 			schedule_days_json TEXT NOT NULL DEFAULT '[]',
+			interval_days INTEGER NOT NULL DEFAULT 0,
+			day_of_month INTEGER NOT NULL DEFAULT 1,
 			window_start TEXT NOT NULL DEFAULT '08:00',
 			window_end TEXT NOT NULL DEFAULT '22:00',
 			credentials_json TEXT NOT NULL DEFAULT '{}',
@@ -264,7 +266,10 @@ func (s *Store) migrate(ctx context.Context) error {
 			cache_freed_bytes INTEGER NOT NULL DEFAULT 0,
 			alert_sent INTEGER NOT NULL DEFAULT 0,
 			summary TEXT NOT NULL DEFAULT '',
-			logs_text TEXT NOT NULL DEFAULT ''
+			logs_text TEXT NOT NULL DEFAULT '',
+			final_url TEXT NOT NULL DEFAULT '',
+			page_title TEXT NOT NULL DEFAULT '',
+			has_screenshot INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_keepalive_runs_task_id ON keepalive_runs(task_id, id DESC);`,
 		`CREATE TABLE IF NOT EXISTS backup_runs (
@@ -291,7 +296,50 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("初始化数据库表失败: %w", err)
 		}
 	}
+	// v1.0.4 幂等列迁移（兼容旧版 SQLite 数据库）
+	migrations := []struct {
+		table string
+		col   string
+		def   string
+	}{
+		{"keepalive_tasks", "interval_days", "INTEGER NOT NULL DEFAULT 0"},
+		{"keepalive_tasks", "day_of_month", "INTEGER NOT NULL DEFAULT 1"},
+		{"keepalive_runs", "final_url", "TEXT NOT NULL DEFAULT ''"},
+		{"keepalive_runs", "page_title", "TEXT NOT NULL DEFAULT ''"},
+		{"keepalive_runs", "has_screenshot", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, m := range migrations {
+		if err := s.ensureColumn(ctx, m.table, m.col, m.def); err != nil {
+			return fmt.Errorf("迁移表 %s.%s 失败: %w", m.table, m.col, err)
+		}
+	}
 	return nil
+}
+
+func (s *Store) ensureColumn(ctx context.Context, table, column, definition string) error {
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition))
+	return err
 }
 
 // HashPassword 使用 bcrypt 对密码做强哈希。

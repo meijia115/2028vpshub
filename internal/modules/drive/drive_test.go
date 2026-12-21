@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/meijia115/2028vpshub/internal/core/audit"
 	"github.com/meijia115/2028vpshub/internal/core/store"
@@ -302,20 +303,26 @@ func TestTeldriveDataKeyAndUnitTemplate(t *testing.T) {
 		}
 	}
 
-	// rclone-webdav.service 生产模板也包含 HOME、XDG_CACHE_HOME、ConditionPathExists
-	wdUnit, err := RenderWebDAVUnit(DefaultRcloneBin, DefaultRcloneConfig, DefaultWebDAVEnvPath, DefaultWebDAVAddr)
+	// rclone-webdav.service 生产模板包含 After=teldrive.service、HOME、XDG_CACHE_HOME、ConditionPathExists 与 --htpasswd（无 --pass）
+	wdUnit, err := RenderWebDAVUnit(DefaultRcloneBin, DefaultRcloneConfig, DefaultWebDAVEnvPath, DefaultWebDAVHtpasswd, DefaultWebDAVAddr)
 	if err != nil {
 		t.Fatalf("RenderWebDAVUnit failed: %v", err)
 	}
 	for _, want := range []string{
+		"After=network-online.target teldrive.service",
 		"ConditionPathExists=/etc/rclone/rclone.conf",
 		"WorkingDirectory=/var/lib/rclone",
 		`Environment="HOME=/var/lib/rclone"`,
 		`Environment="XDG_CACHE_HOME=/var/lib/rclone/.cache"`,
+		"EnvironmentFile=-/etc/rclone/webdav.env",
+		"--htpasswd /etc/rclone/webdav.htpasswd",
 	} {
 		if !strings.Contains(wdUnit, want) {
 			t.Fatalf("rclone-webdav.service template missing %q:\n%s", want, wdUnit)
 		}
+	}
+	if strings.Contains(wdUnit, "--pass") {
+		t.Fatalf("rclone-webdav.service must NOT expose --pass in ExecStart:\n%s", wdUnit)
 	}
 }
 
@@ -477,6 +484,7 @@ func TestWebDAVBridgeLowMemAndCredIsolation(t *testing.T) {
 	rcConf := filepath.Join(dir, "rclone.conf")
 	_ = os.WriteFile(rcConf, []byte("[teldrive]\ntype = teldrive\napi_key = abc\n"), 0o600)
 	envPath := filepath.Join(dir, "webdav.env")
+	htpasswdPath := filepath.Join(dir, "webdav.htpasswd")
 	unitPath := filepath.Join(dir, "rclone-webdav.service")
 
 	mgr := NewManager(st, audit.New(st), nil, nil)
@@ -484,6 +492,7 @@ func TestWebDAVBridgeLowMemAndCredIsolation(t *testing.T) {
 	mgr.RcloneConfigPath = rcConf
 	mgr.RcloneHomeDir = filepath.Join(dir, "var-lib-rclone")
 	mgr.WebDAVEnvPath = envPath
+	mgr.WebDAVHtpasswdPath = htpasswdPath
 	mgr.WebDAVUnitPath = unitPath
 	mgr.ReloadUnitFn = func(ctx context.Context, unit, action string) error { return nil }
 	mgr.SysRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -509,16 +518,31 @@ func TestWebDAVBridgeLowMemAndCredIsolation(t *testing.T) {
 		t.Fatalf("expected 0600 on webdav.env, got err=%v perm=%v", err, info.Mode().Perm())
 	}
 	envBytes, _ := os.ReadFile(envPath)
-	if !strings.Contains(string(envBytes), "WEBDAV_USER=openlist_dav") || !strings.Contains(string(envBytes), "WEBDAV_PASS="+pw) {
+	if !strings.Contains(string(envBytes), "RCLONE_USER=openlist_dav") || !strings.Contains(string(envBytes), "RCLONE_PASS="+pw) {
 		t.Fatalf("unexpected webdav.env:\n%s", string(envBytes))
+	}
+
+	htInfo, err := os.Stat(htpasswdPath)
+	if err != nil || htInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 on webdav.htpasswd, got err=%v perm=%v", err, htInfo.Mode().Perm())
+	}
+	htBytes, _ := os.ReadFile(htpasswdPath)
+	htUser, htHash, ok := strings.Cut(strings.TrimSpace(string(htBytes)), ":")
+	if !ok || htUser != "openlist_dav" || !strings.HasPrefix(htHash, "$2a$") {
+		t.Fatalf("unexpected webdav.htpasswd:\n%s", string(htBytes))
+	}
+	if strings.Contains(string(htBytes), pw) {
+		t.Fatal("plaintext password must NOT appear in htpasswd file")
 	}
 
 	unitBytes, _ := os.ReadFile(unitPath)
 	unitStr := string(unitBytes)
-	if strings.Contains(unitStr, pw) {
-		t.Fatal("password must NOT be embedded directly in systemd unit file")
+	if strings.Contains(unitStr, pw) || strings.Contains(unitStr, "--pass") {
+		t.Fatalf("password or --pass must NOT appear in systemd unit file:\n%s", unitStr)
 	}
-	if !strings.Contains(unitStr, "EnvironmentFile="+envPath) ||
+	if !strings.Contains(unitStr, "After=network-online.target teldrive.service") ||
+		!strings.Contains(unitStr, "EnvironmentFile=-"+envPath) ||
+		!strings.Contains(unitStr, "--htpasswd "+htpasswdPath) ||
 		!strings.Contains(unitStr, "--buffer-size 16M") ||
 		strings.Contains(unitStr, "--vfs-cache-mode full") ||
 		!strings.Contains(unitStr, "OOMScoreAdjust=-200") ||
@@ -661,7 +685,7 @@ func TestOpenListBindDomainAndMountWebDAVAPI(t *testing.T) {
 			}
 			content := []map[string]any{}
 			if existing {
-				content = append(content, map[string]any{"id": 7, "mount_path": "/Teldrive", "driver": "WebDAV"})
+				content = append(content, map[string]any{"id": 7, "mount_path": "/Teldrive", "driver": "WebDav"})
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"content": content}})
 		case "/api/admin/storage/create":
@@ -714,7 +738,7 @@ func TestOpenListBindDomainAndMountWebDAVAPI(t *testing.T) {
 	if err != nil || res.Action != "created" || !res.WebProxy || res.WebDAVPolicy != "native_proxy" {
 		t.Fatalf("unexpected mount result: res=%+v err=%v", res, err)
 	}
-	if gotCreate["web_proxy"] != true || gotCreate["webdav_policy"] != "native_proxy" || gotCreate["driver"] != "WebDAV" {
+	if gotCreate["web_proxy"] != true || gotCreate["webdav_policy"] != "native_proxy" || gotCreate["driver"] != "WebDav" {
 		t.Fatalf("unexpected create payload: %v", gotCreate)
 	}
 	addStr, ok := gotCreate["addition"].(string)
@@ -724,6 +748,9 @@ func TestOpenListBindDomainAndMountWebDAVAPI(t *testing.T) {
 	var addMap map[string]any
 	if err := json.Unmarshal([]byte(addStr), &addMap); err != nil {
 		t.Fatalf("addition invalid json: %v", err)
+	}
+	if len(addMap) != 6 {
+		t.Fatalf("expected exactly 6 standard WebDav addition fields, got %d: %v", len(addMap), addMap)
 	}
 	if addMap["vendor"] != "other" || addMap["address"] != "http://127.0.0.1:5245" || addMap["root_folder_path"] != "/" {
 		t.Fatalf("unexpected addition map: %v", addMap)
@@ -955,5 +982,57 @@ func TestAria2UpdateTrackersNoSilentSwitchAndRollback(t *testing.T) {
 	afterRollback, _ := os.ReadFile(arConf)
 	if string(afterRollback) != string(afterGood) {
 		t.Fatal("aria2.conf was not rolled back cleanly")
+	}
+}
+
+func TestOpenListMountFailsOnListErrorAndTeldriveHealthCheck(t *testing.T) {
+	// 1. list 接口报错时 MountOpenListWebDAV 不得静默吞错
+	listErrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"token": "tok"}})
+		case "/api/admin/storage/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 500, "message": "boom"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer listErrSrv.Close()
+
+	mgr := NewManager(newTestStore(t), nil, nil, nil)
+	mgr.OpenListAPIURL = listErrSrv.URL
+	if _, err := mgr.MountOpenListWebDAV(context.Background(), MountWebDAVRequest{
+		AdminUsername: "oladmin", AdminPassword: "pw", MountPath: "/Teldrive",
+	}); err == nil {
+		t.Fatal("expected error when storage list API fails")
+	}
+
+	// 2. probeHTTPHealth：/healthz 200 通过；500/502 判不健康；/healthz 404 回退 / 200 通过
+	var hzCode, rootCode atomic.Int32
+	hzCode.Store(200)
+	rootCode.Store(200)
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(int(hzCode.Load()))
+			return
+		}
+		w.WriteHeader(int(rootCode.Load()))
+	}))
+	defer hs.Close()
+	addr := strings.TrimPrefix(hs.URL, "http://")
+	mgr.HealthTimeout = 600 * time.Millisecond
+
+	if ok, msg := mgr.probeHTTPHealth(context.Background(), addr); !ok || !strings.Contains(msg, "/healthz") {
+		t.Fatalf("expected /healthz 200 healthy, got ok=%v msg=%s", ok, msg)
+	}
+	hzCode.Store(500)
+	rootCode.Store(502)
+	if ok, msg := mgr.probeHTTPHealth(context.Background(), addr); ok {
+		t.Fatalf("expected 500/502 unhealthy, got ok=true msg=%s", msg)
+	}
+	hzCode.Store(404)
+	rootCode.Store(200)
+	if ok, _ := mgr.probeHTTPHealth(context.Background(), addr); !ok {
+		t.Fatal("expected fallback / 200 healthy when /healthz is 404")
 	}
 }

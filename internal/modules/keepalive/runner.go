@@ -42,11 +42,13 @@ type RunOutcome struct {
 	ReusedSession bool
 	Summary       string
 	Logs          []string
+	FinalURL      string
+	PageTitle     string
 	ScreenshotPNG []byte
 	Err           error
 }
 
-// ExecuteKeepaliveRun 执行完整保活流程：优先复用有效登录态 → 仅在过期时登录 → 失败抓 PNG 截图。
+// ExecuteKeepaliveRun 执行完整保活流程：优先复用有效登录态 → 仅在过期时登录 → 结束时统一采集落地页 URL、标题与最近 1 张凭证截图。
 func ExecuteKeepaliveRun(ctx context.Context, in RunInput) RunOutcome {
 	var logs []string
 	logf := func(format string, args ...any) {
@@ -55,16 +57,31 @@ func ExecuteKeepaliveRun(ctx context.Context, in RunInput) RunOutcome {
 	}
 
 	out := RunOutcome{}
+	captureEvidence := func(label string) {
+		ectx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if in.Driver == nil {
+			return
+		}
+		if curURL, uerr := in.Driver.EvalString(ectx, "location.href"); uerr == nil {
+			out.FinalURL = strings.TrimSpace(curURL)
+		}
+		if title, terr := in.Driver.EvalString(ectx, "document.title"); terr == nil {
+			out.PageTitle = strings.TrimSpace(title)
+		}
+		if out.FinalURL != "" || out.PageTitle != "" {
+			logf("落地页：%s | 标题：%s", out.FinalURL, out.PageTitle)
+		}
+		if png, serr := in.Driver.CaptureScreenshot(ectx); serr == nil && len(png) > 0 {
+			out.ScreenshotPNG = png
+			logf("已截取%s截图（%d 字节）", label, len(png))
+		} else if serr != nil {
+			logf("%s截图采集失败（忽略）：%v", label, serr)
+		}
+	}
 	fail := func(err error, msg string) RunOutcome {
 		logf("FAIL: %s (%v)", msg, err)
-		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if png, serr := in.Driver.CaptureScreenshot(sctx); serr == nil && len(png) > 0 {
-			out.ScreenshotPNG = png
-			logf("已截取失败页面截图（%d 字节）", len(png))
-		} else if serr != nil {
-			logf("失败截图采集失败（忽略继续告警）：%v", serr)
-		}
-		cancel()
+		captureEvidence("失败页面")
 		out.OK = false
 		out.Summary = msg
 		out.Err = err
@@ -106,6 +123,7 @@ func ExecuteKeepaliveRun(ctx context.Context, in RunInput) RunOutcome {
 				}
 				out.OK = true
 				out.Summary = "已复用有效登录态完成轻度浏览保活"
+				captureEvidence("凭证")
 				out.Logs = logs
 				return out
 			}
@@ -131,6 +149,7 @@ func ExecuteKeepaliveRun(ctx context.Context, in RunInput) RunOutcome {
 
 	out.OK = true
 	out.Summary = "保活步骤执行完成，站点状态正常"
+	captureEvidence("凭证")
 	out.Logs = logs
 	return out
 }
@@ -220,7 +239,7 @@ func execStep(ctx context.Context, in RunInput, s Step, logf func(string, ...any
 		return nil
 
 	case "assert":
-		logf("步骤 assert: selector=%q url=%q text=%q not_text=%q", s.Selector, s.URLContains, s.TextContains, s.NotText)
+		logf("步骤 assert: selector=%q url=%q not_url=%q text=%q not_text=%q", s.Selector, s.URLContains, s.NotURLContains, s.TextContains, s.NotText)
 		return evalAssert(ctx, in.Driver, s)
 
 	case "scroll":
@@ -425,6 +444,15 @@ func evalAssert(ctx context.Context, drv BrowserDriver, s Step) error {
 		}
 		if !strings.Contains(strings.ToLower(cur), strings.ToLower(u)) {
 			return fmt.Errorf("当前 URL %q 未包含 %q", cur, u)
+		}
+	}
+	if nu := strings.TrimSpace(s.NotURLContains); nu != "" {
+		cur, err := drv.EvalString(ctx, "location.href")
+		if err != nil {
+			return err
+		}
+		if strings.Contains(strings.ToLower(cur), strings.ToLower(nu)) {
+			return fmt.Errorf("当前 URL %q 仍包含禁止片段 %q", cur, nu)
 		}
 	}
 	if tc := strings.TrimSpace(s.TextContains); tc != "" {

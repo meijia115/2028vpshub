@@ -926,7 +926,7 @@ export function renderDrivePage(container, { navigate } = {}) {
         <div class="grid-2">
           <div class="field">
             <label for="ol-mount-driver">驱动类型（<span class="mono">driver</span>）</label>
-            <input type="text" id="ol-mount-driver" class="mono" value="WebDAV" readonly>
+            <input type="text" id="ol-mount-driver" class="mono" value="WebDav" readonly>
           </div>
           <div class="field">
             <label for="ol-mount-path">挂载路径（<span class="mono">mount_path</span>）</label>
@@ -1076,7 +1076,7 @@ export function renderDrivePage(container, { navigate } = {}) {
 
     document.getElementById("ol-copy-all")?.addEventListener("click", () => {
       const lines = [
-        `驱动: WebDAV`,
+        `驱动: WebDav`,
         `挂载路径: ${document.getElementById("ol-mount-path")?.value.trim() || "/Teldrive"}`,
         `Web 代理: ${document.getElementById("ol-mount-web-proxy")?.checked ? "开启 (true)" : "关闭 (false)"}`,
         `WebDAV 策略: ${document.getElementById("ol-mount-policy")?.value || "native_proxy"}`,

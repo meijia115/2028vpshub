@@ -509,11 +509,18 @@ code, .mono { font-family: var(--mono); }
   flex-wrap: wrap;
 }
 
+input:not([type]),
 input[type="text"],
+input[type="email"],
+input[type="url"],
+input[type="time"],
+input[type="tel"],
+input[type="datetime-local"],
 input[type="password"],
 input[type="number"],
 input[type="search"],
 input[type="date"],
+input.input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
 select,
 textarea {
   width: 100%;

@@ -250,10 +250,14 @@ export function renderKeepalivePage(container, { navigate } = {}) {
     else if (t.last_status === "failed") statusBadge = `<span class="badge danger">上次失败</span>`;
     else if (t.last_status === "skipped") statusBadge = `<span class="badge warn">已顺延/跳过</span>`;
 
-    const schedText =
-      t.schedule_mode === "weekly"
-        ? `每周（${(t.schedule_days || []).map((d) => WEEKDAYS.find((w) => w.v === d)?.label || d).join("/")}）${t.window_start}–${t.window_end}`
-        : `每天 ${t.window_start}–${t.window_end} 随机窗口`;
+    let schedText = `每天 ${t.window_start}–${t.window_end} 随机窗口`;
+    if (t.schedule_mode === "weekly") {
+      schedText = `每周（${(t.schedule_days || []).map((d) => WEEKDAYS.find((w) => w.v === d)?.label || d).join("/")}）${t.window_start}–${t.window_end}`;
+    } else if (t.schedule_mode === "interval_days") {
+      schedText = `每 ${t.interval_days || 7} 天 ${t.window_start}–${t.window_end} 随机窗口`;
+    } else if (t.schedule_mode === "monthly") {
+      schedText = `每月 ${t.day_of_month || 1} 日 ${t.window_start}–${t.window_end} 随机窗口`;
+    }
 
     const idInfo = t.profile?.identity || {};
     const profileText = idInfo.width
@@ -306,6 +310,8 @@ export function renderKeepalivePage(container, { navigate } = {}) {
         enabled: !task.enabled,
         schedule_mode: task.schedule_mode,
         schedule_days: task.schedule_days || [],
+        interval_days: task.interval_days || 0,
+        day_of_month: task.day_of_month || 1,
         window_start: task.window_start,
         window_end: task.window_end,
         username: task.username || "",
@@ -435,23 +441,43 @@ export function renderKeepalivePage(container, { navigate } = {}) {
     try {
       const res = await apiGet(`/api/keepalive/tasks/${encodeURIComponent(task.id)}/runs`);
       const runs = res.runs || [];
+      const screenshotBlock = task.has_screenshot
+        ? `<div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:10px;background:var(--bg-inset)">
+             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+               <strong style="font-size:13px">最近一次运行凭证截图</strong>
+               <a class="btn btn-sm" href="/api/keepalive/tasks/${encodeURIComponent(task.id)}/screenshot?t=${Date.now()}" target="_blank" rel="noopener noreferrer">新窗口打开原图 ↗</a>
+             </div>
+             <img src="/api/keepalive/tasks/${encodeURIComponent(task.id)}/screenshot?t=${Date.now()}" alt="最近一次运行截图" style="display:block;width:100%;max-height:280px;object-fit:contain;border:1px solid var(--border);border-radius:6px;background:#000" />
+           </div>`
+        : "";
       const bodyHTML =
-        runs.length === 0
+        screenshotBlock +
+        (runs.length === 0
           ? `<p class="td-muted">暂无运行记录。</p>`
-          : `<div style="display:grid;gap:10px;max-height:60vh;overflow:auto">
+          : `<div style="display:grid;gap:10px;max-height:54vh;overflow:auto">
                ${runs
                  .map((r) => {
                    const bCls = r.status === "ok" ? "ok" : r.status === "failed" ? "danger" : "warn";
+                   const evidenceHTML =
+                     r.final_url || r.page_title
+                       ? `<div class="td-muted" style="font-size:12px;margin-bottom:4px;word-break:break-all">
+                            ${r.final_url ? `落地页：<span class="mono">${esc(r.final_url)}</span>` : ""}
+                            ${r.final_url && r.page_title ? ` · ` : ""}
+                            ${r.page_title ? `标题：${esc(r.page_title)}` : ""}
+                          </div>`
+                       : "";
                    return `
                      <div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px">
                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px">
                          <span class="badge ${bCls}">${esc(r.status)}</span>
                          <span class="badge">${r.trigger_mode === "manual" ? "手动" : "定时"}</span>
                          ${r.reused_session ? `<span class="badge accent">复用登录态</span>` : ""}
+                         ${r.has_screenshot ? `<span class="badge ok">已存截图</span>` : ""}
                          ${r.alert_sent ? `<span class="badge danger">已发告警邮件</span>` : ""}
                          <span class="td-muted mono" style="font-size:12px">${esc(formatTime(r.started_at))} · ${esc(String(r.duration_ms || 0))}ms</span>
                        </div>
                        <div style="font-size:13px;margin-bottom:4px">${esc(r.summary || "")}</div>
+                       ${evidenceHTML}
                        <div class="td-muted" style="font-size:12px;margin-bottom:6px">释放缓存：${esc(formatBytes(r.cache_freed_bytes || 0))}</div>
                        ${
                          r.logs_text
@@ -461,7 +487,7 @@ export function renderKeepalivePage(container, { navigate } = {}) {
                      </div>`;
                  })
                  .join("")}
-             </div>`;
+             </div>`);
       openModal({
         title: `运行日志：${task.name}`,
         bodyHTML,
@@ -530,6 +556,8 @@ export function renderKeepalivePage(container, { navigate } = {}) {
             <select id="ka-f-mode" class="input">
               <option value="daily" ${initMode === "daily" ? "selected" : ""}>每天（在时间窗口内随机执行）</option>
               <option value="weekly" ${initMode === "weekly" ? "selected" : ""}>按周（勾选指定星期）</option>
+              <option value="interval_days" ${initMode === "interval_days" ? "selected" : ""}>按间隔天数（每 N 天执行，1–90）</option>
+              <option value="monthly" ${initMode === "monthly" ? "selected" : ""}>每月（指定日期 1–28 日）</option>
             </select>
           </div>
           <div class="field">
@@ -551,6 +579,26 @@ export function renderKeepalivePage(container, { navigate } = {}) {
                    <input type="checkbox" class="ka-f-day" value="${w.v}" ${initDays.has(w.v) ? "checked" : ""} />${w.label}
                  </label>`
             ).join("")}
+          </div>
+        </div>
+
+        <div id="ka-f-interval-wrap" class="${initMode === "interval_days" ? "" : "hidden"}">
+          <div class="field">
+            <label>间隔天数（每 N 天执行一次，1–90）</label>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <input id="ka-f-interval" type="number" min="1" max="90" class="input mono" style="max-width:120px" value="${esc(String(existing?.interval_days || 7))}" />
+              <button type="button" class="btn btn-sm" data-ka-preset-days="3">每 3 天</button>
+              <button type="button" class="btn btn-sm" data-ka-preset-days="7">每 7 天</button>
+              <button type="button" class="btn btn-sm" data-ka-preset-days="15">每 15 天</button>
+              <button type="button" class="btn btn-sm" data-ka-preset-days="30">每 30 天</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="ka-f-monthly-wrap" class="${initMode === "monthly" ? "" : "hidden"}">
+          <div class="field">
+            <label>每月执行日期（1–28 日，避免大小月跳过）</label>
+            <input id="ka-f-dom" type="number" min="1" max="28" class="input mono" style="max-width:120px" value="${esc(String(existing?.day_of_month || 1))}" />
           </div>
         </div>
 
@@ -587,6 +635,8 @@ export function renderKeepalivePage(container, { navigate } = {}) {
               enabled: Boolean(document.getElementById("ka-f-enabled")?.checked),
               schedule_mode: document.getElementById("ka-f-mode")?.value || "daily",
               schedule_days: Array.from(document.querySelectorAll(".ka-f-day:checked")).map((el) => Number(el.value)),
+              interval_days: Number(document.getElementById("ka-f-interval")?.value) || 0,
+              day_of_month: Number(document.getElementById("ka-f-dom")?.value) || 1,
               window_start: document.getElementById("ka-f-wstart")?.value || "08:00",
               window_end: document.getElementById("ka-f-wend")?.value || "22:00",
               username: document.getElementById("ka-f-user")?.value?.trim() || "",
@@ -617,15 +667,28 @@ export function renderKeepalivePage(container, { navigate } = {}) {
     const tplDesc = document.getElementById("ka-f-tpl-desc");
     const modeSel = document.getElementById("ka-f-mode");
     const daysWrap = document.getElementById("ka-f-days-wrap");
+    const intervalWrap = document.getElementById("ka-f-interval-wrap");
+    const monthlyWrap = document.getElementById("ka-f-monthly-wrap");
 
     const syncTplDesc = () => {
       const tpl = tpls.find((x) => x.id === tplSel?.value);
       if (tplDesc) tplDesc.textContent = tpl?.description || "";
     };
+    const syncModeWraps = () => {
+      const m = modeSel?.value || "daily";
+      daysWrap?.classList.toggle("hidden", m !== "weekly");
+      intervalWrap?.classList.toggle("hidden", m !== "interval_days");
+      monthlyWrap?.classList.toggle("hidden", m !== "monthly");
+    };
     syncTplDesc();
+    syncModeWraps();
     tplSel?.addEventListener("change", syncTplDesc);
-    modeSel?.addEventListener("change", () => {
-      daysWrap?.classList.toggle("hidden", modeSel.value !== "weekly");
+    modeSel?.addEventListener("change", syncModeWraps);
+    intervalWrap?.querySelectorAll("[data-ka-preset-days]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const inp = document.getElementById("ka-f-interval");
+        if (inp) inp.value = btn.dataset.kaPresetDays || "7";
+      });
     });
 
     function collectSteps() {
@@ -637,6 +700,7 @@ export function renderKeepalivePage(container, { navigate } = {}) {
         if (s.captcha_type) clean.captcha_type = s.captcha_type;
         if (s.target_input) clean.target_input = s.target_input.trim();
         if (s.url_contains) clean.url_contains = s.url_contains.trim();
+        if (s.not_url_contains) clean.not_url_contains = s.not_url_contains.trim();
         if (s.text_contains) clean.text_contains = s.text_contains.trim();
         if (s.not_text) clean.not_text = s.not_text.trim();
         if (s.seconds) clean.seconds = Number(s.seconds) || 0;
@@ -684,7 +748,7 @@ export function renderKeepalivePage(container, { navigate } = {}) {
                      ${s.captcha_type === "image" ? `<input class="input mono" data-sf="selector" placeholder="验证码图片选择器" value="${esc(s.selector || "")}" /><input class="input mono" data-sf="target_input" placeholder="结果输入框选择器" value="${esc(s.target_input || "")}" />` : ""}`
                   : ""
               }
-              ${["wait", "assert"].includes(s.action) ? `<input class="input mono" data-sf="url_contains" placeholder="URL 包含（可选）" value="${esc(s.url_contains || "")}" /><input class="input" data-sf="text_contains" placeholder="包含文本（可选）" value="${esc(s.text_contains || "")}" />` : ""}
+              ${["wait", "assert"].includes(s.action) ? `<input class="input mono" data-sf="url_contains" placeholder="URL 包含（可选）" value="${esc(s.url_contains || "")}" /><input class="input mono" data-sf="not_url_contains" placeholder="URL 不得包含（如 /login）" value="${esc(s.not_url_contains || "")}" /><input class="input" data-sf="text_contains" placeholder="包含文本（可选）" value="${esc(s.text_contains || "")}" />` : ""}
               ${s.action === "assert" ? `<input class="input" data-sf="not_text" placeholder="不含文本（可选）" value="${esc(s.not_text || "")}" />` : ""}
               ${s.action === "sleep" ? `<input type="number" min="1" max="60" class="input mono" data-sf="seconds" placeholder="停留秒数" value="${esc(String(s.seconds || 3))}" />` : ""}
               ${s.action === "wait" ? `<input type="number" min="1" max="90" class="input mono" data-sf="timeout_sec" placeholder="超时秒数" value="${esc(String(s.timeout_sec || 15))}" />` : ""}

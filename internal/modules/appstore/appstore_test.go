@@ -713,10 +713,13 @@ func TestDriveSystemdUnitsHaveHomeAndCondition(t *testing.T) {
 			unitFile: "rclone-webdav.service",
 			wantDir:  "/var/lib/rclone/.cache",
 			contains: []string{
+				"After=network-online.target teldrive.service",
 				"ConditionPathExists=/etc/rclone/rclone.conf",
 				"WorkingDirectory=/var/lib/rclone",
 				`Environment="HOME=/var/lib/rclone"`,
 				`Environment="XDG_CACHE_HOME=/var/lib/rclone/.cache"`,
+				"EnvironmentFile=-/etc/rclone/webdav.env",
+				"--htpasswd /etc/rclone/webdav.htpasswd",
 			},
 		},
 		{
@@ -724,6 +727,7 @@ func TestDriveSystemdUnitsHaveHomeAndCondition(t *testing.T) {
 			unitFile: "openlist.service",
 			wantDir:  "/opt/openlist/data",
 			contains: []string{
+				"After=network-online.target rclone-webdav.service",
 				"WorkingDirectory=/opt/openlist",
 				`Environment="HOME=/opt/openlist"`,
 			},
@@ -761,5 +765,88 @@ func TestDriveSystemdUnitsHaveHomeAndCondition(t *testing.T) {
 				t.Errorf("%s missing %q:\n%s", tc.unitFile, want, content)
 			}
 		}
+		if tc.appID == "rclone" && strings.Contains(content, "--pass") {
+			t.Errorf("rclone-webdav.service must not pass --pass on command line:\n%s", content)
+		}
+	}
+}
+
+func TestPostgreSQLUninstallAndVersionDetection(t *testing.T) {
+	// 1. 版本正则验证：正确提取两段式 16.16，不误抓 0.24.04.1
+	sample := "psql (PostgreSQL) 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)"
+	pm := pgVersionRe.FindStringSubmatch(sample)
+	if len(pm) != 2 || pm[1] != "16.16" {
+		t.Fatalf("expected pg version 16.16, got %v", pm)
+	}
+	if got := versionTokenRe.FindString("PostgreSQL 16.16"); got != "16.16" {
+		t.Fatalf("expected two-segment version 16.16, got %q", got)
+	}
+
+	// 2. 卸载验证：即使元包已删，仍探测并 purge 版本包 + autoremove，且残留时报错、清完后 Installed=false
+	st, aud := newTestStoreAndAudit(t)
+	svc := NewService(st, aud, nil)
+	svc.RootDir = t.TempDir()
+	// 模拟残留 /usr/bin/psql 软链文件
+	psqlPath := svc.targetPath("/usr/bin/psql")
+	if err := os.MkdirAll(filepath.Dir(psqlPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(psqlPath, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var cmds []string
+	stillInstalled := true
+	svc.SysRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		line := name + " " + strings.Join(args, " ")
+		cmds = append(cmds, line)
+		if name == "dpkg-query" {
+			if stillInstalled {
+				return []byte("postgresql-16\tinstalled\npostgresql-client-16\tinstalled\npostgresql-common\tinstalled\n"), nil
+			}
+			return []byte("dpkg-query: no packages found matching postgresql\n"), errors.New("exit 1")
+		}
+		if name == "env" && strings.Contains(line, "apt-get purge") {
+			if !strings.Contains(line, "postgresql-16") || !strings.Contains(line, "postgresql-client-16") {
+				t.Errorf("expected versioned postgresql packages in purge command, got: %s", line)
+			}
+			stillInstalled = false
+			return []byte("ok"), nil
+		}
+		return []byte(""), nil
+	}
+
+	if err := svc.UninstallApp(context.Background(), "postgresql", false, "admin", "127.0.0.1"); err != nil {
+		t.Fatalf("expected clean uninstall, got %v", err)
+	}
+	sawAutoremove := false
+	for _, c := range cmds {
+		if strings.Contains(c, "apt-get autoremove --purge -y") {
+			sawAutoremove = true
+		}
+	}
+	if !sawAutoremove {
+		t.Fatalf("expected apt-get autoremove --purge -y to be executed, cmds=%v", cmds)
+	}
+
+	// 即使 /usr/bin/psql 残留，dpkg-query 无已安装包时 inspectApp 应判 Installed=false
+	pgSpec, _ := LookupApp("postgresql")
+	view := svc.inspectApp(context.Background(), pgSpec, HostFacts{})
+	if view.Installed {
+		t.Fatalf("expected Installed=false when dpkg-query reports no postgresql installed, got %+v", view)
+	}
+
+	// 模拟 purge 后仍残留 postgresql-16 -> 必须返回 UNINSTALL_FAILED 而非误报成功
+	stillInstalled = true
+	svc.SysRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "dpkg-query" {
+			return []byte("postgresql-16\tinstalled\n"), nil
+		}
+		return []byte(""), nil
+	}
+	err := svc.UninstallApp(context.Background(), "postgresql", false, "admin", "127.0.0.1")
+	var appErr *AppError
+	if !errors.As(err, &appErr) || appErr.Code != "UNINSTALL_FAILED" {
+		t.Fatalf("expected UNINSTALL_FAILED when package remains installed, got %v", err)
 	}
 }

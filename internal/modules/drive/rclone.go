@@ -17,6 +17,7 @@ import (
 	"github.com/meijia115/2028vpshub/internal/core/atomic"
 	"github.com/meijia115/2028vpshub/internal/core/sysops"
 	"github.com/meijia115/2028vpshub/internal/modules/appstore"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
@@ -27,6 +28,7 @@ const (
 	DefaultRcloneConfig   = "/etc/rclone/rclone.conf"
 	DefaultRcloneHomeDir  = "/var/lib/rclone"
 	DefaultWebDAVEnvPath  = "/etc/rclone/webdav.env"
+	DefaultWebDAVHtpasswd = "/etc/rclone/webdav.htpasswd"
 	DefaultWebDAVUnitPath = "/etc/systemd/system/rclone-webdav.service"
 	DefaultWebDAVUnit     = "rclone-webdav.service"
 	DefaultWebDAVAddr     = "127.0.0.1:5245"
@@ -158,6 +160,13 @@ func (m *Manager) webdavEnvPath() string {
 		return m.WebDAVEnvPath
 	}
 	return DefaultWebDAVEnvPath
+}
+
+func (m *Manager) webdavHtpasswdPath() string {
+	if strings.TrimSpace(m.WebDAVHtpasswdPath) != "" {
+		return m.WebDAVHtpasswdPath
+	}
+	return DefaultWebDAVHtpasswd
 }
 
 func (m *Manager) webdavUnitPath() string {
@@ -293,8 +302,8 @@ func (m *Manager) loadWebDAVConfig(ctx context.Context) WebDAVConfig {
 
 func (m *Manager) buildWebDAVView(ctx context.Context, cfg WebDAVConfig) WebDAVView {
 	st := m.queryUnit(ctx, m.webdavUnit())
-	execPreview := fmt.Sprintf("%s serve webdav teldrive: --config %s --addr %s --buffer-size 16M --user %s --pass ******",
-		m.rcloneBin(), m.rcloneConfigPath(), cfg.Addr, cfg.Username)
+	execPreview := fmt.Sprintf("%s serve webdav teldrive: --config %s --addr %s --buffer-size 16M --htpasswd %s",
+		m.rcloneBin(), m.rcloneConfigPath(), cfg.Addr, m.webdavHtpasswdPath())
 	return WebDAVView{
 		Addr:          cfg.Addr,
 		URL:           "http://" + cfg.Addr,
@@ -541,7 +550,7 @@ func ValidateLoopbackAddr(raw string) (string, error) {
 	return net.JoinHostPort(ip.String(), strconv.Itoa(p)), nil
 }
 
-// RenderWebDAVEnv 生成 systemd EnvironmentFile（0600），严格隔离凭据。
+// RenderWebDAVEnv 生成 systemd EnvironmentFile（0600），使用 RCLONE_USER/RCLONE_PASS 严格隔离凭据。
 func RenderWebDAVEnv(username, password string) (string, error) {
 	u := strings.TrimSpace(username)
 	if !webdavUserRe.MatchString(u) {
@@ -554,20 +563,42 @@ func RenderWebDAVEnv(username, password string) (string, error) {
 	if strings.ContainsAny(pw, "\r\n\x00'\"$`\\ ") {
 		return "", errors.New("为避免 systemd EnvironmentFile 解析异常，WebDAV 密码请仅使用字母、数字或简单符号（不含空格、引号、$、\\）")
 	}
-	return fmt.Sprintf("WEBDAV_USER=%s\nWEBDAV_PASS=%s\n", u, pw), nil
+	return fmt.Sprintf("RCLONE_USER=%s\nRCLONE_PASS=%s\n", u, pw), nil
 }
 
-// RenderWebDAVUnit 生成 rclone-webdav.service 内容（强制 OOMScoreAdjust=-200、--buffer-size 16M、禁用 --vfs-cache-mode full，并补齐 HOME / XDG_CACHE_HOME）。
-func RenderWebDAVUnit(rcloneBin, rcloneConf, envPath, addr string, homeDirs ...string) (string, error) {
+// RenderWebDAVHtpasswd 生成供 rclone --htpasswd 使用的 bcrypt 凭据文件内容（0600，避免命令行 --pass 明文暴露）。
+func RenderWebDAVHtpasswd(username, password string) (string, error) {
+	u := strings.TrimSpace(username)
+	if !webdavUserRe.MatchString(u) {
+		return "", errors.New("WebDAV 内部用户名只能包含字母、数字、点、下划线或连字符（3–48 位）")
+	}
+	pw := strings.TrimSpace(password)
+	if len(pw) < 8 || len(pw) > 128 {
+		return "", errors.New("WebDAV 内部密码长度需在 8–128 位之间")
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+	if err != nil {
+		return "", fmt.Errorf("生成 WebDAV htpasswd 哈希失败: %w", err)
+	}
+	return fmt.Sprintf("%s:%s\n", u, string(hash)), nil
+}
+
+// RenderWebDAVUnit 生成 rclone-webdav.service 内容（强制 OOMScoreAdjust=-200、--buffer-size 16M、禁用 --vfs-cache-mode full，
+// 使用 --htpasswd 与 EnvironmentFile=- 避免命令行明文暴露 --pass，并补齐 After=teldrive.service / HOME / XDG_CACHE_HOME）。
+func RenderWebDAVUnit(rcloneBin, rcloneConf, envPath, htpasswdPath, addr string, homeDirs ...string) (string, error) {
 	homeDir := DefaultRcloneHomeDir
 	if len(homeDirs) > 0 && strings.TrimSpace(homeDirs[0]) != "" {
 		homeDir = strings.TrimSpace(homeDirs[0])
 	}
+	if strings.TrimSpace(htpasswdPath) == "" {
+		htpasswdPath = DefaultWebDAVHtpasswd
+	}
 	cacheDir := filepath.Join(homeDir, ".cache")
-	execStart := fmt.Sprintf("%s serve webdav teldrive: --config %s --addr %s --buffer-size 16M --user ${WEBDAV_USER} --pass ${WEBDAV_PASS}",
-		rcloneBin, rcloneConf, addr)
+	execStart := fmt.Sprintf("%s serve webdav teldrive: --config %s --addr %s --buffer-size 16M --htpasswd %s",
+		rcloneBin, rcloneConf, addr, htpasswdPath)
 	return sysops.RenderUnitTemplate(sysops.UnitTemplate{
 		Description:         "Rclone WebDAV Bridge for Teldrive 2.0 (VPS Hub)",
+		After:               []string{"network-online.target", "teldrive.service"},
 		ConditionPathExists: rcloneConf,
 		WorkingDirectory:    homeDir,
 		Environment: []string{
@@ -579,12 +610,12 @@ func RenderWebDAVUnit(rcloneBin, rcloneConf, envPath, addr string, homeDirs ...s
 		Restart:        "on-failure",
 		LimitNOFILE:    65536,
 		ExtraService: []string{
-			"EnvironmentFile=" + envPath,
+			"EnvironmentFile=-" + envPath,
 		},
 	})
 }
 
-// SaveWebDAV 保存透明 WebDAV 桥接配置，写入 webdav.env（0600）与 rclone-webdav.service 并按需启停。
+// SaveWebDAV 保存透明 WebDAV 桥接配置，写入 webdav.env（0600）、webdav.htpasswd（0600）与 rclone-webdav.service 并按需启停。
 func (m *Manager) SaveWebDAV(ctx context.Context, req SaveWebDAVRequest) (WebDAVView, error) {
 	cfg := m.loadWebDAVConfig(ctx)
 	addr, err := ValidateLoopbackAddr(req.Addr)
@@ -608,7 +639,11 @@ func (m *Manager) SaveWebDAV(ctx context.Context, req SaveWebDAVRequest) (WebDAV
 	if err != nil {
 		return WebDAVView{}, err
 	}
-	unitText, err := RenderWebDAVUnit(m.rcloneBin(), m.rcloneConfigPath(), m.webdavEnvPath(), cfg.Addr, homeDir)
+	htpasswdText, err := RenderWebDAVHtpasswd(cfg.Username, cfg.Password)
+	if err != nil {
+		return WebDAVView{}, err
+	}
+	unitText, err := RenderWebDAVUnit(m.rcloneBin(), m.rcloneConfigPath(), m.webdavEnvPath(), m.webdavHtpasswdPath(), cfg.Addr, homeDir)
 	if err != nil {
 		return WebDAVView{}, err
 	}
@@ -619,6 +654,13 @@ func (m *Manager) SaveWebDAV(ctx context.Context, req SaveWebDAVRequest) (WebDAV
 		Perm:    0o600,
 	}); err != nil {
 		return WebDAVView{}, fmt.Errorf("写入 WebDAV 凭据文件失败: %w", err)
+	}
+	if err := atomic.AtomicWriteAndReload(atomic.WriteOptions{
+		Path:    m.webdavHtpasswdPath(),
+		Content: []byte(htpasswdText),
+		Perm:    0o600,
+	}); err != nil {
+		return WebDAVView{}, fmt.Errorf("写入 WebDAV htpasswd 凭据文件失败: %w", err)
 	}
 	if err := atomic.AtomicWriteAndReload(atomic.WriteOptions{
 		Path:    m.webdavUnitPath(),
