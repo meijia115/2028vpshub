@@ -367,12 +367,13 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
         </div>
       </div>
 
-      <details class="adv-box" id="px-adv-details" style="margin-top:16px">
-        <summary>
-          <span class="adv-summary-label">专业化配置模式（dest / SNI / ShortID / 指纹 / spiderX / flow / xver / sniffing / domainStrategy / 后量子）</span>
+      <div class="adv-panel" id="px-adv-details" data-adv-panel style="margin-top:16px">
+        <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false" aria-controls="px-adv-details-body">
+          <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+          <span class="adv-panel-label">专业化配置模式（dest / SNI / ShortID / 指纹 / spiderX / flow / xver / sniffing / domainStrategy / 后量子）</span>
           <span class="badge">进阶</span>
-        </summary>
-        <div class="adv-box-body">
+        </button>
+        <div class="adv-panel-body" id="px-adv-details-body">
           <p class="field-hint" style="margin:0 0 12px">以下共享字段（传输方案、伪装目标、连接地址、指纹、备注）与上方精简表单<strong>双向实时同步</strong>；从上方保存时不会覆盖下方已设置的多用户与专业参数。</p>
           <form id="px-adv-form">
             <div class="form-row">
@@ -559,14 +560,15 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
             </div>
           </form>
         </div>
-      </details>
+      </div>
 
-      <details class="adv-box">
-        <summary>
-          <span class="adv-summary-label">原始 JSON 高级编辑器（保存前强制执行语法 + 安全拦截 + xray run -test）</span>
+      <div class="adv-panel" id="px-raw-details" data-adv-panel>
+        <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false" aria-controls="px-raw-details-body">
+          <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+          <span class="adv-panel-label">原始 JSON 高级编辑器（保存前强制执行语法 + 安全拦截 + xray run -test）</span>
           <span class="badge">高级</span>
-        </summary>
-        <div class="adv-box-body">
+        </button>
+        <div class="adv-panel-body" id="px-raw-details-body">
           <p class="field-hint" style="margin:0 0 8px">可直接编辑完整 <span class="mono">config.json</span>。后端严格拦截已过时的 <span class="mono">splithttp</span> 字段、通配符 <span class="mono">*</span> 以及面板后台域名。</p>
           <textarea id="px-raw-json" class="mono px-raw-editor" rows="16" spellcheck="false">${esc(snap.raw_json || "")}</textarea>
           <div class="btn-row" style="margin-top:10px">
@@ -574,22 +576,54 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
             <button type="button" class="btn btn-sm btn-primary" id="px-raw-save">校验并保存原始 JSON（1.5s 后平滑重启）</button>
           </div>
         </div>
-      </details>
+      </div>
     `;
 
     bindEvents();
   }
 
   function bindEvents() {
+    const setAdvPanelOpen = (panel, shouldOpen) => {
+      if (!panel) return;
+      panel.classList.toggle("is-open", Boolean(shouldOpen));
+      const head = panel.querySelector("[data-adv-toggle]");
+      if (head) head.setAttribute("aria-expanded", String(Boolean(shouldOpen)));
+      const arrow = panel.querySelector(".adv-panel-arrow");
+      if (arrow) arrow.textContent = shouldOpen ? "▾" : "▸";
+    };
+
+    try {
+      container.querySelectorAll("[data-adv-toggle]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const panel = btn.closest("[data-adv-panel]");
+          if (!panel) return;
+          setAdvPanelOpen(panel, !panel.classList.contains("is-open"));
+        });
+      });
+
+      container.querySelector("#px-jump-adv")?.addEventListener("click", () => {
+        const box = container.querySelector("#px-adv-details");
+        if (!box) return;
+        setAdvPanelOpen(box, true);
+        const scrollToBox = () => {
+          try {
+            box.scrollIntoView({ behavior: "smooth", block: "start" });
+          } catch {
+            box.scrollIntoView(true);
+          }
+        };
+        if (typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(scrollToBox);
+        } else {
+          scrollToBox();
+        }
+      });
+    } catch (err) {
+      console.error("绑定 Reality 专业配置折叠面板失败：", err);
+    }
+
     container.querySelector("#px-goto-sites")?.addEventListener("click", () => {
       if (typeof navigate === "function") navigate("sites/list");
-    });
-
-    container.querySelector("#px-jump-adv")?.addEventListener("click", () => {
-      const box = container.querySelector("#px-adv-details");
-      if (!box) return;
-      box.open = true;
-      box.scrollIntoView({ behavior: "smooth", block: "start" });
     });
 
     container.querySelectorAll("[data-copy-link]").forEach((btn) => {

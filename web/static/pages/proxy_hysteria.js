@@ -267,12 +267,13 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
         </div>
       </div>
 
-      <details class="adv-box">
-        <summary>
-          <span class="adv-summary-label">伪装网站、公网连接地址、Salamander 混淆与端口跳跃（进阶可选）</span>
+      <div class="adv-panel" id="hy-extra-details" data-adv-panel>
+        <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false" aria-controls="hy-extra-details-body">
+          <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+          <span class="adv-panel-label">伪装网站、公网连接地址、Salamander 混淆与端口跳跃（进阶可选）</span>
           <span class="badge">${activeHopOn ? "已开跳跃" : activeObfs.type ? "已开混淆" : "默认"}</span>
-        </summary>
-        <div class="adv-box-body">
+        </button>
+        <div class="adv-panel-body" id="hy-extra-details-body">
           <div class="form-2">
             <div class="field">
               <label for="hy-server-addr">公网连接地址 / 域名（用于生成分享链接）</label>
@@ -319,14 +320,15 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
           </div>
           <div class="field-hint" style="margin-top:8px">提示：修改以上选项后，请点击上方「一键保存并应用」或下方「保存专业化配置」使其生效。</div>
         </div>
-      </details>
+      </div>
 
-      <details class="adv-box" id="hy-adv-details">
-        <summary>
-          <span class="adv-summary-label">专业化配置模式（TLS / 多用户 / 伪装 / Brutal 带宽 / QUIC / Gecko / ECH / mimic / ACL / 流量统计 / 嗅探）</span>
+      <div class="adv-panel" id="hy-adv-details" data-adv-panel>
+        <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false" aria-controls="hy-adv-details-body">
+          <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+          <span class="adv-panel-label">专业化配置模式（TLS / 多用户 / 伪装 / Brutal 带宽 / QUIC / Gecko / ECH / mimic / ACL / 流量统计 / 嗅探）</span>
           <span class="badge">进阶</span>
-        </summary>
-        <div class="adv-box-body">
+        </button>
+        <div class="adv-panel-body" id="hy-adv-details-body">
           <p class="field-hint" style="margin:0 0 12px">以下共享字段（监听端口、证书、密码、混淆、伪装 URL、连接地址、备注）与上方精简表单<strong>双向实时同步</strong>；从上方保存时不会覆盖已设置的多用户与专业参数。</p>
           <form id="hy-adv-form" class="form-grid">
             <div class="field">
@@ -590,21 +592,22 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
             </div>
           </form>
         </div>
-      </details>
+      </div>
 
-      <details class="adv-box">
-        <summary>
-          <span class="adv-summary-label">原始 YAML 高级编辑器（保存前严格校验字段与互斥规则）</span>
+      <div class="adv-panel" id="hy-raw-details" data-adv-panel>
+        <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false" aria-controls="hy-raw-details-body">
+          <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+          <span class="adv-panel-label">原始 YAML 高级编辑器（保存前严格校验字段与互斥规则）</span>
           <span class="badge">高级</span>
-        </summary>
-        <div class="adv-box-body">
+        </button>
+        <div class="adv-panel-body" id="hy-raw-details-body">
           <textarea id="hy-raw-yaml" class="input mono px-raw-editor" rows="12" placeholder="listen: :443&#10;...">${esc(snap.raw_yaml || "")}</textarea>
           <div class="btn-row" style="margin-top:10px">
             <button type="button" class="btn btn-sm" id="hy-raw-validate">仅校验 YAML</button>
             <button type="button" class="btn btn-sm btn-primary" id="hy-raw-save">校验并保存 YAML</button>
           </div>
         </div>
-      </details>
+      </div>
     `;
 
     bindEvents();
@@ -630,17 +633,49 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
   }
 
   function bindEvents() {
+    const setAdvPanelOpen = (panel, shouldOpen) => {
+      if (!panel) return;
+      panel.classList.toggle("is-open", Boolean(shouldOpen));
+      const head = panel.querySelector("[data-adv-toggle]");
+      if (head) head.setAttribute("aria-expanded", String(Boolean(shouldOpen)));
+      const arrow = panel.querySelector(".adv-panel-arrow");
+      if (arrow) arrow.textContent = shouldOpen ? "▾" : "▸";
+    };
+
+    try {
+      container.querySelectorAll("[data-adv-toggle]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const panel = btn.closest("[data-adv-panel]");
+          if (!panel) return;
+          setAdvPanelOpen(panel, !panel.classList.contains("is-open"));
+        });
+      });
+
+      container.querySelector("#hy-jump-adv")?.addEventListener("click", () => {
+        const box = container.querySelector("#hy-adv-details");
+        if (!box) return;
+        setAdvPanelOpen(box, true);
+        const scrollToBox = () => {
+          try {
+            box.scrollIntoView({ behavior: "smooth", block: "start" });
+          } catch {
+            box.scrollIntoView(true);
+          }
+        };
+        if (typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(scrollToBox);
+        } else {
+          scrollToBox();
+        }
+      });
+    } catch (err) {
+      console.error("绑定 Hy2 专业配置折叠面板失败：", err);
+    }
+
     container.querySelector("#hy-gen-pw-inline")?.addEventListener("click", generatePassword);
     container.querySelector("#hy-adv-gen-pw")?.addEventListener("click", generatePassword);
     container.querySelector("#hy-goto-certs")?.addEventListener("click", () => {
       if (typeof navigate === "function") navigate("sites/certs");
-    });
-
-    container.querySelector("#hy-jump-adv")?.addEventListener("click", () => {
-      const box = container.querySelector("#hy-adv-details");
-      if (!box) return;
-      box.open = true;
-      box.scrollIntoView({ behavior: "smooth", block: "start" });
     });
 
     // 双向实时同步共享字段（精简表单 <-> 进阶框 <-> 专业表单）
