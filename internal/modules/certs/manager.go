@@ -168,6 +168,7 @@ type IssueRequest struct {
 	DNSSecrets         map[string]string `json:"dns_secrets"`
 	SaveDNSCredential  bool              `json:"save_dns_credential"`
 	DNSCredentialLabel string            `json:"dns_credential_label"`
+	Force              bool              `json:"force,omitempty"`
 	Actor              string            `json:"-"`
 	ClientIP           string            `json:"-"`
 }
@@ -1059,6 +1060,9 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 			issueArgs = append(issueArgs, "-d", d)
 		}
 		issueArgs = append(issueArgs, "-w", m.webrootDir(), "--keylength", DefaultKeyLength)
+		if req.Force {
+			issueArgs = append(issueArgs, "--force")
+		}
 		logBuf.WriteString(fmt.Sprintf("[步骤 2/3] webroot 模式签发证书（CA：%s）：%s（目录：%s）\n", caServer, strings.Join(issueDomains, ", "), m.webrootDir()))
 	} else {
 		issueArgs = append(issueArgs, "--dns", dnsProvider)
@@ -1066,6 +1070,9 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 			issueArgs = append(issueArgs, "-d", d)
 		}
 		issueArgs = append(issueArgs, "--keylength", DefaultKeyLength)
+		if req.Force {
+			issueArgs = append(issueArgs, "--force")
+		}
 		logBuf.WriteString(fmt.Sprintf("[步骤 2/3] DNS API（%s，CA：%s）模式签发证书：%s\n", dnsProvider, caServer, strings.Join(issueDomains, ", ")))
 	}
 
@@ -1075,23 +1082,27 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 	issueRes := m.runAcme(ctx, execEnv, issueArgs...)
 	logBuf.WriteString(redactSecrets(issueRes.Output, env) + "\n")
 	if issueRes.Err != nil {
-		_, _ = m.Store.UpsertCertificate(ctx, store.CertificateRecord{
-			Domain:          domain,
-			AltDomains:      altDomains,
-			RootDomain:      rootDomain,
-			Method:          method,
-			DNSProvider:     dnsProvider,
-			DNSCredentialID: credID,
-			KeyType:         DefaultKeyLength,
-			CertPath:        certPath,
-			KeyPath:         keyPath,
-			Status:          "error",
-			LastLog:         logBuf.String(),
-		})
-		m.audit(ctx, req.Actor, req.ClientIP, "cert_issue_failed", fmt.Sprintf("签发证书 %s（%s）失败", domain, method))
-		return CertView{}, &IssueError{
-			Message: fmt.Sprintf("证书签发失败：%s", tailString(redactSecrets(issueRes.Output, env), 400)),
-			Log:     redactSecrets(logBuf.String(), env),
+		if isAcmeIssueSkipped(issueRes) {
+			logBuf.WriteString("[步骤 2/3] 检测到本机已存在有效证书，跳过重复签发，直接安装并登记\n")
+		} else {
+			_, _ = m.Store.UpsertCertificate(ctx, store.CertificateRecord{
+				Domain:          domain,
+				AltDomains:      altDomains,
+				RootDomain:      rootDomain,
+				Method:          method,
+				DNSProvider:     dnsProvider,
+				DNSCredentialID: credID,
+				KeyType:         DefaultKeyLength,
+				CertPath:        certPath,
+				KeyPath:         keyPath,
+				Status:          "error",
+				LastLog:         logBuf.String(),
+			})
+			m.audit(ctx, req.Actor, req.ClientIP, "cert_issue_failed", fmt.Sprintf("签发证书 %s（%s）失败", domain, method))
+			return CertView{}, &IssueError{
+				Message: fmt.Sprintf("证书签发失败：%s", tailString(redactSecrets(issueRes.Output, env), 400)),
+				Log:     redactSecrets(logBuf.String(), env),
+			}
 		}
 	}
 
@@ -1412,6 +1423,22 @@ func redactSecrets(text string, env []string) string {
 	out = privateKeyJSONRe.ReplaceAllString(out, `"private_key":"[已脱敏]"`)
 	out = eabArgRe.ReplaceAllString(out, `${1}[已脱敏]`)
 	return out
+}
+
+// isAcmeIssueSkipped 判断 acme.sh --issue 是否因“本机已存在有效且无需续签的证书”而跳过（退出码 2 或标准 Skipping 输出）。
+func isAcmeIssueSkipped(res CmdResult) bool {
+	if res.Err == nil {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if errors.As(res.Err, &exitErr) && exitErr.ExitCode() == 2 {
+		return true
+	}
+	out := res.Output
+	if strings.Contains(out, "Skipping.") && (strings.Contains(out, "Domains not changed") || strings.Contains(out, "Next renewal time is:")) {
+		return true
+	}
+	return false
 }
 
 func tailString(s string, max int) string {

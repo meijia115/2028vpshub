@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -646,4 +647,166 @@ func TestGooglePublicCAAccountRegisterIssueAndRedaction(t *testing.T) {
 	if strings.Contains(regLog, secretKID) || strings.Contains(regLog, secretHMAC) || strings.Contains(regErr.Error(), secretHMAC) {
 		t.Fatalf("EAB secret leaked in failure output: err=%v log=%s", regErr, regLog)
 	}
+}
+
+func TestIssueSkippedExistingCertProceedsToInstall(t *testing.T) {
+	t.Run("SkippingOutputProceedsToInstallAndRegisters", func(t *testing.T) {
+		mgr, st, runner, _ := newTestCertEnv(t, true)
+		now := mgr.Now()
+		certPEM, keyPEM := generateTestCertPEM(t, "panel.example.com", []string{"panel.example.com"}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+
+		var sawIssueNoForce, sawInstall bool
+		runner.onCall = func(c recordedCall) CmdResult {
+			args := stripHomeArgs(c.args)
+			joined := strings.Join(args, " ")
+			if len(args) > 0 && args[0] == "--issue" {
+				sawIssueNoForce = !strings.Contains(joined, "--force")
+				return CmdResult{
+					Output: "[Mon Dec 21 12:21:59 UTC 2026] Domains not changed.\n[Mon Dec 21 12:21:59 UTC 2026] Skipping. Next renewal time is: 2027-02-21T13:45:50Z\n[Mon Dec 21 12:21:59 UTC 2026] Add '--force' to force renewal.\n",
+					Err:    os.ErrInvalid,
+				}
+			}
+			if len(args) > 0 && args[0] == "--install-cert" {
+				sawInstall = true
+				for i := 0; i < len(args)-1; i++ {
+					if args[i] == "--fullchain-file" {
+						_ = os.WriteFile(args[i+1], certPEM, 0o644)
+					}
+					if args[i] == "--key-file" {
+						_ = os.WriteFile(args[i+1], keyPEM, 0o600)
+					}
+				}
+				return CmdResult{Output: "installed"}
+			}
+			return CmdResult{Output: "v3.1.8"}
+		}
+
+		// 先模拟 Google CA 已绑定
+		_ = st.SetSetting(context.Background(), settingGoogleCARegistered, "true")
+		_ = st.SetSetting(context.Background(), settingGoogleCAEmail, "admin@example.com")
+
+		view, err := mgr.Issue(context.Background(), IssueRequest{
+			Domain:   "panel.example.com",
+			Method:   MethodWebroot,
+			CAServer: CAGoogle,
+			Actor:    "admin",
+		})
+		if err != nil {
+			t.Fatalf("expected skipped existing cert to succeed via install, got: %v", err)
+		}
+		if !sawIssueNoForce {
+			t.Fatalf("default issue must NOT pass --force")
+		}
+		if !sawInstall {
+			t.Fatalf("expected --install-cert to run after Skipping.")
+		}
+		if view.Status != "valid" || view.CAServer != CAGoogle || view.LastIssuedAt == "" {
+			t.Fatalf("expected valid registered google cert, got: %+v", view)
+		}
+		if !strings.Contains(view.LastLog, "[步骤 2/3] 检测到本机已存在有效证书，跳过重复签发，直接安装并登记") {
+			t.Fatalf("expected clear skip notice in log, got:\n%s", view.LastLog)
+		}
+	})
+
+	t.Run("RealExitCode2ProceedsToInstall", func(t *testing.T) {
+		mgr, _, runner, _ := newTestCertEnv(t, true)
+		now := mgr.Now()
+		certPEM, keyPEM := generateTestCertPEM(t, "dup.example.com", []string{"dup.example.com"}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+
+		// 生成真实的 *exec.ExitError (exit code 2)
+		cmd := exec.Command("/bin/sh", "-c", "exit 2")
+		exitCode2Err := cmd.Run()
+		if exitCode2Err == nil {
+			t.Fatalf("expected exit 2 error")
+		}
+
+		var sawInstall bool
+		runner.onCall = func(c recordedCall) CmdResult {
+			args := stripHomeArgs(c.args)
+			if len(args) > 0 && args[0] == "--issue" {
+				return CmdResult{Output: "skip renew", Err: exitCode2Err}
+			}
+			if len(args) > 0 && args[0] == "--install-cert" {
+				sawInstall = true
+				for i := 0; i < len(args)-1; i++ {
+					if args[i] == "--fullchain-file" {
+						_ = os.WriteFile(args[i+1], certPEM, 0o644)
+					}
+					if args[i] == "--key-file" {
+						_ = os.WriteFile(args[i+1], keyPEM, 0o600)
+					}
+				}
+				return CmdResult{Output: "installed"}
+			}
+			return CmdResult{Output: "v3.1.8"}
+		}
+
+		view, err := mgr.Issue(context.Background(), IssueRequest{
+			Domain: "dup.example.com",
+			Method: MethodWebroot,
+			Actor:  "admin",
+		})
+		if err != nil {
+			t.Fatalf("expected exit code 2 to proceed to install, got: %v", err)
+		}
+		if !sawInstall || view.Status != "valid" {
+			t.Fatalf("expected installed valid cert on exit code 2, sawInstall=%v view=%+v", sawInstall, view)
+		}
+	})
+
+	t.Run("RealFailureStillFails", func(t *testing.T) {
+		mgr, _, runner, _ := newTestCertEnv(t, true)
+		cmd := exec.Command("/bin/sh", "-c", "exit 1")
+		exit1 := cmd.Run()
+		runner.onCall = func(c recordedCall) CmdResult {
+			args := stripHomeArgs(c.args)
+			if len(args) > 0 && args[0] == "--issue" {
+				return CmdResult{Output: "Invalid response from http://bad.example.com/.well-known/acme-challenge/abc: 404", Err: exit1}
+			}
+			return CmdResult{Output: "v3.1.8"}
+		}
+		if _, err := mgr.Issue(context.Background(), IssueRequest{
+			Domain: "bad.example.com",
+			Method: MethodWebroot,
+			Actor:  "admin",
+		}); err == nil {
+			t.Fatalf("expected real exit code 1 failure to return error")
+		}
+	})
+
+	t.Run("ForceFlagOnlyPassedWhenRequested", func(t *testing.T) {
+		mgr, _, runner, _ := newTestCertEnv(t, true)
+		now := mgr.Now()
+		certPEM, keyPEM := generateTestCertPEM(t, "force.example.com", []string{"force.example.com"}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+		var issueArgs string
+		runner.onCall = func(c recordedCall) CmdResult {
+			args := stripHomeArgs(c.args)
+			if len(args) > 0 && args[0] == "--issue" {
+				issueArgs = strings.Join(args, " ")
+				return CmdResult{Output: "issued"}
+			}
+			if len(args) > 0 && args[0] == "--install-cert" {
+				for i := 0; i < len(args)-1; i++ {
+					if args[i] == "--fullchain-file" {
+						_ = os.WriteFile(args[i+1], certPEM, 0o644)
+					}
+					if args[i] == "--key-file" {
+						_ = os.WriteFile(args[i+1], keyPEM, 0o600)
+					}
+				}
+				return CmdResult{Output: "installed"}
+			}
+			return CmdResult{Output: "v3.1.8"}
+		}
+		if _, err := mgr.Issue(context.Background(), IssueRequest{
+			Domain: "force.example.com",
+			Method: MethodWebroot,
+			Force:  true,
+		}); err != nil {
+			t.Fatalf("force issue failed: %v", err)
+		}
+		if !strings.Contains(issueArgs, "--force") {
+			t.Fatalf("expected --force when Force=true, got: %s", issueArgs)
+		}
+	})
 }
