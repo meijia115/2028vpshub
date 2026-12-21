@@ -20,9 +20,17 @@ echo ""
 echo "=== 底座服务状态 ==="
 if command -v systemctl >/dev/null 2>&1; then
   for svc in vpshub xray caddy; do
-    if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1 && systemctl list-unit-files "${svc}.service" | grep -q "^${svc}.service"; then
-      state="$(systemctl is-active "${svc}" 2>/dev/null || true)"
-      enabled="$(systemctl is-enabled "${svc}" 2>/dev/null || true)"
+    load_state=""
+    state=""
+    enabled=""
+    while IFS='=' read -r k v; do
+      case "${k}" in
+        LoadState) load_state="${v}" ;;
+        ActiveState) state="${v}" ;;
+        UnitFileState) enabled="${v}" ;;
+      esac
+    done < <(systemctl show "${svc}.service" -p LoadState -p ActiveState -p UnitFileState 2>/dev/null || true)
+    if [ "${load_state}" = "loaded" ]; then
       printf "  %-8s : %s (开机自启: %s)\n" "${svc}" "${state:-unknown}" "${enabled:-unknown}"
     else
       printf "  %-8s : 未注册 systemd 服务\n" "${svc}"

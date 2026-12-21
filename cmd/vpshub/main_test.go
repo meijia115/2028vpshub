@@ -262,10 +262,31 @@ func TestInfoPublicProbeFallbackAndNoPlaintextLeak(t *testing.T) {
 	if strings.Contains(outText, secretPass) {
 		t.Fatal("info text output leaked plaintext admin password")
 	}
-	for _, want := range []string{"vps_reset_pwd", "bcrypt", "rootadmin", "https://panel.example.com/safe/", "2FA 动态码："} {
+	for _, want := range []string{"vps_reset_pwd", "bcrypt", "rootadmin", "https://panel.example.com/safe/", "2FA 动态码：", "人机验证：未启用"} {
 		if !strings.Contains(outText, want) {
 			t.Fatalf("info text output missing %q:\n%s", want, outText)
 		}
+	}
+	if strings.Contains(outText, "provider= enabled=false") {
+		t.Fatalf("info text output should not print raw empty captcha status:\n%s", outText)
+	}
+
+	// 3. 启用人机验证后应展示 provider
+	st3, err := store.Open(paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st3.SetSetting(ctx, config.SettingCaptchaProvider, config.CaptchaTurnstile)
+	_ = st3.SetSetting(ctx, config.SettingCaptchaEnabled, "true")
+	_ = st3.Close()
+	outCap, err := captureStdout(t, func() error {
+		return run([]string{"info", "--data-dir", dataDir, "--no-ip-probe"})
+	})
+	if err != nil {
+		t.Fatalf("info captcha enabled failed: %v", err)
+	}
+	if !strings.Contains(outCap, "人机验证：已启用（provider=turnstile）") {
+		t.Fatalf("expected enabled captcha display, got:\n%s", outCap)
 	}
 }
 

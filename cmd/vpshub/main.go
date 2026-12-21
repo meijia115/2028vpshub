@@ -695,7 +695,11 @@ func cmdInfo(args []string) error {
 		totpLabel = "已启用"
 	}
 	fmt.Printf("2FA 动态码：%s（剩余应急恢复码：%d）\n", totpLabel, remainCodes)
-	fmt.Printf("人机验证：provider=%s enabled=%v\n", settings.CaptchaProvider, settings.CaptchaEnabled)
+	if !settings.CaptchaEnabled || strings.TrimSpace(settings.CaptchaProvider) == "" {
+		fmt.Println("人机验证：未启用")
+	} else {
+		fmt.Printf("人机验证：已启用（provider=%s）\n", settings.CaptchaProvider)
+	}
 	fmt.Printf("会话空闲退出：%d 分钟 | 防爆破：%d 次失败锁定 %d 分钟\n",
 		settings.SessionIdleMinutes, settings.MaxLoginFailures, settings.LockoutMinutes)
 	return nil
