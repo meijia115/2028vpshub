@@ -1,5 +1,6 @@
 import { apiDelete, apiGet, apiPost, apiPut, apiUpload } from "../api.js";
-import { confirmDialog, copyText, esc, formatBytes, openModal, toast } from "../ui.js";
+import { copyText, esc, formatBytes, openModal, toast } from "../ui.js";
+import { mountCertsSection } from "./certs.js";
 
 function modeBadge(site) {
   if (site.mode === "static") return `<span class="badge">静态站点</span>`;
@@ -44,23 +45,25 @@ function matchCertDomain(domain, certs) {
   return "";
 }
 
-export function renderSitesPage(container, { navigate } = {}) {
+function renderHeaderActions(el, actions) {
+  if (!el) return;
+  el.innerHTML = "";
+  (actions || []).forEach((a) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `btn btn-sm ${a.className || ""}`.trim();
+    btn.textContent = a.label;
+    btn.disabled = Boolean(a.disabled);
+    btn.addEventListener("click", a.onClick);
+    el.appendChild(btn);
+  });
+}
+
+function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions } = {}) {
   let disposed = false;
   let snap = null;
 
   container.innerHTML = `
-    <div class="page-header">
-      <div>
-        <h1>网站管理</h1>
-        <p class="page-desc">统一管理 Caddy v2.11.9（127.0.0.1:8443 原生 Proxy Protocol 透传真实访客 IP）。每次保存前自动执行 caddy validate，失败秒级回滚。</p>
-      </div>
-      <div class="header-actions">
-        <button type="button" class="btn btn-sm" id="site-preview-cf">查看 Caddyfile</button>
-        <button type="button" class="btn btn-sm" id="site-refresh">↻ 刷新</button>
-        <button type="button" class="btn btn-sm btn-primary" id="site-create-btn">+ 新建站点</button>
-      </div>
-    </div>
-
     <div id="site-banners"></div>
     <div id="site-list-root">
       <div class="card"><span class="td-muted">正在加载站点列表与环境状态...</span></div>
@@ -68,9 +71,13 @@ export function renderSitesPage(container, { navigate } = {}) {
     <div id="site-drawer-root"></div>
   `;
 
-  document.getElementById("site-refresh")?.addEventListener("click", () => loadData(true));
-  document.getElementById("site-create-btn")?.addEventListener("click", () => openSiteModal(null));
-  document.getElementById("site-preview-cf")?.addEventListener("click", () => openCaddyfileDrawer());
+  if (typeof onRegisterActions === "function") {
+    onRegisterActions([
+      { label: "查看 Caddyfile", onClick: () => openCaddyfileDrawer() },
+      { label: "↻ 刷新", onClick: () => loadData(true) },
+      { label: "+ 新建站点", className: "btn-primary", onClick: () => openSiteModal(null) },
+    ]);
+  }
 
   async function loadData(showToast = false) {
     try {
@@ -81,7 +88,8 @@ export function renderSitesPage(container, { navigate } = {}) {
       if (showToast) toast("已刷新网站列表", "ok", 2200);
     } catch (err) {
       if (disposed) return;
-      document.getElementById("site-list-root").innerHTML = `<div class="alert danger">加载网站管理失败：${esc(err.message)}</div>`;
+      const root = container.querySelector("#site-list-root");
+      if (root) root.innerHTML = `<div class="alert danger">加载网站管理失败：${esc(err.message)}</div>`;
     }
   }
 
@@ -108,43 +116,29 @@ export function renderSitesPage(container, { navigate } = {}) {
         <div class="alert info m2-banner">
           <div>
             <strong>尚未检测到可用 SSL 证书</strong>
-            <div class="field-hint" style="margin-top:3px">Caddy 全局关闭自动申请证书，新建站点前请先前往「SSL 证书」为域名签发证书（支持泛域名复用）。</div>
+            <div class="field-hint" style="margin-top:3px">Caddy 全局关闭自动申请证书，新建站点前请先前往「2. 证书管理」为域名签发证书（支持泛域名复用）。</div>
           </div>
           <button type="button" class="btn btn-sm btn-primary" id="site-goto-certs">去申请 SSL 证书</button>
         </div>
       `);
     }
-    const bannerEl = document.getElementById("site-banners");
-    bannerEl.innerHTML = banners.join("");
-    bannerEl.querySelector("#site-goto-php")?.addEventListener("click", () => navigate && navigate("appstore"));
-    bannerEl.querySelector("#site-goto-certs")?.addEventListener("click", () => navigate && navigate("certs"));
-
-    const sites = snap.sites || [];
-    const listRoot = document.getElementById("site-list-root");
-    if (!sites.length) {
-      listRoot.innerHTML = `
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h2>站点列表</h2>
-              <p>所有站点统一根目录为 /var/www/&lt;域名&gt;，仅监听本机回环 127.0.0.1:8443。</p>
-            </div>
-          </div>
-          <div class="empty-box">还没有创建任何站点。先确保已有 SSL 证书，然后点击右上角「+ 新建站点」。</div>
-        </div>
-      `;
-      return;
+    const bannerEl = container.querySelector("#site-banners");
+    if (bannerEl) {
+      bannerEl.innerHTML = banners.join("");
+      bannerEl.querySelector("#site-goto-php")?.addEventListener("click", () => navigate && navigate("appstore"));
+      bannerEl.querySelector("#site-goto-certs")?.addEventListener("click", () => {
+        if (typeof onSwitchTab === "function") onSwitchTab("certs");
+      });
     }
 
-    listRoot.innerHTML = `
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>站点列表（${sites.length}）</h2>
-            <p>已启用站点全部通过 Xray 443 回落并还原真实访客 IP；标记为「面板后台」的站点在 M2.3 中将被自动屏蔽，禁止作为伪装自偷目标。</p>
-          </div>
-        </div>
-        <div class="table-wrap">
+    const sites = snap.sites || [];
+    const enabledCount = sites.filter((s) => s.enabled).length;
+    const listRoot = container.querySelector("#site-list-root");
+    if (!listRoot) return;
+
+    const listBody = !sites.length
+      ? `<div class="empty-box">还没有创建任何站点。先确保已有 SSL 证书，然后点击右上角「+ 新建站点」。</div>`
+      : `<div class="table-wrap">
           <table>
             <thead>
               <tr>
@@ -190,9 +184,63 @@ export function renderSitesPage(container, { navigate } = {}) {
                 .join("")}
             </tbody>
           </table>
+        </div>`;
+
+    listRoot.innerHTML = `
+      <div class="grid-2-1">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">站点列表（${sites.length}）</h2>
+              <p class="card-sub">已启用站点通过 Xray 443 回落并还原真实访客 IP；标记为「面板后台」的站点将被自动屏蔽，禁止作为伪装自偷目标。</p>
+            </div>
+          </div>
+          ${listBody}
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Caddy 运行摘要</h2>
+              <p class="card-sub">每次保存前自动执行 caddy validate，失败秒级回滚。</p>
+            </div>
+          </div>
+          <div class="status-list" style="margin-bottom:12px">
+            <div class="status-kv">
+              <span class="k">站点总数 / 已启用</span>
+              <span class="v">${sites.length} / ${enabledCount}</span>
+            </div>
+            <div class="status-kv">
+              <span class="k">可用 SSL 证书</span>
+              <span class="v">${certCount} 张</span>
+            </div>
+            <div class="status-kv">
+              <span class="k">PHP 8.3 FPM</span>
+              <span class="v">${snap.php_installed ? `<span class="badge ok"><i class="dot"></i>已安装</span>` : `<span class="badge">未安装</span>`}</span>
+            </div>
+            <div class="status-kv">
+              <span class="k">回落监听地址</span>
+              <span class="v">127.0.0.1:8443</span>
+            </div>
+          </div>
+          <div class="btn-row" style="margin-bottom:12px">
+            <button type="button" class="btn btn-sm" id="site-side-cf">预览 Caddyfile</button>
+            <button type="button" class="btn btn-sm btn-accent" id="site-side-proxy">去代理配置自偷 →</button>
+          </div>
+          <details class="adv-box is-compact">
+            <summary><span class="adv-summary-label">端口权责与静态目录规则</span></summary>
+            <div class="adv-box-body">
+              <p class="field-hint" style="margin:0 0 8px">• 静态与 PHP 站点根目录统一锁定为 <code class="mono">/var/www/&lt;域名&gt;</code>。</p>
+              <p class="field-hint" style="margin:0 0 8px">• TCP 80 仅归 Caddy（HTTP 308 跳转 HTTPS + ACME 验证目录），TCP 8443 仅监听本机回环并原生解析 Proxy Protocol。</p>
+              <p class="field-hint" style="margin:0 0 8px">• 新建站点绝不强制改写 Xray 443 配置，如需伪装自偷请手动前往「代理与分流」切换。</p>
+            </div>
+          </details>
         </div>
       </div>
     `;
+
+    listRoot.querySelector("#site-side-cf")?.addEventListener("click", () => openCaddyfileDrawer());
+    listRoot.querySelector("#site-side-proxy")?.addEventListener("click", () => navigate && navigate("proxy/reality"));
 
     listRoot.querySelectorAll("[data-site-upload]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -305,10 +353,12 @@ export function renderSitesPage(container, { navigate } = {}) {
   }
 
   function openSiteModal(existing) {
-    const certs = snap.certificates || [];
-    const rewrites = snap.rewrite_templates || [];
-    const proxyTpls = snap.proxy_templates || [];
+    const certs = (snap && snap.certificates) || [];
+    const rewrites = (snap && snap.rewrite_templates) || [];
+    const proxyTpls = (snap && snap.proxy_templates) || [];
     let mode = existing ? existing.mode : "static";
+    const hasCustomRewrite = Boolean(existing && existing.rewrite_template && existing.rewrite_template !== "none");
+    const hasAdvProxy = Boolean(existing?.proxy_flush_interval || (existing?.proxy_headers && Object.keys(existing.proxy_headers).length));
 
     const box = openModal({
       title: existing ? `编辑站点：${existing.domain}` : "新建网站 / 绑定内部服务反代",
@@ -335,9 +385,9 @@ export function renderSitesPage(container, { navigate } = {}) {
               <input type="radio" name="sm-mode" value="static" ${mode === "static" ? "checked" : ""} />
               <div><strong>静态站点</strong><div class="field-hint">HTML / 静态博客</div></div>
             </label>
-            <label class="m2-radio-card ${mode === "php" ? "active" : ""} ${!snap.php_installed && mode !== "php" ? "is-disabled" : ""}" data-mode="php">
-              <input type="radio" name="sm-mode" value="php" ${mode === "php" ? "checked" : ""} ${!snap.php_installed && mode !== "php" ? "disabled" : ""} />
-              <div><strong>PHP 8.3</strong><div class="field-hint">${snap.php_installed ? "含 WebP / SQLite" : "需先商城安装"}</div></div>
+            <label class="m2-radio-card ${mode === "php" ? "active" : ""} ${!snap?.php_installed && mode !== "php" ? "is-disabled" : ""}" data-mode="php">
+              <input type="radio" name="sm-mode" value="php" ${mode === "php" ? "checked" : ""} ${!snap?.php_installed && mode !== "php" ? "disabled" : ""} />
+              <div><strong>PHP 8.3</strong><div class="field-hint">${snap?.php_installed ? "含 WebP / SQLite" : "需先商城安装"}</div></div>
             </label>
             <label class="m2-radio-card ${mode === "proxy" ? "active" : ""}" data-mode="proxy">
               <input type="radio" name="sm-mode" value="proxy" ${mode === "proxy" ? "checked" : ""} />
@@ -347,16 +397,21 @@ export function renderSitesPage(container, { navigate } = {}) {
         </div>
 
         <div id="sm-web-section">
-          <div class="field">
-            <label for="sm-rewrite">伪静态规则模板</label>
-            <select id="sm-rewrite">
-              ${rewrites.map((r) => `<option value="${esc(r.id)}" ${existing && existing.rewrite_template === r.id ? "selected" : ""}>${esc(r.label)} — ${esc(r.description)}</option>`).join("")}
-            </select>
-          </div>
-          <div class="field hidden" id="sm-rewrite-custom-wrap">
-            <label for="sm-rewrite-custom">自定义 Caddy 伪静态指令</label>
-            <textarea id="sm-rewrite-custom" rows="3" class="mono" placeholder="try_files {path} /index.php?{query}">${esc(existing ? existing.rewrite_custom : "")}</textarea>
-          </div>
+          <details class="adv-box is-compact" ${hasCustomRewrite ? "open" : ""}>
+            <summary><span class="adv-summary-label">伪静态规则设置（WordPress / Typecho / Laravel / 自定义）</span></summary>
+            <div class="adv-box-body">
+              <div class="field">
+                <label for="sm-rewrite">伪静态规则模板</label>
+                <select id="sm-rewrite">
+                  ${rewrites.map((r) => `<option value="${esc(r.id)}" ${existing && existing.rewrite_template === r.id ? "selected" : ""}>${esc(r.label)} — ${esc(r.description)}</option>`).join("")}
+                </select>
+              </div>
+              <div class="field hidden" id="sm-rewrite-custom-wrap">
+                <label for="sm-rewrite-custom">自定义 Caddy 伪静态指令</label>
+                <textarea id="sm-rewrite-custom" rows="3" class="mono" placeholder="try_files {path} /index.php?{query}">${esc(existing ? existing.rewrite_custom : "")}</textarea>
+              </div>
+            </div>
+          </details>
         </div>
 
         <div id="sm-php-section" class="hidden">
@@ -387,9 +442,9 @@ export function renderSitesPage(container, { navigate } = {}) {
             <input id="sm-proxy-upstream" class="mono" type="text" placeholder="http://127.0.0.1:8080" value="${esc(existing?.proxy_upstream || "")}" />
           </div>
 
-          <details class="m2-details" ${existing?.proxy_flush_interval || (existing?.proxy_headers && Object.keys(existing.proxy_headers).length) ? "open" : ""}>
-            <summary>展开高级反代参数（流式超时 / 上传大小 / 自定义请求头）</summary>
-            <div class="m2-details-body">
+          <details class="adv-box is-compact" ${hasAdvProxy ? "open" : ""}>
+            <summary><span class="adv-summary-label">高级反代参数（流式超时 / 上传大小 / 自定义请求头）</span></summary>
+            <div class="adv-box-body">
               <div class="form-row">
                 <div class="field">
                   <label for="sm-p-read">流式读取超时（秒）</label>
@@ -536,7 +591,8 @@ export function renderSitesPage(container, { navigate } = {}) {
   }
 
   async function openCaddyfileDrawer() {
-    const drawerRoot = document.getElementById("site-drawer-root");
+    const drawerRoot = container.querySelector("#site-drawer-root");
+    if (!drawerRoot) return;
     drawerRoot.innerHTML = `
       <div class="as-drawer-backdrop" id="cf-dr-bg"></div>
       <div class="as-drawer">
@@ -551,20 +607,109 @@ export function renderSitesPage(container, { navigate } = {}) {
       </div>
     `;
     const close = () => { drawerRoot.innerHTML = ""; };
-    document.getElementById("cf-dr-bg")?.addEventListener("click", close);
-    document.getElementById("cf-dr-close")?.addEventListener("click", close);
+    drawerRoot.querySelector("#cf-dr-bg")?.addEventListener("click", close);
+    drawerRoot.querySelector("#cf-dr-close")?.addEventListener("click", close);
     try {
       const res = await apiGet("/api/sites/caddyfile");
       const text = res.caddyfile || "";
-      const pre = document.getElementById("cf-dr-pre");
+      const pre = drawerRoot.querySelector("#cf-dr-pre");
       if (pre) pre.textContent = text;
-      document.getElementById("cf-dr-copy")?.addEventListener("click", () => copyText(text, "已复制 Caddyfile 预览"));
+      drawerRoot.querySelector("#cf-dr-copy")?.addEventListener("click", () => copyText(text, "已复制 Caddyfile 预览"));
     } catch (err) {
-      const pre = document.getElementById("cf-dr-pre");
+      const pre = drawerRoot.querySelector("#cf-dr-pre");
       if (pre) pre.textContent = `获取预览失败：${err.message}`;
     }
   }
 
   loadData(false);
-  return () => { disposed = true; };
+
+  return () => {
+    disposed = true;
+  };
+}
+
+export function renderSitesPage(container, { navigate, initialTab = "dns", onTabChange } = {}) {
+  const validTabs = ["dns", "certs", "list"];
+  let activeTab = validTabs.includes(initialTab) ? initialTab : "dns";
+  let cleanupInner = null;
+
+  container.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1>网站与证书</h1>
+        <p class="page-desc">按顺序完成：DNS API 凭证归档 → acme.sh 签发证书 → Caddy v2.11.9 建站与反代（127.0.0.1:8443 原生还原真实访客 IP）。</p>
+      </div>
+      <div class="header-actions" id="sites-header-actions"></div>
+    </div>
+
+    <div class="pill-tabs" role="tablist" aria-label="网站与证书流程">
+      <button type="button" class="pill-tab ${activeTab === "dns" ? "active" : ""}" role="tab" data-sites-tab="dns" aria-selected="${activeTab === "dns"}">
+        <span class="step-num">1</span>DNS 配置
+      </button>
+      <button type="button" class="pill-tab ${activeTab === "certs" ? "active" : ""}" role="tab" data-sites-tab="certs" aria-selected="${activeTab === "certs"}">
+        <span class="step-num">2</span>证书管理
+      </button>
+      <button type="button" class="pill-tab ${activeTab === "list" ? "active" : ""}" role="tab" data-sites-tab="list" aria-selected="${activeTab === "list"}">
+        <span class="step-num">3</span>网站管理
+      </button>
+    </div>
+
+    <div id="sites-tab-slot"></div>
+  `;
+
+  const actionsEl = container.querySelector("#sites-header-actions");
+
+  function teardownInner() {
+    if (typeof cleanupInner === "function") {
+      try {
+        cleanupInner();
+      } catch {
+        // ignore cleanup error
+      }
+      cleanupInner = null;
+    }
+  }
+
+  function switchTab(tab) {
+    activeTab = validTabs.includes(tab) ? tab : "dns";
+    container.querySelectorAll("[data-sites-tab]").forEach((btn) => {
+      const isAct = btn.dataset.sitesTab === activeTab;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-selected", String(isAct));
+    });
+    if (typeof onTabChange === "function") onTabChange(activeTab);
+
+    teardownInner();
+    const slot = container.querySelector("#sites-tab-slot");
+    if (!slot) return;
+    slot.innerHTML = "";
+    renderHeaderActions(actionsEl, []);
+
+    const onRegisterActions = (actions) => renderHeaderActions(actionsEl, actions);
+
+    if (activeTab === "dns" || activeTab === "certs") {
+      cleanupInner = mountCertsSection(slot, {
+        navigate,
+        mode: activeTab,
+        onSwitchTab: switchTab,
+        onRegisterActions,
+      });
+    } else {
+      cleanupInner = mountSitesListTab(slot, {
+        navigate,
+        onSwitchTab: switchTab,
+        onRegisterActions,
+      });
+    }
+  }
+
+  container.querySelectorAll("[data-sites-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.sitesTab));
+  });
+
+  switchTab(activeTab);
+
+  return () => {
+    teardownInner();
+  };
 }

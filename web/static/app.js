@@ -4,32 +4,67 @@ import { renderLoginPage } from "./pages/login.js";
 import { renderDashboardPage } from "./pages/dashboard.js";
 import { renderAppstorePage } from "./pages/appstore.js";
 import { renderSitesPage } from "./pages/sites.js";
-import { renderCertsPage } from "./pages/certs.js";
 import { renderProxyPage } from "./pages/proxy.js";
-import { renderRoutingPage } from "./pages/routing.js";
 import { renderDrivePage } from "./pages/drive.js";
 import { renderKeepalivePage } from "./pages/keepalive.js";
 import { renderBackupPage } from "./pages/backup.js";
-import { renderFirewallPage } from "./pages/firewall.js";
-import { renderNotifyPage } from "./pages/notify.js";
-import { renderSettingsPage } from "./pages/settings.js";
+import { mountFirewallSection } from "./pages/firewall.js";
+import { mountNotifySection } from "./pages/notify.js";
+import { mountSettingsSection } from "./pages/settings.js";
 
-const NAV_ENABLED = [
-  { id: "dashboard", label: "首页仪表盘", desc: "监控与优化", icon: "grid" },
-  { id: "appstore", label: "软件商城", desc: "按需安装管理", icon: "store" },
-  { id: "sites", label: "网站管理", desc: "Caddy/PHP/反代", icon: "globe" },
-  { id: "certs", label: "SSL 证书", desc: "acme.sh 自动续签", icon: "cert" },
-  { id: "proxy", label: "代理服务", desc: "Xray / Hysteria 2", icon: "bolt" },
-  { id: "routing", label: "分流与防超额", desc: "dae / 月流量保护", icon: "route" },
-  { id: "drive", label: "网盘与离线下载", desc: "四步网盘与离线下载", icon: "drive" },
-  { id: "keepalive", label: "网站自动保活", desc: "隔离浏览器与错峰保活", icon: "pulse" },
-  { id: "backup", label: "加密备份与还原", desc: "AES-256 与换机搬家", icon: "archive" },
-  { id: "firewall", label: "防火墙管理", desc: "端口防锁死", icon: "shield" },
-  { id: "notify", label: "邮件通知", desc: "SMTP 与告警", icon: "mail" },
-  { id: "settings", label: "面板管理与安全", desc: "账密/2FA/日志", icon: "lock" },
+const NAV_GROUPS = [
+  {
+    label: "概览",
+    items: [
+      { id: "dashboard", label: "首页仪表盘", icon: "grid" },
+      { id: "appstore", label: "软件商城", icon: "store" },
+    ],
+  },
+  {
+    label: "核心服务",
+    items: [
+      { id: "sites", label: "网站与证书", icon: "globe" },
+      { id: "proxy", label: "代理与分流", icon: "bolt" },
+      { id: "drive", label: "网盘与下载", icon: "drive" },
+      { id: "keepalive", label: "网站自动保活", icon: "pulse" },
+    ],
+  },
+  {
+    label: "运维与系统",
+    items: [
+      { id: "backup", label: "备份与还原", icon: "archive" },
+      { id: "system", label: "系统与安全", icon: "shield" },
+    ],
+  },
 ];
 
-const NAV_PENDING = [];
+const NAV_IDS = NAV_GROUPS.flatMap((g) => g.items.map((it) => it.id));
+
+const LEGACY_REDIRECTS = {
+  certs: { page: "sites", tab: "certs" },
+  routing: { page: "proxy", tab: "dae" },
+  firewall: { page: "system", tab: "firewall" },
+  notify: { page: "system", tab: "notify" },
+  settings: { page: "system", tab: "entry" },
+};
+
+const VALID_TABS = {
+  sites: ["dns", "certs", "list"],
+  proxy: ["reality", "hy2", "dae", "traffic"],
+  drive: ["teldrive", "rclone", "openlist", "aria2"],
+  keepalive: ["status", "alwaysdata", "x10hosting", "custom"],
+  backup: ["config", "restore"],
+  system: ["firewall", "notify", "entry", "security", "audit"],
+};
+
+const DEFAULT_TABS = {
+  sites: "dns",
+  proxy: "reality",
+  drive: "teldrive",
+  keepalive: "status",
+  backup: "config",
+  system: "firewall",
+};
 
 const ICONS = {
   grid: `<svg class="nav-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M1 2.75C1 1.784 1.784 1 2.75 1h3.5c.966 0 1.75.784 1.75 1.75v3.5A1.75 1.75 0 0 1 6.25 8h-3.5A1.75 1.75 0 0 1 1 6.25Zm8.5 0C9.5 1.784 10.284 1 11.25 1h2c.966 0 1.75.784 1.75 1.75v3.5A1.75 1.75 0 0 1 13.25 8h-2A1.75 1.75 0 0 1 9.5 6.25ZM1 11.25C1 10.284 1.784 9.5 2.75 9.5h3.5c.966 0 1.75.784 1.75 1.75v2A1.75 1.75 0 0 1 6.25 15h-3.5A1.75 1.75 0 0 1 1 13.25Zm8.5 0c0-.966.784-1.75 1.75-1.75h2c.966 0 1.75.784 1.75 1.75v2A1.75 1.75 0 0 1 13.25 15h-2a1.75 1.75 0 0 1-1.75-1.75Z"/></svg>`,
@@ -53,13 +88,84 @@ const state = {
   version: "dev",
   authStatus: null,
   currentPage: "dashboard",
+  currentTab: "",
   cleanupPage: null,
 };
 
-function currentHashPage() {
-  const raw = window.location.hash.replace(/^#\/?/, "").trim();
-  if (NAV_ENABLED.some((n) => n.id === raw)) return raw;
-  return "dashboard";
+function parseRoute(rawInput) {
+  const cleaned = String(rawInput ?? window.location.hash)
+    .replace(/^#\/?/, "")
+    .trim();
+  if (!cleaned) return { page: "dashboard", tab: "", redirected: false };
+
+  const [pathPart, queryPart = ""] = cleaned.split("?");
+  const segs = pathPart.split("/").filter(Boolean);
+  let page = (segs[0] || "").toLowerCase();
+  let tab = (segs[1] || "").toLowerCase();
+  let redirected = false;
+
+  if (LEGACY_REDIRECTS[page]) {
+    const target = LEGACY_REDIRECTS[page];
+    page = target.page;
+    tab = target.tab;
+    redirected = true;
+  }
+
+  // Legacy query support: #proxy?tab=hysteria / #proxy?tab=xray
+  if (page === "proxy" && !tab && queryPart) {
+    const params = new URLSearchParams(queryPart);
+    const qt = (params.get("tab") || "").toLowerCase();
+    if (qt === "hysteria" || qt === "hy2") {
+      tab = "hy2";
+      redirected = true;
+    } else if (qt === "xray" || qt === "reality") {
+      tab = "reality";
+      redirected = true;
+    }
+  }
+
+  if (!NAV_IDS.includes(page)) {
+    return { page: "dashboard", tab: "", redirected: true };
+  }
+
+  const allowed = VALID_TABS[page];
+  if (allowed) {
+    if (page === "proxy" && tab === "hysteria") {
+      tab = "hy2";
+      redirected = true;
+    } else if (page === "proxy" && tab === "xray") {
+      tab = "reality";
+      redirected = true;
+    } else if (page === "system" && tab === "settings") {
+      tab = "entry";
+      redirected = true;
+    } else if (page === "system" && (tab === "account" || tab === "totp" || tab === "captcha")) {
+      tab = "security";
+      redirected = true;
+    }
+    if (!tab || !allowed.includes(tab)) {
+      tab = DEFAULT_TABS[page] || allowed[0];
+    }
+  } else {
+    tab = "";
+  }
+
+  return { page, tab, redirected };
+}
+
+function buildHash(page, tab) {
+  return tab ? `#${page}/${tab}` : `#${page}`;
+}
+
+function syncHash(page, tab, { replace = true } = {}) {
+  const next = buildHash(page, tab);
+  if (window.location.hash !== next) {
+    if (replace) {
+      window.history.replaceState(null, "", next);
+    } else {
+      window.history.pushState(null, "", next);
+    }
+  }
 }
 
 function teardownCurrentPage() {
@@ -93,9 +199,9 @@ async function boot() {
 
   window.addEventListener("hashchange", () => {
     if (!state.authenticated) return;
-    const next = currentHashPage();
-    if (next !== state.currentPage) {
-      navigate(next);
+    const next = parseRoute(window.location.hash);
+    if (next.page !== state.currentPage || next.tab !== state.currentTab || next.redirected) {
+      navigate(next.tab ? `${next.page}/${next.tab}` : next.page);
     }
   });
 }
@@ -114,9 +220,11 @@ async function refreshAuthAndRender() {
   }
 
   if (state.authenticated) {
-    state.currentPage = currentHashPage();
+    const route = parseRoute(window.location.hash);
+    state.currentPage = route.page;
+    state.currentTab = route.tab;
     renderShell();
-    navigate(state.currentPage);
+    navigate(route.tab ? `${route.page}/${route.tab}` : route.page);
   } else {
     showLogin();
   }
@@ -129,9 +237,11 @@ function showLogin() {
   renderLoginPage(root, state.authStatus || {}, async (loginRes) => {
     state.authenticated = true;
     state.username = loginRes.username || "";
-    state.currentPage = currentHashPage();
+    const route = parseRoute(window.location.hash);
+    state.currentPage = route.page;
+    state.currentTab = route.tab;
     renderShell();
-    navigate(state.currentPage);
+    navigate(route.tab ? `${route.page}/${route.tab}` : route.page);
     if (loginRes.used_recovery_code) {
       toast("你使用了应急恢复码登录，建议立即检查 2FA 设置", "warn", 5500);
     } else if (loginRes.login_via_domain) {
@@ -153,31 +263,26 @@ function renderShell() {
           <div class="brand-logo">VH</div>
           <div class="brand-meta">
             <div class="brand-title">VPS Hub</div>
-            <div class="brand-ver">${esc(state.version)} · M5.2</div>
+            <div class="brand-ver">${esc(state.version)}</div>
           </div>
         </div>
 
-        <div class="nav-group-label">当前已开放</div>
-        <nav class="nav-list" id="nav-enabled">
-          ${NAV_ENABLED.map(
-            (n) => `
-            <button type="button" class="nav-item" data-page="${esc(n.id)}">
-              <span class="nav-left">${ICONS[n.icon]}<span>${esc(n.label)}</span></span>
-            </button>`
+        <nav id="nav-enabled" aria-label="主导航">
+          ${NAV_GROUPS.map(
+            (group) => `
+            <div class="nav-group-label">${esc(group.label)}</div>
+            <div class="nav-list">
+              ${group.items
+                .map(
+                  (n) => `
+                <button type="button" class="nav-item" data-page="${esc(n.id)}">
+                  <span class="nav-left">${ICONS[n.icon]}<span>${esc(n.label)}</span></span>
+                </button>`
+                )
+                .join("")}
+            </div>`
           ).join("")}
         </nav>
-
-        ${NAV_PENDING.length ? `
-        <div class="nav-group-label">待后续阶段开放</div>
-        <nav class="nav-list" aria-label="未开放模块">
-          ${NAV_PENDING.map(
-            (p) => `
-            <button type="button" class="nav-item disabled" disabled title="待后续阶段开放（${esc(p.phase)}）">
-              <span class="nav-left">${ICONS.dot}<span>${esc(p.label)}</span></span>
-              <span class="nav-tag">${esc(p.phase)}</span>
-            </button>`
-          ).join("")}
-        </nav>` : ""}
 
         <div class="sidebar-foot">
           <div class="user-row">
@@ -237,15 +342,117 @@ function renderShell() {
   });
 }
 
-function navigate(pageId) {
-  if (!NAV_ENABLED.some((n) => n.id === pageId)) {
-    pageId = "dashboard";
+function renderSystemPage(container, { initialTab = "firewall", onTabChange } = {}) {
+  let activeTab = VALID_TABS.system.includes(initialTab) ? initialTab : "firewall";
+  let cleanupInner = null;
+
+  container.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1>系统与安全</h1>
+        <p class="page-desc">统一管理防火墙规则、SMTP 邮件告警、登录入口与下载源、账密/2FA/人机验证及操作审计日志。</p>
+      </div>
+      <div class="header-actions" id="sys-header-actions"></div>
+    </div>
+
+    <div class="pill-tabs" role="tablist" aria-label="系统与安全分区">
+      <button type="button" class="pill-tab ${activeTab === "firewall" ? "active" : ""}" role="tab" data-sys-tab="firewall" aria-selected="${activeTab === "firewall"}">防火墙</button>
+      <button type="button" class="pill-tab ${activeTab === "notify" ? "active" : ""}" role="tab" data-sys-tab="notify" aria-selected="${activeTab === "notify"}">邮件告警</button>
+      <button type="button" class="pill-tab ${activeTab === "entry" ? "active" : ""}" role="tab" data-sys-tab="entry" aria-selected="${activeTab === "entry"}">入口与下载源</button>
+      <button type="button" class="pill-tab ${activeTab === "security" ? "active" : ""}" role="tab" data-sys-tab="security" aria-selected="${activeTab === "security"}">登录与安全</button>
+      <button type="button" class="pill-tab ${activeTab === "audit" ? "active" : ""}" role="tab" data-sys-tab="audit" aria-selected="${activeTab === "audit"}">审计日志</button>
+    </div>
+
+    <div id="sys-tab-slot"></div>
+  `;
+
+  const actionsEl = container.querySelector("#sys-header-actions");
+
+  function renderHeaderActions(actions) {
+    if (!actionsEl) return;
+    actionsEl.innerHTML = "";
+    (actions || []).forEach((a) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `btn btn-sm ${a.className || ""}`.trim();
+      btn.textContent = a.label;
+      btn.disabled = Boolean(a.disabled);
+      btn.addEventListener("click", a.onClick);
+      actionsEl.appendChild(btn);
+    });
   }
+
+  function teardownInner() {
+    if (typeof cleanupInner === "function") {
+      try {
+        cleanupInner();
+      } catch {
+        // ignore cleanup error
+      }
+      cleanupInner = null;
+    }
+  }
+
+  function mountTab(tab) {
+    activeTab = VALID_TABS.system.includes(tab) ? tab : "firewall";
+    container.querySelectorAll("[data-sys-tab]").forEach((btn) => {
+      const isAct = btn.dataset.sysTab === activeTab;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-selected", String(isAct));
+    });
+    if (typeof onTabChange === "function") onTabChange(activeTab);
+
+    teardownInner();
+    const slot = container.querySelector("#sys-tab-slot");
+    if (!slot) return;
+    slot.innerHTML = "";
+    renderHeaderActions([]);
+
+    if (activeTab === "firewall") {
+      cleanupInner = mountFirewallSection(slot, { onRegisterActions: renderHeaderActions });
+    } else if (activeTab === "notify") {
+      cleanupInner = mountNotifySection(slot, { onRegisterActions: renderHeaderActions });
+    } else {
+      cleanupInner = mountSettingsSection(slot, {
+        section: activeTab,
+        onRegisterActions: renderHeaderActions,
+        onUsernameChanged: (name) => {
+          state.username = name;
+          const el = document.getElementById("sidebar-username");
+          if (el) el.textContent = name;
+        },
+        onForceRelogin: async () => {
+          state.authenticated = false;
+          teardownCurrentPage();
+          try {
+            state.authStatus = await apiGet("/api/auth/status", { skipAuthRedirect: true });
+          } catch {
+            // ignore
+          }
+          showLogin();
+        },
+      });
+    }
+  }
+
+  container.querySelectorAll("[data-sys-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => mountTab(btn.dataset.sysTab));
+  });
+
+  mountTab(activeTab);
+
+  return () => {
+    teardownInner();
+  };
+}
+
+function navigate(target) {
+  const { page: pageId, tab } = parseRoute(target);
   teardownCurrentPage();
   state.currentPage = pageId;
-  if (window.location.hash !== `#/${pageId}`) {
-    window.history.replaceState(null, "", `#/${pageId}`);
-  }
+  state.currentTab = tab;
+  syncHash(pageId, tab, { replace: true });
+
   document.querySelectorAll("#nav-enabled .nav-item").forEach((el) => {
     el.classList.toggle("active", el.dataset.page === pageId);
   });
@@ -253,46 +460,27 @@ function navigate(pageId) {
   const container = document.getElementById("page-root");
   if (!container) return;
 
+  const onTabChange = (nextTab) => {
+    state.currentTab = nextTab;
+    syncHash(pageId, nextTab, { replace: true });
+  };
+
   if (pageId === "dashboard") {
     state.cleanupPage = renderDashboardPage(container, { navigate });
   } else if (pageId === "appstore") {
     state.cleanupPage = renderAppstorePage(container, { navigate });
   } else if (pageId === "sites") {
-    state.cleanupPage = renderSitesPage(container, { navigate });
-  } else if (pageId === "certs") {
-    state.cleanupPage = renderCertsPage(container, { navigate });
+    state.cleanupPage = renderSitesPage(container, { navigate, initialTab: tab, onTabChange });
   } else if (pageId === "proxy") {
-    state.cleanupPage = renderProxyPage(container, { navigate });
-  } else if (pageId === "routing") {
-    state.cleanupPage = renderRoutingPage(container, { navigate });
+    state.cleanupPage = renderProxyPage(container, { navigate, initialTab: tab, onTabChange });
   } else if (pageId === "drive") {
-    state.cleanupPage = renderDrivePage(container, { navigate });
+    state.cleanupPage = renderDrivePage(container, { navigate, initialTab: tab, onTabChange });
   } else if (pageId === "keepalive") {
-    state.cleanupPage = renderKeepalivePage(container, { navigate });
+    state.cleanupPage = renderKeepalivePage(container, { navigate, initialTab: tab, onTabChange });
   } else if (pageId === "backup") {
-    state.cleanupPage = renderBackupPage(container, { navigate });
-  } else if (pageId === "firewall") {
-    state.cleanupPage = renderFirewallPage(container);
-  } else if (pageId === "notify") {
-    state.cleanupPage = renderNotifyPage(container);
-  } else if (pageId === "settings") {
-    state.cleanupPage = renderSettingsPage(container, {
-      onUsernameChanged: (name) => {
-        state.username = name;
-        const el = document.getElementById("sidebar-username");
-        if (el) el.textContent = name;
-      },
-      onForceRelogin: async () => {
-        state.authenticated = false;
-        teardownCurrentPage();
-        try {
-          state.authStatus = await apiGet("/api/auth/status", { skipAuthRedirect: true });
-        } catch {
-          // ignore
-        }
-        showLogin();
-      },
-    });
+    state.cleanupPage = renderBackupPage(container, { navigate, initialTab: tab, onTabChange });
+  } else if (pageId === "system") {
+    state.cleanupPage = renderSystemPage(container, { initialTab: tab, onTabChange });
   }
 }
 

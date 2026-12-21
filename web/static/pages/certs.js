@@ -1,5 +1,5 @@
 import { apiDelete, apiGet, apiPost } from "../api.js";
-import { closeModal, confirmDialog, copyText, esc, formatTime, openModal, toast } from "../ui.js";
+import { confirmDialog, copyText, esc, formatTime, openModal, toast } from "../ui.js";
 
 function statusBadge(cert) {
   const x = cert.x509 || {};
@@ -18,7 +18,7 @@ function statusBadge(cert) {
   return `<span class="badge warn"><i class="dot"></i>文件缺失</span>`;
 }
 
-export function renderCertsPage(container, { navigate } = {}) {
+export function mountCertsSection(container, { navigate, mode = "certs", onSwitchTab, onRegisterActions } = {}) {
   let disposed = false;
   let snap = null;
   let issueMethod = "webroot";
@@ -26,116 +26,221 @@ export function renderCertsPage(container, { navigate } = {}) {
   let matchedRoot = "";
 
   container.innerHTML = `
-    <div class="page-header">
-      <div>
-        <h1>SSL 证书管理</h1>
-        <p class="page-desc">由 acme.sh 统一申请、安装到独立目录（/etc/ssl/vpshub/）并自动续签，Caddy 绝不参与证书申请。默认采用 Let's Encrypt 与 ec-384 椭圆曲线证书。</p>
-      </div>
-      <div class="header-actions">
-        <button type="button" class="btn btn-sm" id="cert-refresh">↻ 刷新状态</button>
-        <button type="button" class="btn btn-sm btn-primary" id="cert-open-issue">+ 申请新证书</button>
-      </div>
-    </div>
-
     <div id="cert-acme-banner"></div>
-    <div id="cert-list-root">
+    <div id="cert-content-root">
       <div class="card"><span class="td-muted">正在加载证书与 DNS 凭证信息...</span></div>
     </div>
-    <div id="cert-cred-root" style="margin-top:16px"></div>
     <div id="cert-drawer-root"></div>
   `;
 
-  document.getElementById("cert-refresh")?.addEventListener("click", () => loadData(true));
-  document.getElementById("cert-open-issue")?.addEventListener("click", () => openIssueModal());
+  function registerHeaderActions() {
+    if (typeof onRegisterActions !== "function") return;
+    if (mode === "dns") {
+      onRegisterActions([
+        { label: "↻ 刷新", onClick: () => loadData(true) },
+        { label: "+ 新增 DNS 凭证", className: "btn-primary", onClick: () => openCredentialModal(null) },
+      ]);
+    } else {
+      onRegisterActions([
+        { label: "↻ 刷新", onClick: () => loadData(true) },
+        {
+          label: "+ 申请新证书",
+          className: "btn-primary",
+          disabled: Boolean(snap && !snap.acme_installed),
+          onClick: () => openIssueModal(),
+        },
+      ]);
+    }
+  }
+
+  registerHeaderActions();
 
   async function loadData(showToast = false) {
     try {
       const res = await apiGet("/api/certs");
       if (disposed) return;
       snap = res.data || {};
+      registerHeaderActions();
       renderAll();
-      if (showToast) toast("已刷新证书状态（真实解析 x509 到期时间）", "ok", 2200);
+      if (showToast) toast("已刷新证书与 DNS 凭证状态", "ok", 2200);
     } catch (err) {
       if (disposed) return;
-      document.getElementById("cert-list-root").innerHTML = `<div class="alert danger">加载 SSL 证书失败：${esc(err.message)}</div>`;
+      const root = container.querySelector("#cert-content-root");
+      if (root) {
+        root.innerHTML = `<div class="alert danger">加载 SSL 证书失败：${esc(err.message)}</div>`;
+      }
     }
   }
 
   function renderAll() {
     if (!snap) return;
-    const banner = document.getElementById("cert-acme-banner");
-    const issueBtn = document.getElementById("cert-open-issue");
-    if (!snap.acme_installed) {
-      if (issueBtn) issueBtn.disabled = true;
-      banner.innerHTML = `
-        <div class="alert warn m2-banner">
-          <div>
-            <strong>尚未安装 acme.sh 证书工具</strong>
-            <div class="field-hint" style="margin-top:4px">为保持低内存占用，acme.sh 已放入「软件商城」按需安装。装好后将自动切换默认 CA 为 Let's Encrypt，配合 Caddy 80 端口验证目录零停机续签。</div>
+    const banner = container.querySelector("#cert-acme-banner");
+    if (banner) {
+      if (!snap.acme_installed && mode === "certs") {
+        banner.innerHTML = `
+          <div class="alert warn m2-banner">
+            <div>
+              <strong>尚未安装 acme.sh 证书工具</strong>
+              <div class="field-hint" style="margin-top:4px">为保持低内存占用，acme.sh 已放入「软件商城」按需安装。装好后将自动切换默认 CA 为 Let's Encrypt，配合 Caddy 80 端口验证目录零停机续签。</div>
+            </div>
+            <button type="button" class="btn btn-sm btn-primary" id="cert-goto-store">前往软件商城安装</button>
           </div>
-          <button type="button" class="btn btn-sm btn-primary" id="cert-goto-store">前往软件商城安装</button>
-        </div>
-      `;
-      document.getElementById("cert-goto-store")?.addEventListener("click", () => {
-        if (typeof navigate === "function") navigate("appstore");
-      });
-    } else {
-      if (issueBtn) issueBtn.disabled = false;
-      banner.innerHTML = `
-        <div class="card m2-status-strip">
-          <div class="kv-grid">
-            <div>
-              <div class="kv-k">acme.sh 状态</div>
-              <div class="kv-v"><span class="badge ok"><i class="dot"></i>已就绪 ${esc(snap.acme_version || "")}</span></div>
-            </div>
-            <div>
-              <div class="kv-k">80 端口验证目录（webroot）</div>
-              <div class="kv-v mono">${esc(snap.webroot_dir || "/var/www/_acme")}</div>
-            </div>
-            <div>
-              <div class="kv-k">独立证书落盘目录</div>
-              <div class="kv-v mono">${esc(snap.cert_dir || "/etc/ssl/vpshub")}</div>
-            </div>
-            <div>
-              <div class="kv-k">托管证书 / 根域名凭证</div>
-              <div class="kv-v">${(snap.certificates || []).length} 张 / ${(snap.credentials || []).length} 组</div>
-            </div>
-          </div>
-        </div>
-      `;
+        `;
+        banner.querySelector("#cert-goto-store")?.addEventListener("click", () => {
+          if (typeof navigate === "function") navigate("appstore");
+        });
+      } else {
+        banner.innerHTML = "";
+      }
     }
 
-    renderCertTable();
-    renderCredTable();
+    if (mode === "dns") {
+      renderDnsTab();
+    } else {
+      renderCertsTab();
+    }
   }
 
-  function renderCertTable() {
-    const root = document.getElementById("cert-list-root");
-    const certs = snap.certificates || [];
-    if (!certs.length) {
-      root.innerHTML = `
+  function renderDnsTab() {
+    const root = container.querySelector("#cert-content-root");
+    if (!root) return;
+    const creds = snap.credentials || [];
+    const providers = snap.providers || [];
+
+    root.innerHTML = `
+      <div class="grid-2-1">
         <div class="card">
           <div class="card-head">
             <div>
-              <h2>已托管证书</h2>
-              <p>所有证书均使用 ec-384 申请并强制带 --ecc 安装到独立目录，避免引用 ~/.acme.sh/。</p>
+              <h2 class="card-title">DNS API 凭证库（按根域名归档）</h2>
+              <p class="card-sub">同一根域名（如 example.com）下的任意子域名签发证书时可自动下拉复用；列表严格脱敏，绝不显示明文密钥。</p>
+            </div>
+            <span class="badge accent">${creds.length} 组凭证</span>
+          </div>
+          ${
+            creds.length === 0
+              ? `<div class="empty-box">暂未保存 DNS API 凭证。如仅用单域名 80 端口验证可跳过此步，直接点击「2. 证书管理」申请证书；如需泛域名（*.example.com）请先点右上角「+ 新增 DNS 凭证」。</div>`
+              : `<div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>根域名</th>
+                        <th>DNS 服务商</th>
+                        <th>脱敏密钥预览</th>
+                        <th>备注</th>
+                        <th>更新时间</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${creds
+                        .map((c) => {
+                          const fieldText = (c.fields || [])
+                            .filter((f) => f.configured)
+                            .map((f) => `${esc(f.env_key)}: ${esc(f.masked_value)}`)
+                            .join(" · ");
+                          return `
+                            <tr>
+                              <td><strong>${esc(c.root_domain)}</strong></td>
+                              <td><span class="badge accent">${esc(c.provider_name)}</span></td>
+                              <td class="mono" style="font-size:12px">${fieldText || "-"}</td>
+                              <td class="td-muted">${esc(c.label || "-")}</td>
+                              <td class="td-muted">${esc(formatTime(c.updated_at))}</td>
+                              <td>
+                                <div class="btn-group">
+                                  <button type="button" class="btn btn-sm" data-cred-edit="${c.id}">更新</button>
+                                  <button type="button" class="btn btn-sm btn-danger" data-cred-del="${c.id}">删除</button>
+                                </div>
+                              </td>
+                            </tr>
+                          `;
+                        })
+                        .join("")}
+                    </tbody>
+                  </table>
+                </div>`
+          }
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">配置指引与环境状态</h2>
+              <p class="card-sub">按根域名保存一次，后续签发泛域名或子域名证书自动识别复用。</p>
             </div>
           </div>
-          <div class="empty-box">还没有任何 SSL 证书。点击右上角「+ 申请新证书」即可为你的域名快速签发。</div>
-        </div>
-      `;
-      return;
-    }
-
-    root.innerHTML = `
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>已托管证书</h2>
-            <p>到期时间与剩余天数由面板直接读取 PEM 文件并通过 Go x509 实时解析，绝非静态假数据。</p>
+          <div class="status-list" style="margin-bottom:12px">
+            <div class="status-kv">
+              <span class="k">acme.sh 工具</span>
+              <span class="v">${snap.acme_installed ? `<span class="badge ok"><i class="dot"></i>已就绪</span>` : `<span class="badge warn">未安装</span>`}</span>
+            </div>
+            <div class="status-kv">
+              <span class="k">已托管证书数</span>
+              <span class="v">${(snap.certificates || []).length} 张</span>
+            </div>
+            <div class="status-kv">
+              <span class="k">支持 DNS 服务商</span>
+              <span class="v">${providers.length} 家</span>
+            </div>
           </div>
+          <div class="btn-row" style="margin-bottom:12px">
+            <button type="button" class="btn btn-sm btn-accent" id="dns-goto-certs">下一步：2. 证书管理 →</button>
+            ${!snap.acme_installed ? `<button type="button" class="btn btn-sm" id="dns-goto-store">去软件商城装 acme.sh</button>` : ""}
+          </div>
+          <details class="adv-box is-compact">
+            <summary><span class="adv-summary-label">支持的 DNS 服务商与密钥说明</span></summary>
+            <div class="adv-box-body">
+              <ul style="margin:0 0 8px 16px;padding:0;font-size:12px;color:var(--text-muted);line-height:1.6">
+                ${providers.map((p) => `<li><strong>${esc(p.name)}</strong>（<code class="mono">${esc(p.id)}</code>）</li>`).join("") || "<li>暂无服务商列表</li>"}
+              </ul>
+              <p class="field-hint" style="margin:0 0 8px">凭证加密归档存储于面板数据库，列表与导出均脱敏处理，仅在调用 acme.sh 签发/续签时通过环境变量注入。</p>
+            </div>
+          </details>
         </div>
-        <div class="table-wrap">
+      </div>
+    `;
+
+    root.querySelector("#dns-goto-certs")?.addEventListener("click", () => {
+      if (typeof onSwitchTab === "function") onSwitchTab("certs");
+    });
+    root.querySelector("#dns-goto-store")?.addEventListener("click", () => {
+      if (typeof navigate === "function") navigate("appstore");
+    });
+    root.querySelectorAll("[data-cred-edit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const c = (snap.credentials || []).find((x) => String(x.id) === String(btn.dataset.credEdit));
+        if (c) openCredentialModal(c);
+      });
+    });
+    root.querySelectorAll("[data-cred-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.credDel;
+        const ok = await confirmDialog({
+          title: "删除 DNS API 凭证",
+          message: "删除后，使用该凭证的泛域名证书下次手动续签时需要重新提供 API 密钥。确定删除吗？",
+          confirmLabel: "删除凭证",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await apiDelete(`/api/certs/credentials/${id}`);
+          toast("已删除 DNS API 凭证", "ok");
+          await loadData(false);
+        } catch (err) {
+          toast(`删除失败：${err.message}`, "danger");
+        }
+      });
+    });
+  }
+
+  function renderCertsTab() {
+    const root = container.querySelector("#cert-content-root");
+    if (!root) return;
+    const certs = snap.certificates || [];
+
+    const tableHTML = !certs.length
+      ? `<div class="empty-box">还没有任何 SSL 证书。点击右上角「+ 申请新证书」即可为你的域名快速签发。</div>`
+      : `<div class="table-wrap">
           <table>
             <thead>
               <tr>
@@ -181,9 +286,68 @@ export function renderCertsPage(container, { navigate } = {}) {
                 .join("")}
             </tbody>
           </table>
+        </div>`;
+
+    root.innerHTML = `
+      <div class="grid-2-1">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">已托管 SSL 证书</h2>
+              <p class="card-sub">到期时间与剩余天数由面板直接读取 PEM 文件并通过 Go x509 实时解析。</p>
+            </div>
+            <span class="badge accent">${certs.length} 张</span>
+          </div>
+          ${tableHTML}
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">acme.sh 运行摘要</h2>
+              <p class="card-sub">Caddy 全局关闭 auto_https，证书由 acme.sh 独立申请并安装到独立目录。</p>
+            </div>
+          </div>
+          <div class="status-list" style="margin-bottom:12px">
+            <div class="status-kv">
+              <span class="k">acme.sh 状态</span>
+              <span class="v">${snap.acme_installed ? `<span class="badge ok"><i class="dot"></i>${esc(snap.acme_version || "已就绪")}</span>` : `<span class="badge warn">未安装</span>`}</span>
+            </div>
+            <div class="status-kv">
+              <span class="k">80 验证目录</span>
+              <span class="v">${esc(snap.webroot_dir || "/var/www/_acme")}</span>
+            </div>
+            <div class="status-kv">
+              <span class="k">独立证书目录</span>
+              <span class="v">${esc(snap.cert_dir || "/etc/ssl/vpshub")}</span>
+            </div>
+            <div class="status-kv">
+              <span class="k">DNS API 凭证</span>
+              <span class="v">${(snap.credentials || []).length} 组</span>
+            </div>
+          </div>
+          <div class="btn-row" style="margin-bottom:12px">
+            <button type="button" class="btn btn-sm" id="cert-goto-dns">管理 DNS 凭证</button>
+            <button type="button" class="btn btn-sm btn-accent" id="cert-goto-sites">下一步：3. 网站管理 →</button>
+          </div>
+          <details class="adv-box is-compact">
+            <summary><span class="adv-summary-label">密钥算法与自动续签机制说明</span></summary>
+            <div class="adv-box-body">
+              <p class="field-hint" style="margin:0 0 8px">• <strong>默认算法：</strong>Let's Encrypt + <code class="mono">ec-384</code> 椭圆曲线证书，安装命令强制携带 <code class="mono">--install-cert --ecc</code>。</p>
+              <p class="field-hint" style="margin:0 0 8px">• <strong>目录隔离：</strong>证书统一复制到 <code class="mono">${esc(snap.cert_dir || "/etc/ssl/vpshub")}</code>，严禁让 Caddy/Hy2 直接引用 <code class="mono">~/.acme.sh/</code> 内部路径。</p>
+              <p class="field-hint" style="margin:0 0 8px">• <strong>零停机续签：</strong>80 端口由 Caddy 统一开放 <code class="mono">/.well-known/acme-challenge/*</code>，续签完成后自动触发平滑重载。</p>
+            </div>
+          </details>
         </div>
       </div>
     `;
+
+    root.querySelector("#cert-goto-dns")?.addEventListener("click", () => {
+      if (typeof onSwitchTab === "function") onSwitchTab("dns");
+    });
+    root.querySelector("#cert-goto-sites")?.addEventListener("click", () => {
+      if (typeof onSwitchTab === "function") onSwitchTab("list");
+    });
 
     root.querySelectorAll("[data-cert-renew]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -231,92 +395,6 @@ export function renderCertsPage(container, { navigate } = {}) {
     });
   }
 
-  function renderCredTable() {
-    const root = document.getElementById("cert-cred-root");
-    const creds = snap.credentials || [];
-    root.innerHTML = `
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>DNS API 凭证库（按根域名归档）</h2>
-            <p>同一根域名（如 example.com）下的任意子域名（blog、pan、td、panel）签发证书时可自动下拉复用；列表严格脱敏，绝不显示明文密钥。</p>
-          </div>
-          <button type="button" class="btn btn-sm btn-accent" id="cred-add-btn">+ 新增/更新凭证</button>
-        </div>
-        ${
-          creds.length === 0
-            ? `<div class="empty-box">暂未保存 DNS API 凭证。仅在使用 DNS API 或泛域名签发时需要配置。</div>`
-            : `<div class="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>根域名</th>
-                      <th>DNS 服务商</th>
-                      <th>脱敏密钥预览</th>
-                      <th>备注</th>
-                      <th>更新时间</th>
-                      <th>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${creds
-                      .map((c) => {
-                        const fieldText = (c.fields || [])
-                          .filter((f) => f.configured)
-                          .map((f) => `${esc(f.env_key)}: ${esc(f.masked_value)}`)
-                          .join(" · ");
-                        return `
-                          <tr>
-                            <td><strong>${esc(c.root_domain)}</strong></td>
-                            <td><span class="badge accent">${esc(c.provider_name)}</span></td>
-                            <td class="mono" style="font-size:12px">${fieldText || "-"}</td>
-                            <td class="td-muted">${esc(c.label || "-")}</td>
-                            <td class="td-muted">${esc(formatTime(c.updated_at))}</td>
-                            <td>
-                              <div class="btn-group">
-                                <button type="button" class="btn btn-sm" data-cred-edit="${c.id}">更新</button>
-                                <button type="button" class="btn btn-sm btn-danger" data-cred-del="${c.id}">删除</button>
-                              </div>
-                            </td>
-                          </tr>
-                        `;
-                      })
-                      .join("")}
-                  </tbody>
-                </table>
-              </div>`
-        }
-      </div>
-    `;
-
-    document.getElementById("cred-add-btn")?.addEventListener("click", () => openCredentialModal(null));
-    root.querySelectorAll("[data-cred-edit]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const c = (snap.credentials || []).find((x) => String(x.id) === String(btn.dataset.credEdit));
-        if (c) openCredentialModal(c);
-      });
-    });
-    root.querySelectorAll("[data-cred-del]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.dataset.credDel;
-        const ok = await confirmDialog({
-          title: "删除 DNS API 凭证",
-          message: "删除后，使用该凭证的泛域名证书下次手动续签时需要重新提供 API 密钥。确定删除吗？",
-          confirmLabel: "删除凭证",
-          danger: true,
-        });
-        if (!ok) return;
-        try {
-          await apiDelete(`/api/certs/credentials/${id}`);
-          toast("已删除 DNS API 凭证", "ok");
-          await loadData(false);
-        } catch (err) {
-          toast(`删除失败：${err.message}`, "danger");
-        }
-      });
-    });
-  }
-
   function providerFieldsHTML(providerId, prefix = "cf-") {
     const prov = (snap.providers || []).find((p) => p.id === providerId);
     if (!prov) return "";
@@ -336,7 +414,7 @@ export function renderCertsPage(container, { navigate } = {}) {
   }
 
   function openCredentialModal(existing) {
-    const providers = snap.providers || [];
+    const providers = (snap && snap.providers) || [];
     const defaultProv = existing ? existing.provider : (providers[0]?.id || "dns_cf");
     const box = openModal({
       title: existing ? `更新 DNS API 凭证（${existing.root_domain}）` : "新增根域名 DNS API 凭证",
@@ -394,8 +472,8 @@ export function renderCertsPage(container, { navigate } = {}) {
     matchedCred = null;
     matchedRoot = "";
     issueMethod = "webroot";
-    const providers = snap.providers || [];
-    const creds = snap.credentials || [];
+    const providers = (snap && snap.providers) || [];
+    const creds = (snap && snap.credentials) || [];
     let debounceTimer = null;
 
     const box = openModal({
@@ -461,9 +539,12 @@ export function renderCertsPage(container, { navigate } = {}) {
           </div>
         </div>
 
-        <div class="alert info" style="margin-top:8px">
-          签发后自动执行 <code class="mono">--install-cert --ecc</code> 将证书落盘到 <code class="mono">/etc/ssl/vpshub/</code> 并配置续签后自动平滑重载 Caddy。
-        </div>
+        <details class="adv-box is-compact" style="margin-top:8px">
+          <summary><span class="adv-summary-label">查看安装路径与算法参数说明（ec-384 / --ecc）</span></summary>
+          <div class="adv-box-body">
+            <p class="field-hint" style="margin:0 0 8px">签发后自动执行 <code class="mono">--install-cert --ecc</code> 将证书落盘到 <code class="mono">/etc/ssl/vpshub/</code> 并配置续签后自动平滑重载 Caddy。</p>
+          </div>
+        </details>
 
         <div id="im-issue-log-wrap" class="hidden" style="margin-top:12px">
           <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px">签发执行日志（脱敏输出）：</div>
@@ -611,7 +692,8 @@ export function renderCertsPage(container, { navigate } = {}) {
   }
 
   async function openLogDrawer(id) {
-    const drawerRoot = document.getElementById("cert-drawer-root");
+    const drawerRoot = container.querySelector("#cert-drawer-root");
+    if (!drawerRoot) return;
     drawerRoot.innerHTML = `
       <div class="as-drawer-backdrop" id="cert-dr-bg"></div>
       <div class="as-drawer">
@@ -626,20 +708,54 @@ export function renderCertsPage(container, { navigate } = {}) {
       </div>
     `;
     const close = () => { drawerRoot.innerHTML = ""; };
-    document.getElementById("cert-dr-bg")?.addEventListener("click", close);
-    document.getElementById("cert-dr-close")?.addEventListener("click", close);
+    drawerRoot.querySelector("#cert-dr-bg")?.addEventListener("click", close);
+    drawerRoot.querySelector("#cert-dr-close")?.addEventListener("click", close);
     try {
       const res = await apiGet(`/api/certs/${id}/log`);
       const text = res.log || "（暂无日志记录）";
-      const pre = document.getElementById("cert-dr-pre");
+      const pre = drawerRoot.querySelector("#cert-dr-pre");
       if (pre) pre.textContent = text;
-      document.getElementById("cert-dr-copy")?.addEventListener("click", () => copyText(text, "已复制证书日志"));
+      drawerRoot.querySelector("#cert-dr-copy")?.addEventListener("click", () => copyText(text, "已复制证书日志"));
     } catch (err) {
-      const pre = document.getElementById("cert-dr-pre");
+      const pre = drawerRoot.querySelector("#cert-dr-pre");
       if (pre) pre.textContent = `读取日志失败：${err.message}`;
     }
   }
 
   loadData(false);
-  return () => { disposed = true; };
+
+  return () => {
+    disposed = true;
+  };
+}
+
+export function renderCertsPage(container, { navigate } = {}) {
+  container.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1>SSL 证书管理</h1>
+        <p class="page-desc">由 acme.sh 统一申请、安装到独立目录（/etc/ssl/vpshub/）并自动续签，Caddy 绝不参与证书申请。</p>
+      </div>
+      <div class="header-actions" id="cert-standalone-actions"></div>
+    </div>
+    <div id="cert-standalone-slot"></div>
+  `;
+  const actionsEl = container.querySelector("#cert-standalone-actions");
+  return mountCertsSection(container.querySelector("#cert-standalone-slot"), {
+    navigate,
+    mode: "certs",
+    onRegisterActions: (actions) => {
+      if (!actionsEl) return;
+      actionsEl.innerHTML = "";
+      actions.forEach((a) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `btn btn-sm ${a.className || ""}`.trim();
+        btn.textContent = a.label;
+        btn.disabled = Boolean(a.disabled);
+        btn.addEventListener("click", a.onClick);
+        actionsEl.appendChild(btn);
+      });
+    },
+  });
 }

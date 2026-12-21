@@ -37,6 +37,42 @@ function fmtMB(mb) {
   return `${Math.round(n)} MB`;
 }
 
+const STORE_GROUPS = [
+  {
+    id: "base_web",
+    label: "底座与建站",
+    description: "建站与证书核心组件（Caddy 随仓库快照维护、PHP 8.3 静态编译含 WebP、acme.sh 独立申请续签证书）。",
+    appIds: ["caddy", "php", "acme"],
+  },
+  {
+    id: "proxy_routing",
+    label: "代理与分流",
+    description: "TCP 443 核心代理底座（Xray）、UDP 高速抗审查（Hysteria 2）与固定版 dae 透明分流。",
+    appIds: ["xray", "hysteria", "dae"],
+  },
+  {
+    id: "drive_dl",
+    label: "网盘与下载",
+    description: "Telegram 网盘底座、专版 Rclone、OpenList 静态版、Aria2 与可选本机轻量 PostgreSQL。",
+    appIds: ["teldrive", "rclone", "openlist", "aria2", "postgresql"],
+  },
+  {
+    id: "keepalive",
+    label: "保活环境",
+    description: "定时无头浏览器保活所需依赖；低内存主机必须先开启 ≥ 2GB Swap。",
+    appIds: ["chromium"],
+  },
+];
+
+function resolveStoreGroup(app) {
+  const hit = STORE_GROUPS.find((g) => g.appIds.includes(app.id));
+  if (hit) return hit.id;
+  if (app.category === "proxy") return "proxy_routing";
+  if (app.category === "drive") return "drive_dl";
+  if (app.category === "keepalive") return "keepalive";
+  return "base_web";
+}
+
 export function renderAppstorePage(container, { navigate } = {}) {
   let disposed = false;
   let storeData = null;
@@ -55,7 +91,7 @@ export function renderAppstorePage(container, { navigate } = {}) {
     </div>
 
     <div id="as-summary"></div>
-    <div class="section-pills" id="as-cat-pills"></div>
+    <div class="pill-tabs" id="as-cat-pills" role="tablist" aria-label="软件分类"></div>
     <div id="as-body">
       <div class="card"><span class="td-muted">正在检测本机硬件、软件状态与前置条件...</span></div>
     </div>
@@ -64,7 +100,7 @@ export function renderAppstorePage(container, { navigate } = {}) {
 
   document.getElementById("as-refresh")?.addEventListener("click", () => loadApps(true));
   document.getElementById("as-goto-source")?.addEventListener("click", () => {
-    if (typeof navigate === "function") navigate("settings");
+    if (typeof navigate === "function") navigate("system/entry");
   });
 
   async function loadApps(showToast = false) {
@@ -86,7 +122,6 @@ export function renderAppstorePage(container, { navigate } = {}) {
     if (!storeData) return;
     const host = storeData.host || {};
     const pref = storeData.preferred_source || "alwaysdata";
-    const cats = storeData.categories || [];
     const apps = storeData.apps || [];
 
     const summaryEl = document.getElementById("as-summary");
@@ -113,12 +148,23 @@ export function renderAppstorePage(container, { navigate } = {}) {
       </div>
     `;
 
+    const grouped = STORE_GROUPS.map((g) => ({
+      ...g,
+      apps: apps.filter((a) => resolveStoreGroup(a) === g.id),
+    })).filter((g) => g.apps.length > 0);
+
     const pillsEl = document.getElementById("as-cat-pills");
-    const pillItems = [{ id: "all", label: "全部组件" }, ...cats.map((c) => ({ id: c.id, label: c.label.replace(/（.*）/, "") }))];
+    const pillItems = [
+      { id: "all", label: "全部软件", count: apps.length },
+      ...grouped.map((g) => ({ id: g.id, label: g.label, count: g.apps.length })),
+    ];
     pillsEl.innerHTML = pillItems
-      .map((p) => `<button type="button" class="pill-btn ${activeCategory === p.id ? "active" : ""}" data-cat="${esc(p.id)}">${esc(p.label)}</button>`)
+      .map(
+        (p) =>
+          `<button type="button" class="pill-tab ${activeCategory === p.id ? "active" : ""}" role="tab" aria-selected="${activeCategory === p.id}" data-cat="${esc(p.id)}">${esc(p.label)} <span class="pill-tab-badge">${p.count}</span></button>`
+      )
       .join("");
-    pillsEl.querySelectorAll(".pill-btn").forEach((btn) => {
+    pillsEl.querySelectorAll(".pill-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
         activeCategory = btn.dataset.cat || "all";
         renderAll();
@@ -126,18 +172,17 @@ export function renderAppstorePage(container, { navigate } = {}) {
     });
 
     const bodyEl = document.getElementById("as-body");
-    const visibleCats = activeCategory === "all" ? cats : cats.filter((c) => c.id === activeCategory);
-    bodyEl.innerHTML = visibleCats
-      .map((cat) => {
-        const list = apps.filter((a) => a.category === cat.id);
-        if (!list.length) return "";
+    const visibleGroups = activeCategory === "all" ? grouped : grouped.filter((g) => g.id === activeCategory);
+    bodyEl.innerHTML = visibleGroups
+      .map((grp) => {
+        const list = grp.apps;
         return `
           <section class="as-section">
             <div class="as-section-head">
-              <h2>${esc(cat.label)}</h2>
-              <p>${esc(cat.description)}</p>
+              <h2>${esc(grp.label)}</h2>
+              <p>${esc(grp.description)}</p>
             </div>
-            <div class="as-grid">
+            <div class="as-grid ${list.length === 1 ? "is-single" : ""}">
               ${list.map(renderAppCard).join("")}
             </div>
           </section>

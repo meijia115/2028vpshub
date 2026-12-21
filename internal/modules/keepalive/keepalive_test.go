@@ -409,6 +409,7 @@ func TestServiceReuseSessionDeferAndFailAlertWithPNG(t *testing.T) {
 	svc := NewService(st, audit.New(st), lock)
 	svc.ProfilesRoot = t.TempDir()
 	svc.PluginsDir = t.TempDir()
+	svc.DwellSleepFn = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
 	svc.HostProbe = func() appstore.HostFacts {
 		return appstore.HostFacts{MemTotalMB: 980, SwapTotalMB: 2048, DiskFreeMB: 8000}
 	}
@@ -588,6 +589,7 @@ func TestScheduleIntervalDaysMonthlyAndEvidence(t *testing.T) {
 	svc := NewService(st, audit.New(st), heavylock.New())
 	svc.ProfilesRoot = t.TempDir()
 	svc.PluginsDir = t.TempDir()
+	svc.DwellSleepFn = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
 	svc.HostProbe = func() appstore.HostFacts {
 		return appstore.HostFacts{MemTotalMB: 2048, SwapTotalMB: 2048, DiskFreeMB: 8000}
 	}
@@ -640,5 +642,153 @@ func TestScheduleIntervalDaysMonthlyAndEvidence(t *testing.T) {
 	gotPNG, err := svc.GetLatestScreenshot(context.Background(), task.ID)
 	if err != nil || !bytes.Equal(gotPNG, okPNG) {
 		t.Fatalf("expected ok screenshot saved, err=%v len=%d", err, len(gotPNG))
+	}
+}
+
+func TestDwellValidationMigrationAndRunnerLogging(t *testing.T) {
+	// 1. ValidateDwellRange 校验
+	if mn, mx, err := ValidateDwellRange(0, 0); err != nil || mn != 60 || mx != 600 {
+		t.Fatalf("expected 0/0 fallback to 60/600, got %d/%d err=%v", mn, mx, err)
+	}
+	if mn, mx, err := ValidateDwellRange(90, 240); err != nil || mn != 90 || mx != 240 {
+		t.Fatalf("expected valid 90/240, got %d/%d err=%v", mn, mx, err)
+	}
+	if _, _, err := ValidateDwellRange(30, 120); err == nil {
+		t.Fatal("expected min < 60 rejected")
+	}
+	if _, _, err := ValidateDwellRange(60, 700); err == nil {
+		t.Fatal("expected max > 600 rejected")
+	}
+	if _, _, err := ValidateDwellRange(300, 120); err == nil {
+		t.Fatal("expected min > max rejected")
+	}
+
+	// 2. 老库幂等迁移（模拟不含 dwell_min_sec / dwell_max_sec 的旧表）
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	st1, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 写入后删列无法直接用 SQLite 3.x 旧语法，重建为不含 dwell 列的旧结构
+	_, err = st1.DB().Exec(`DROP TABLE keepalive_tasks;
+		CREATE TABLE keepalive_tasks (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			template_id TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 0,
+			schedule_mode TEXT NOT NULL DEFAULT 'daily',
+			schedule_days_json TEXT NOT NULL DEFAULT '[]',
+			interval_days INTEGER NOT NULL DEFAULT 0,
+			day_of_month INTEGER NOT NULL DEFAULT 1,
+			window_start TEXT NOT NULL DEFAULT '08:00',
+			window_end TEXT NOT NULL DEFAULT '22:00',
+			credentials_json TEXT NOT NULL DEFAULT '{}',
+			steps_override_json TEXT NOT NULL DEFAULT '',
+			check_url_override TEXT NOT NULL DEFAULT '',
+			last_run_at TEXT NOT NULL DEFAULT '',
+			last_status TEXT NOT NULL DEFAULT '',
+			last_message TEXT NOT NULL DEFAULT '',
+			last_reused_session INTEGER NOT NULL DEFAULT 0,
+			next_run_at TEXT NOT NULL DEFAULT '',
+			defer_count INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		INSERT INTO keepalive_tasks (id, name, template_id, created_at, updated_at)
+		VALUES ('ka_old01', 'Legacy Task', 'alwaysdata', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st1.Close()
+
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen legacy db failed: %v", err)
+	}
+	defer st2.Close()
+
+	legacyRec, err := st2.GetKeepaliveTask(context.Background(), "ka_old01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacyRec.DwellMinSec != 60 || legacyRec.DwellMaxSec != 600 {
+		t.Fatalf("expected migrated default dwell 60-600, got %d-%d", legacyRec.DwellMinSec, legacyRec.DwellMaxSec)
+	}
+
+	// 3. 复用登录态路径随机停留日志（注入毫秒级 SleepFn）
+	var sleptTotal time.Duration
+	fastSleep := func(ctx context.Context, d time.Duration) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		sleptTotal += d
+		return nil
+	}
+	tpl, _ := FindTemplate(t.TempDir(), "alwaysdata")
+	reusedOut := ExecuteKeepaliveRun(context.Background(), RunInput{
+		TaskName:    "Reused Dwell",
+		Template:    tpl,
+		DwellMinSec: 120,
+		DwellMaxSec: 180,
+		RandIntFn:   func(n int) int { return 5 }, // => 125s
+		SleepFn:     fastSleep,
+		Driver: &mockDriver{
+			url: "https://admin.alwaysdata.com/dashboard",
+			evalFn: func(expr string) (string, error) {
+				if expr == "location.href" {
+					return "https://admin.alwaysdata.com/dashboard", nil
+				}
+				if strings.Contains(expr, "querySelector") {
+					return "OK", nil
+				}
+				return "OK", nil
+			},
+		},
+	})
+	if !reusedOut.OK || !reusedOut.ReusedSession {
+		t.Fatalf("expected reused session ok, got %+v", reusedOut)
+	}
+	if sleptTotal != 125*time.Second {
+		t.Fatalf("expected 125s virtual sleep, got %v", sleptTotal)
+	}
+	if !strings.Contains(strings.Join(reusedOut.Logs, "\n"), "登录后随机停留 125 秒（配置区间 120–180 秒）") {
+		t.Fatalf("missing dwell log in reused path: %v", reusedOut.Logs)
+	}
+
+	// 4. 新登录路径随机停留日志（使用 StepsOverride）
+	sleptTotal = 0
+	freshOut := ExecuteKeepaliveRun(context.Background(), RunInput{
+		TaskName:      "Fresh Dwell",
+		Template:      tpl,
+		StepsOverride: []Step{{Action: "goto", URL: "https://example.com/ok"}},
+		DwellMinSec:   60,
+		DwellMaxSec:   90,
+		RandIntFn:     func(n int) int { return 0 }, // => 60s
+		SleepFn:       fastSleep,
+		Driver:        &mockDriver{url: "https://example.com/ok"},
+	})
+	if !freshOut.OK || freshOut.ReusedSession {
+		t.Fatalf("expected fresh login ok, got %+v", freshOut)
+	}
+	if sleptTotal != 60*time.Second {
+		t.Fatalf("expected 60s virtual sleep, got %v", sleptTotal)
+	}
+	if !strings.Contains(strings.Join(freshOut.Logs, "\n"), "登录后随机停留 60 秒（配置区间 60–90 秒）") {
+		t.Fatalf("missing dwell log in fresh path: %v", freshOut.Logs)
+	}
+
+	// 5. ctx 取消立即中断停留
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelOut := ExecuteKeepaliveRun(cancelCtx, RunInput{
+		TaskName:      "Cancel Dwell",
+		Template:      tpl,
+		StepsOverride: []Step{{Action: "assert", URLContains: "example.com"}},
+		DwellMinSec:   60,
+		DwellMaxSec:   600,
+		Driver:        &mockDriver{url: "https://example.com"},
+	})
+	if cancelOut.OK || cancelOut.Err == nil {
+		t.Fatalf("expected canceled dwell to fail promptly, got %+v", cancelOut)
 	}
 }

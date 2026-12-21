@@ -86,6 +86,8 @@ type TaskView struct {
 	ScheduleDays      []int             `json:"schedule_days"`
 	IntervalDays      int               `json:"interval_days"`
 	DayOfMonth        int               `json:"day_of_month"`
+	DwellMinSec       int               `json:"dwell_min_sec"`
+	DwellMaxSec       int               `json:"dwell_max_sec"`
 	WindowStart       string            `json:"window_start"`
 	WindowEnd         string            `json:"window_end"`
 	Username          string            `json:"username"`
@@ -117,6 +119,8 @@ type SaveTaskRequest struct {
 	ScheduleDays     []int             `json:"schedule_days"`
 	IntervalDays     int               `json:"interval_days"`
 	DayOfMonth       int               `json:"day_of_month"`
+	DwellMinSec      int               `json:"dwell_min_sec"`
+	DwellMaxSec      int               `json:"dwell_max_sec"`
 	WindowStart      string            `json:"window_start"`
 	WindowEnd        string            `json:"window_end"`
 	Username         string            `json:"username"`
@@ -169,6 +173,7 @@ type Service struct {
 	Now               func() time.Time
 	PollEvery         time.Duration
 	RandIntFn         func(int) int
+	DwellSleepFn      func(ctx context.Context, d time.Duration) error
 
 	mu          sync.Mutex
 	runningTask string
@@ -580,6 +585,7 @@ func (s *Service) toTaskView(r store.KeepaliveTaskRecord, tplMap map[string]Temp
 		}
 		extras[k] = v
 	}
+	dwellMin, dwellMax := NormalizeDwellRange(r.DwellMinSec, r.DwellMaxSec)
 	return TaskView{
 		ID:                r.ID,
 		Name:              r.Name,
@@ -591,6 +597,8 @@ func (s *Service) toTaskView(r store.KeepaliveTaskRecord, tplMap map[string]Temp
 		ScheduleDays:      r.ScheduleDays,
 		IntervalDays:      r.IntervalDays,
 		DayOfMonth:        r.DayOfMonth,
+		DwellMinSec:       dwellMin,
+		DwellMaxSec:       dwellMax,
 		WindowStart:       r.WindowStart,
 		WindowEnd:         r.WindowEnd,
 		Username:          r.Credentials["username"],
@@ -762,6 +770,11 @@ func (s *Service) buildTaskRecord(id string, existing store.KeepaliveTaskRecord,
 		dayOfMonth = 1
 	}
 
+	dwellMin, dwellMax, err := ValidateDwellRange(req.DwellMinSec, req.DwellMaxSec)
+	if err != nil {
+		return store.KeepaliveTaskRecord{}, err
+	}
+
 	winStart := strings.TrimSpace(req.WindowStart)
 	if winStart == "" {
 		winStart = "08:00"
@@ -830,6 +843,8 @@ func (s *Service) buildTaskRecord(id string, existing store.KeepaliveTaskRecord,
 		ScheduleDays:      days,
 		IntervalDays:      intervalDays,
 		DayOfMonth:        dayOfMonth,
+		DwellMinSec:       dwellMin,
+		DwellMaxSec:       dwellMax,
 		WindowStart:       winStart,
 		WindowEnd:         winEnd,
 		Credentials:       creds,
@@ -944,13 +959,22 @@ func (s *Service) EnqueueManualRun(ctx context.Context, id, actor, clientIP stri
 func (s *Service) runJob(parentCtx context.Context, job queuedJob) {
 	defer s.finishJob()
 
-	ctx, cancel := context.WithTimeout(parentCtx, time.Duration(defaultRunTimeoutSec)*time.Second)
-	defer cancel()
-
-	task, err := s.Store.GetKeepaliveTask(ctx, job.taskID)
+	fetchCtx, fetchCancel := context.WithTimeout(parentCtx, 5*time.Second)
+	task, err := s.Store.GetKeepaliveTask(fetchCtx, job.taskID)
+	fetchCancel()
 	if err != nil {
 		return
 	}
+
+	runTimeout := time.Duration(defaultRunTimeoutSec) * time.Second
+	if task.DwellMaxSec > 0 {
+		need := time.Duration(task.DwellMaxSec+defaultRunTimeoutSec) * time.Second
+		if need > runTimeout {
+			runTimeout = need
+		}
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, runTimeout)
+	defer cancel()
 	cfg, _ := s.LoadSettings(ctx)
 	startedAt := s.now().UTC()
 
@@ -1042,6 +1066,10 @@ func (s *Service) runJob(parentCtx context.Context, job queuedJob) {
 		CheckURL:       task.CheckURLOverride,
 		StepsOverride:  stepsOverride,
 		DefaultTimeout: time.Duration(cfg.CaptchaTimeoutSec) * time.Second,
+		DwellMinSec:    task.DwellMinSec,
+		DwellMaxSec:    task.DwellMaxSec,
+		RandIntFn:      s.RandIntFn,
+		SleepFn:        s.DwellSleepFn,
 		Solver:         solver,
 		Driver:         drv,
 	})

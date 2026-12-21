@@ -872,25 +872,30 @@ func restorePanelDB(ctx context.Context, liveStore *store.Store, srcDBPath, dstD
 	mergeTables := []struct {
 		table        string
 		cols         string
-		fallbackCols string
+		fallbackCols []string
 	}{
-		{"dns_credentials", "id, root_domain, provider, label, secrets_json, created_at, updated_at", ""},
-		{"certificates", "id, domain, alt_domains, root_domain, method, dns_provider, dns_credential_id, key_type, cert_path, key_path, status, last_log, last_issued_at, last_renewed_at, created_at, updated_at", ""},
-		{"sites", "id, domain, mode, enabled, root_dir, cert_domain, cert_path, key_path, rewrite_template, rewrite_custom, php_upload_mb, php_timeout_sec, proxy_template, proxy_upstream, proxy_insecure_skip_verify, proxy_flush_interval, proxy_read_timeout_sec, proxy_write_timeout_sec, proxy_max_body_mb, proxy_headers_json, is_panel, notes, created_at, updated_at", ""},
-		{"firewall_rules", "id, protocol, port_spec, action, comment, created_at", ""},
-		{"recovery_codes", "id, code_hash, used_at", ""},
-		{"traffic_cycles", "cycle_key, iface, accumulated_tx_bytes, last_kernel_tx_bytes, last_sampled_at, alerted_thresholds, guard_triggered, guard_action, updated_at", ""},
+		{"dns_credentials", "id, root_domain, provider, label, secrets_json, created_at, updated_at", nil},
+		{"certificates", "id, domain, alt_domains, root_domain, method, dns_provider, dns_credential_id, key_type, cert_path, key_path, status, last_log, last_issued_at, last_renewed_at, created_at, updated_at", nil},
+		{"sites", "id, domain, mode, enabled, root_dir, cert_domain, cert_path, key_path, rewrite_template, rewrite_custom, php_upload_mb, php_timeout_sec, proxy_template, proxy_upstream, proxy_insecure_skip_verify, proxy_flush_interval, proxy_read_timeout_sec, proxy_write_timeout_sec, proxy_max_body_mb, proxy_headers_json, is_panel, notes, created_at, updated_at", nil},
+		{"firewall_rules", "id, protocol, port_spec, action, comment, created_at", nil},
+		{"recovery_codes", "id, code_hash, used_at", nil},
+		{"traffic_cycles", "cycle_key, iface, accumulated_tx_bytes, last_kernel_tx_bytes, last_sampled_at, alerted_thresholds, guard_triggered, guard_action, updated_at", nil},
 		{
 			"keepalive_tasks",
-			"id, name, template_id, enabled, schedule_mode, schedule_days_json, interval_days, day_of_month, window_start, window_end, credentials_json, steps_override_json, check_url_override, last_run_at, last_status, last_message, last_reused_session, next_run_at, defer_count, created_at, updated_at",
-			"id, name, template_id, enabled, schedule_mode, schedule_days_json, window_start, window_end, credentials_json, steps_override_json, check_url_override, last_run_at, last_status, last_message, last_reused_session, next_run_at, defer_count, created_at, updated_at",
+			"id, name, template_id, enabled, schedule_mode, schedule_days_json, interval_days, day_of_month, dwell_min_sec, dwell_max_sec, window_start, window_end, credentials_json, steps_override_json, check_url_override, last_run_at, last_status, last_message, last_reused_session, next_run_at, defer_count, created_at, updated_at",
+			[]string{
+				"id, name, template_id, enabled, schedule_mode, schedule_days_json, interval_days, day_of_month, window_start, window_end, credentials_json, steps_override_json, check_url_override, last_run_at, last_status, last_message, last_reused_session, next_run_at, defer_count, created_at, updated_at",
+				"id, name, template_id, enabled, schedule_mode, schedule_days_json, window_start, window_end, credentials_json, steps_override_json, check_url_override, last_run_at, last_status, last_message, last_reused_session, next_run_at, defer_count, created_at, updated_at",
+			},
 		},
 	}
 
 	for _, mt := range mergeTables {
 		if err := copySQLiteTable(ctx, srcStore.DB(), liveStore.DB(), mt.table, mt.cols); err != nil {
-			if mt.fallbackCols != "" {
-				_ = copySQLiteTable(ctx, srcStore.DB(), liveStore.DB(), mt.table, mt.fallbackCols)
+			for _, fb := range mt.fallbackCols {
+				if fbErr := copySQLiteTable(ctx, srcStore.DB(), liveStore.DB(), mt.table, fb); fbErr == nil {
+					break
+				}
 			}
 			// 旧备份可能没有新表（如 keepalive_tasks / traffic_cycles / recovery_codes），忽略缺表错误
 			continue

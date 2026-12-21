@@ -2,11 +2,19 @@ package keepalive
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"time"
+)
+
+const (
+	// DefaultDwellMinSec / DefaultDwellMaxSec 定义登录后随机停留的允许范围与默认值（秒）。
+	DefaultDwellMinSec = 60
+	DefaultDwellMaxSec = 600
 )
 
 // BrowserDriver 抽象单次浏览器交互能力（生产使用 ChromiumSession，单测可注入替身）。
@@ -32,8 +40,142 @@ type RunInput struct {
 	CheckURL       string
 	StepsOverride  []Step
 	DefaultTimeout time.Duration
+	DwellMinSec    int
+	DwellMaxSec    int
+	RandIntFn      func(int) int
+	SleepFn        func(ctx context.Context, d time.Duration) error
 	Solver         CaptchaSolver
 	Driver         BrowserDriver
+}
+
+// NormalizeDwellRange 将老记录的 0 值回退到默认 60–600 秒并保证合法区间。
+func NormalizeDwellRange(minSec, maxSec int) (int, int) {
+	if minSec <= 0 && maxSec <= 0 {
+		return DefaultDwellMinSec, DefaultDwellMaxSec
+	}
+	if minSec <= 0 {
+		minSec = DefaultDwellMinSec
+	}
+	if maxSec <= 0 {
+		maxSec = DefaultDwellMaxSec
+	}
+	if minSec < DefaultDwellMinSec {
+		minSec = DefaultDwellMinSec
+	}
+	if minSec > DefaultDwellMaxSec {
+		minSec = DefaultDwellMaxSec
+	}
+	if maxSec < DefaultDwellMinSec {
+		maxSec = DefaultDwellMinSec
+	}
+	if maxSec > DefaultDwellMaxSec {
+		maxSec = DefaultDwellMaxSec
+	}
+	if minSec > maxSec {
+		maxSec = minSec
+	}
+	return minSec, maxSec
+}
+
+// ValidateDwellRange 校验 API 传入的登录后随机停留区间（两者全 0 时回退默认 60–600 秒）。
+func ValidateDwellRange(minSec, maxSec int) (int, int, error) {
+	if minSec == 0 && maxSec == 0 {
+		return DefaultDwellMinSec, DefaultDwellMaxSec, nil
+	}
+	if minSec == 0 {
+		minSec = DefaultDwellMinSec
+	}
+	if maxSec == 0 {
+		maxSec = DefaultDwellMaxSec
+	}
+	if minSec < DefaultDwellMinSec || minSec > DefaultDwellMaxSec {
+		return 0, 0, fmt.Errorf("登录后最短停留时间须在 %d–%d 秒之间", DefaultDwellMinSec, DefaultDwellMaxSec)
+	}
+	if maxSec < DefaultDwellMinSec || maxSec > DefaultDwellMaxSec {
+		return 0, 0, fmt.Errorf("登录后最长停留时间须在 %d–%d 秒之间", DefaultDwellMinSec, DefaultDwellMaxSec)
+	}
+	if minSec > maxSec {
+		return 0, 0, errors.New("登录后最短停留时间不能大于最长停留时间")
+	}
+	return minSec, maxSec, nil
+}
+
+func defaultSleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func randomIntN(n int, custom func(int) int) int {
+	if n <= 1 {
+		return 0
+	}
+	if custom != nil {
+		v := custom(n)
+		if v < 0 {
+			return 0
+		}
+		if v >= n {
+			return n - 1
+		}
+		return v
+	}
+	bi, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		return 0
+	}
+	return int(bi.Int64())
+}
+
+func performRandomDwell(ctx context.Context, in RunInput, logf func(string, ...any)) error {
+	minSec, maxSec := NormalizeDwellRange(in.DwellMinSec, in.DwellMaxSec)
+	span := maxSec - minSec + 1
+	dwellSec := minSec + randomIntN(span, in.RandIntFn)
+	sleepFn := in.SleepFn
+	if sleepFn == nil {
+		sleepFn = defaultSleepCtx
+	}
+
+	logf("登录后随机停留 %d 秒（配置区间 %d–%d 秒）", dwellSec, minSec, maxSec)
+
+	// 拆分为 2–4 段并穿插轻度滚动，模拟真人停留且支持 ctx 立即取消
+	segments := 1
+	if dwellSec >= 180 {
+		segments = 4
+	} else if dwellSec >= 90 {
+		segments = 3
+	} else if dwellSec >= 20 {
+		segments = 2
+	}
+	baseSec := dwellSec / segments
+	remSec := dwellSec % segments
+	for i := 0; i < segments; i++ {
+		seg := baseSec
+		if i == segments-1 {
+			seg += remSec
+		}
+		if seg > 0 {
+			if err := sleepFn(ctx, time.Duration(seg)*time.Second); err != nil {
+				return err
+			}
+		}
+		if i < segments-1 && in.Driver != nil {
+			expr := `window.scrollBy({top: Math.floor(window.innerHeight*0.35), behavior:'smooth'}); 'OK'`
+			if i%2 == 1 {
+				expr = `window.scrollTo({top: 0, behavior:'smooth'}); 'OK'`
+			}
+			_, _ = in.Driver.EvalString(ctx, expr)
+		}
+	}
+	return nil
 }
 
 // RunOutcome 描述单次执行结果与脱敏步骤日志。
@@ -121,6 +263,9 @@ func ExecuteKeepaliveRun(ctx context.Context, in RunInput) RunOutcome {
 						return fail(err, fmt.Sprintf("已登录态浏览第 %d 步失败", i+1))
 					}
 				}
+				if err := performRandomDwell(ctx, in, logf); err != nil {
+					return fail(err, "登录后随机停留被取消")
+				}
 				out.OK = true
 				out.Summary = "已复用有效登录态完成轻度浏览保活"
 				captureEvidence("凭证")
@@ -145,6 +290,10 @@ func ExecuteKeepaliveRun(ctx context.Context, in RunInput) RunOutcome {
 			}
 			return fail(err, fmt.Sprintf("执行第 %d 步（%s）失败：%v", i+1, st.Action, err))
 		}
+	}
+
+	if err := performRandomDwell(ctx, in, logf); err != nil {
+		return fail(err, "登录后随机停留被取消")
 	}
 
 	out.OK = true

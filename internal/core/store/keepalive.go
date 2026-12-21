@@ -18,6 +18,8 @@ type KeepaliveTaskRecord struct {
 	ScheduleDays      []int             `json:"schedule_days"` // weekly 模式使用：0=周日..6=周六
 	IntervalDays      int               `json:"interval_days"` // interval_days 模式使用：1..90
 	DayOfMonth        int               `json:"day_of_month"`  // monthly 模式使用：1..28
+	DwellMinSec       int               `json:"dwell_min_sec"` // 登录后随机停留最小秒数（60..600）
+	DwellMaxSec       int               `json:"dwell_max_sec"` // 登录后随机停留最大秒数（60..600）
 	WindowStart       string            `json:"window_start"`  // HH:MM
 	WindowEnd         string            `json:"window_end"`    // HH:MM
 	Credentials       map[string]string `json:"credentials"`
@@ -57,7 +59,7 @@ type KeepaliveRunRecord struct {
 func (s *Store) ListKeepaliveTasks(ctx context.Context) ([]KeepaliveTaskRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, template_id, enabled, schedule_mode, schedule_days_json,
-		       interval_days, day_of_month,
+		       interval_days, day_of_month, dwell_min_sec, dwell_max_sec,
 		       window_start, window_end, credentials_json, steps_override_json,
 		       check_url_override, last_run_at, last_status, last_message,
 		       last_reused_session, next_run_at, defer_count, created_at, updated_at
@@ -84,7 +86,7 @@ func (s *Store) ListKeepaliveTasks(ctx context.Context) ([]KeepaliveTaskRecord, 
 func (s *Store) GetKeepaliveTask(ctx context.Context, id string) (KeepaliveTaskRecord, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, name, template_id, enabled, schedule_mode, schedule_days_json,
-		       interval_days, day_of_month,
+		       interval_days, day_of_month, dwell_min_sec, dwell_max_sec,
 		       window_start, window_end, credentials_json, steps_override_json,
 		       check_url_override, last_run_at, last_status, last_message,
 		       last_reused_session, next_run_at, defer_count, created_at, updated_at
@@ -127,14 +129,28 @@ func (s *Store) UpsertKeepaliveTask(ctx context.Context, rec KeepaliveTaskRecord
 	if rec.LastReusedSession {
 		reusedInt = 1
 	}
+	if rec.DwellMinSec == 0 && rec.DwellMaxSec == 0 {
+		rec.DwellMinSec = 60
+		rec.DwellMaxSec = 600
+	} else {
+		if rec.DwellMinSec == 0 {
+			rec.DwellMinSec = 60
+		}
+		if rec.DwellMaxSec == 0 {
+			rec.DwellMaxSec = 600
+		}
+		if rec.DwellMinSec > rec.DwellMaxSec {
+			rec.DwellMaxSec = rec.DwellMinSec
+		}
+	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO keepalive_tasks (
 			id, name, template_id, enabled, schedule_mode, schedule_days_json,
-			interval_days, day_of_month,
+			interval_days, day_of_month, dwell_min_sec, dwell_max_sec,
 			window_start, window_end, credentials_json, steps_override_json,
 			check_url_override, last_run_at, last_status, last_message,
 			last_reused_session, next_run_at, defer_count, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			template_id = excluded.template_id,
@@ -143,6 +159,8 @@ func (s *Store) UpsertKeepaliveTask(ctx context.Context, rec KeepaliveTaskRecord
 			schedule_days_json = excluded.schedule_days_json,
 			interval_days = excluded.interval_days,
 			day_of_month = excluded.day_of_month,
+			dwell_min_sec = excluded.dwell_min_sec,
+			dwell_max_sec = excluded.dwell_max_sec,
 			window_start = excluded.window_start,
 			window_end = excluded.window_end,
 			credentials_json = excluded.credentials_json,
@@ -157,7 +175,7 @@ func (s *Store) UpsertKeepaliveTask(ctx context.Context, rec KeepaliveTaskRecord
 			updated_at = excluded.updated_at
 	`,
 		rec.ID, rec.Name, rec.TemplateID, enInt, rec.ScheduleMode, string(daysJSON),
-		rec.IntervalDays, rec.DayOfMonth,
+		rec.IntervalDays, rec.DayOfMonth, rec.DwellMinSec, rec.DwellMaxSec,
 		rec.WindowStart, rec.WindowEnd, string(credJSON), rec.StepsOverrideJSON,
 		rec.CheckURLOverride, rec.LastRunAt, rec.LastStatus, rec.LastMessage,
 		reusedInt, rec.NextRunAt, rec.DeferCount, rec.CreatedAt, rec.UpdatedAt,
@@ -296,7 +314,7 @@ func scanKeepaliveTask(row keepaliveRowScanner) (KeepaliveTaskRecord, error) {
 	var daysJSON, credJSON string
 	if err := row.Scan(
 		&rec.ID, &rec.Name, &rec.TemplateID, &enInt, &rec.ScheduleMode, &daysJSON,
-		&rec.IntervalDays, &rec.DayOfMonth,
+		&rec.IntervalDays, &rec.DayOfMonth, &rec.DwellMinSec, &rec.DwellMaxSec,
 		&rec.WindowStart, &rec.WindowEnd, &credJSON, &rec.StepsOverrideJSON,
 		&rec.CheckURLOverride, &rec.LastRunAt, &rec.LastStatus, &rec.LastMessage,
 		&reusedInt, &rec.NextRunAt, &rec.DeferCount, &rec.CreatedAt, &rec.UpdatedAt,
@@ -305,6 +323,20 @@ func scanKeepaliveTask(row keepaliveRowScanner) (KeepaliveTaskRecord, error) {
 	}
 	if rec.DayOfMonth < 1 || rec.DayOfMonth > 28 {
 		rec.DayOfMonth = 1
+	}
+	if rec.DwellMinSec == 0 && rec.DwellMaxSec == 0 {
+		rec.DwellMinSec = 60
+		rec.DwellMaxSec = 600
+	} else {
+		if rec.DwellMinSec == 0 {
+			rec.DwellMinSec = 60
+		}
+		if rec.DwellMaxSec == 0 {
+			rec.DwellMaxSec = 600
+		}
+		if rec.DwellMinSec > rec.DwellMaxSec {
+			rec.DwellMaxSec = rec.DwellMinSec
+		}
 	}
 	rec.Enabled = enInt != 0
 	rec.LastReusedSession = reusedInt != 0

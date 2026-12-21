@@ -1,6 +1,7 @@
 import { apiGet, apiPost } from "../api.js";
 import { copyText, esc, toast } from "../ui.js";
 import { mountHysteriaSection } from "./proxy_hysteria.js";
+import { mountDaeSection, mountTrafficSection } from "./routing.js";
 
 function splitLines(text) {
   return String(text || "")
@@ -24,76 +25,56 @@ function limitFromInputs(afterVal, rateVal, burstVal) {
   return { afterBytes, bytesPerSec, burstBytesPerSec };
 }
 
-export function renderProxyPage(container, { navigate } = {}) {
+function renderHeaderActions(el, actions) {
+  if (!el) return;
+  el.innerHTML = "";
+  (actions || []).forEach((a) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `btn btn-sm ${a.className || ""}`.trim();
+    btn.textContent = a.label;
+    btn.disabled = Boolean(a.disabled);
+    btn.addEventListener("click", a.onClick);
+    el.appendChild(btn);
+  });
+}
+
+function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
   let disposed = false;
   let snap = null;
-  let draftSecrets = null; // 仅点击“生成新密钥”后暂存在前端，保存才落盘
+  let draftSecrets = null;
   let reloadRefreshTimer = null;
-  let cleanupHysteria = null;
-  let activeTab = "xray";
-  try {
-    const hashTab = window.location.hash.includes("tab=hysteria") ? "hysteria" : window.location.hash.includes("tab=xray") ? "xray" : "";
-    const savedTab = window.sessionStorage.getItem("vpshub_proxy_tab") || "";
-    if (hashTab === "hysteria" || (!hashTab && savedTab === "hysteria")) {
-      activeTab = "hysteria";
-    }
-  } catch {
-    // ignore storage error
+
+  container.innerHTML = `<div class="card"><span class="td-muted">正在加载 Xray 运行状态与本机公开站点...</span></div>`;
+
+  if (typeof onRegisterActions === "function") {
+    onRegisterActions([
+      { label: "↻ 刷新状态", onClick: () => loadStatus(true) },
+      { label: "🎲 预览生成新密钥", onClick: () => generateSecrets() },
+    ]);
   }
 
-  container.innerHTML = `
-    <div class="page-header">
-      <div>
-        <h1>代理服务</h1>
-        <p class="page-desc">双协议并行管理：Xray v26.11.9（443/TCP）与 Hysteria 2（默认 443/UDP），协议互不冲突。</p>
-      </div>
-      <div class="header-actions">
-        <button type="button" class="btn btn-sm" id="px-refresh">↻ 刷新状态</button>
-      </div>
-    </div>
-
-    <div class="px-tabs" role="tablist" aria-label="代理协议切换">
-      <button type="button" class="px-tab ${activeTab === "xray" ? "active" : ""}" role="tab" data-px-tab="xray" aria-selected="${activeTab === "xray"}">Xray (REALITY · 443/TCP)</button>
-      <button type="button" class="px-tab ${activeTab === "hysteria" ? "active" : ""}" role="tab" data-px-tab="hysteria" aria-selected="${activeTab === "hysteria"}">Hysteria 2 (HTTP/3 · 443/UDP)</button>
-    </div>
-
-    <div id="px-tab-xray" class="${activeTab === "xray" ? "" : "hidden"}">
-      <div id="px-root">
-        <div class="card"><span class="td-muted">正在加载 Xray 运行状态与本机公开站点...</span></div>
-      </div>
-    </div>
-
-    <div id="px-tab-hysteria" class="${activeTab === "hysteria" ? "" : "hidden"}">
-      <div id="px-hysteria-slot"></div>
-    </div>
-  `;
-
-  function setTab(tab) {
-    activeTab = tab === "hysteria" ? "hysteria" : "xray";
+  async function generateSecrets() {
     try {
-      window.sessionStorage.setItem("vpshub_proxy_tab", activeTab);
-    } catch {
-      // ignore storage error
+      const res = await apiPost("/api/proxy/xray/generate", {});
+      draftSecrets = res.data;
+      const box = container.querySelector("#px-draft-secrets");
+      if (box) {
+        box.classList.remove("hidden");
+        box.innerHTML = `
+          <strong>已生成新密钥预览（尚未写入配置文件，点击下方“保存”才生效）：</strong>
+          <div class="mono" style="font-size:11.5px;margin-top:4px;word-break:break-all">
+            UUID: ${esc(draftSecrets.uuid)}<br/>
+            PublicKey: ${esc(draftSecrets.public_key)}<br/>
+            ShortID: ${esc(draftSecrets.short_id)}
+          </div>
+        `;
+      }
+      toast("已生成新的 X25519 密钥、UUID 与 ShortID 预览", "ok");
+    } catch (err) {
+      toast(`生成密钥失败：${err.message}`, "danger");
     }
-    container.querySelectorAll("[data-px-tab]").forEach((btn) => {
-      const isAct = btn.dataset.pxTab === activeTab;
-      btn.classList.toggle("active", isAct);
-      btn.setAttribute("aria-selected", String(isAct));
-    });
-    document.getElementById("px-tab-xray")?.classList.toggle("hidden", activeTab !== "xray");
-    document.getElementById("px-tab-hysteria")?.classList.toggle("hidden", activeTab !== "hysteria");
   }
-
-  container.querySelectorAll("[data-px-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => setTab(btn.dataset.pxTab));
-  });
-
-  const hySlotInit = document.getElementById("px-hysteria-slot");
-  if (hySlotInit) {
-    cleanupHysteria = mountHysteriaSection(hySlotInit, { navigate });
-  }
-
-  document.getElementById("px-refresh")?.addEventListener("click", () => loadStatus(true));
 
   async function loadStatus(showToast = false) {
     try {
@@ -105,10 +86,7 @@ export function renderProxyPage(container, { navigate } = {}) {
       if (showToast) toast("已刷新 Xray 配置与运行状态", "ok", 2200);
     } catch (err) {
       if (disposed) return;
-      const root = document.getElementById("px-root");
-      if (root) {
-        root.innerHTML = `<div class="alert danger">加载代理服务状态失败：${esc(err.message)}</div>`;
-      }
+      container.innerHTML = `<div class="alert danger">加载代理服务状态失败：${esc(err.message)}</div>`;
     }
   }
 
@@ -119,9 +97,28 @@ export function renderProxyPage(container, { navigate } = {}) {
     }, Math.max(delayMs + 500, 2000));
   }
 
+  function renderClientRow(c, idx) {
+    return `
+      <div class="px-client-row" data-client-row>
+        <input type="text" class="mono" data-client-uuid placeholder="UUID（留空点右侧按钮生成）" value="${esc(c.id || "")}" />
+        <input type="text" data-client-email placeholder="用户备注（选填）" value="${esc(c.email || "")}" />
+        <button type="button" class="btn btn-sm" data-client-gen title="生成随机 UUID">生成</button>
+        <button type="button" class="btn btn-sm btn-danger" data-client-del ${idx === 0 ? 'title="移除此行"' : ""}>删除</button>
+      </div>
+    `;
+  }
+
+  function randomUUIDFallback() {
+    if (crypto && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (ch) => {
+      const r = (Math.random() * 16) | 0;
+      const v = ch === "x" ? r : (r & 0x3) | 0x8;
+      return v.toString(16);
+    });
+  }
+
   function renderAll() {
-    const root = document.getElementById("px-root");
-    if (!root || !snap) return;
+    if (!snap) return;
 
     const st = snap.state || {};
     const meta = snap.meta || {};
@@ -175,23 +172,15 @@ export function renderProxyPage(container, { navigate } = {}) {
       `);
     }
 
-    const shareSectionHTML = snap.configured ? `
-      <div class="card px-section">
-        <div class="card-head">
-          <div>
-            <h2>客户端分享链接与离线二维码</h2>
-            <p class="card-sub">由后端纯 Go 离线生成，不请求任何第三方二维码接口。扫码或复制即可导入主流客户端。</p>
-          </div>
-          <span class="badge ${st.scheme === "xhttp" ? "accent" : "ok"}">${st.scheme === "xhttp" ? "VLESS + REALITY + XHTTP" : "VLESS + REALITY + Vision"}</span>
-        </div>
-        ${snap.server_address_missing ? `<div class="alert warn" style="margin-bottom:12px">当前使用外部公共伪装目标，且尚未填写「服务器公网 IP / 域名」。请先在下方填写后保存，再生成可扫码的完整二维码。</div>` : ""}
+    const shareBodyHTML = snap.configured
+      ? `${snap.server_address_missing ? `<div class="alert warn" style="margin-bottom:10px">当前使用外部公共伪装目标，且尚未填写「连接地址」。请先在左侧填写后保存，再生成完整二维码。</div>` : ""}
         <div class="px-links-grid">
           ${links.map((item, idx) => `
             <div class="px-link-card">
               <div class="px-link-meta">
                 <div>
                   <strong>用户 ${idx + 1}${item.email ? `（${esc(item.email)}）` : ""}</strong>
-                  <div class="mono td-muted" style="font-size:11.5px;margin-top:2px">UUID：${esc(item.uuid)}</div>
+                  <div class="mono td-muted" style="font-size:11px;margin-top:2px;word-break:break-all">UUID：${esc(item.uuid)}</div>
                 </div>
                 <button type="button" class="btn btn-sm btn-primary" data-copy-link="${idx}">复制链接</button>
               </div>
@@ -204,154 +193,154 @@ export function renderProxyPage(container, { navigate } = {}) {
             </div>
           `).join("")}
         </div>
-        <div class="kv-grid" style="margin-top:12px">
-          <div class="kv-item"><div class="kv-label">公钥（PublicKey / pbk）</div><div class="kv-val mono" style="font-size:12px;word-break:break-all">${esc(st.public_key || "—")}</div></div>
-          <div class="kv-item"><div class="kv-label">伪装域名（SNI）</div><div class="kv-val mono" style="font-size:12px">${esc((st.server_names || []).join(", ") || "—")}</div></div>
-          <div class="kv-item"><div class="kv-label">回落目标（target / xver）</div><div class="kv-val mono" style="font-size:12px">${esc(st.target || "—")} / xver=${esc(st.xver)}</div></div>
-          <div class="kv-item"><div class="kv-label">ShortID（sid）</div><div class="kv-val mono" style="font-size:12px">${esc((st.short_ids || [])[0] || "—")}</div></div>
-        </div>
-      </div>
-    ` : "";
+        <div class="status-list" style="margin-top:12px">
+          <div class="status-kv"><span class="k">公钥（pbk）</span><span class="v" style="font-size:11.5px">${esc(st.public_key || "—")}</span></div>
+          <div class="status-kv"><span class="k">SNI / 回落</span><span class="v" style="font-size:11.5px">${esc((st.server_names || []).join(", ") || "—")} → ${esc(st.target || "—")} (xver=${esc(st.xver)})</span></div>
+          <div class="status-kv"><span class="k">ShortID（sid）</span><span class="v" style="font-size:11.5px">${esc((st.short_ids || [])[0] || "—")}</span></div>
+        </div>`
+      : `<div class="empty-box">保存配置后，此处将自动展示分享链接、纯 Go 离线二维码及关键参数摘要。</div>`;
 
-    root.innerHTML = `
-      <div class="card m2-status-strip">
-        <div class="kv-grid">
-          <div class="kv-item">
-            <div class="kv-label">Xray 服务状态</div>
-            <div class="kv-val">
-              <span class="badge ${snap.service_active ? "ok" : "warn"}">${snap.service_active ? "运行中" : esc(snap.service_status || "未运行")}</span>
-            </div>
-          </div>
-          <div class="kv-item">
-            <div class="kv-label">节点配置状态</div>
-            <div class="kv-val">
-              <span class="badge ${snap.configured ? "ok" : "muted"}">${snap.configured ? "已配置（443）" : "初始无节点"}</span>
-            </div>
-          </div>
-          <div class="kv-item">
-            <div class="kv-label">Xray 版本</div>
-            <div class="kv-val mono" style="font-size:12px">${esc(snap.xray_version || "未检测到二进制")}</div>
-          </div>
-          <div class="kv-item">
-            <div class="kv-label">配置文件路径</div>
-            <div class="kv-val mono" style="font-size:11.5px;word-break:break-all">${esc(snap.config_path || "/usr/local/etc/xray/config.json")}</div>
-          </div>
-        </div>
-      </div>
-
+    container.innerHTML = `
       ${banners.join("")}
-      ${shareSectionHTML}
 
-      <div class="card px-section">
-        <div class="card-head">
-          <div>
-            <h2>Xray 小白一键强抗审查模式（默认推荐）</h2>
-            <p class="card-sub">自动使用 Xray v26.11.9 官方参数（<span class="mono">method: "raw"</span> 或 <span class="mono">method: "xhttp"</span>），自偷本机站点时自动开启 <span class="mono">127.0.0.1:8443</span> + <span class="mono">xver: 1</span> 透传真实访客 IP。</p>
-          </div>
-          <button type="button" class="btn btn-sm" id="px-gen-btn">🎲 预览生成新密钥</button>
-        </div>
-
-        <form id="px-simple-form">
-          <div class="form-group">
-            <label>选择抗审查方案</label>
-            <div class="m2-radio-row">
-              <label class="m2-radio-card ${activeScheme === "vision" ? "active" : ""}" data-px-scheme="vision">
-                <input type="radio" name="px-scheme" value="vision" ${activeScheme === "vision" ? "checked" : ""} />
-                <div>
-                  <strong>方案 1：VLESS + REALITY + Vision（主推）</strong>
-                  <div class="field-hint">官方 <span class="mono">method: "raw"</span> + <span class="mono">xtls-rprx-vision</span>，延迟低、兼容性最佳。</div>
-                </div>
-              </label>
-              <label class="m2-radio-card ${activeScheme === "xhttp" ? "active" : ""}" data-px-scheme="xhttp">
-                <input type="radio" name="px-scheme" value="xhttp" ${activeScheme === "xhttp" ? "checked" : ""} />
-                <div>
-                  <strong>方案 2：VLESS + REALITY + XHTTP（备选）</strong>
-                  <div class="field-hint">官方 <span class="mono">method: "xhttp"</span> + <span class="mono">xhttpSettings</span>（禁用过时 splithttp），适合特殊网络环境。</div>
-                </div>
-              </label>
+      <div class="grid-2-1">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Xray 小白一键强抗审查模式（443/TCP）</h2>
+              <p class="card-sub">自偷本机站点时自动开启 <span class="mono">127.0.0.1:8443</span> + <span class="mono">xver: 1</span> 透传真实访客 IP。</p>
             </div>
+            <button type="button" class="btn btn-sm" id="px-gen-btn">🎲 生成新密钥</button>
           </div>
 
-          <div class="form-group">
-            <label>选择 REALITY 伪装目标</label>
-            <div class="m2-radio-row">
-              <label class="m2-radio-card ${defaultTargetType === "self_steal" ? "active" : ""} ${candidates.length === 0 ? "is-disabled" : ""}" data-px-ttype="self_steal">
-                <input type="radio" name="px-ttype" value="self_steal" ${defaultTargetType === "self_steal" ? "checked" : ""} ${candidates.length === 0 ? "disabled" : ""} />
-                <div>
-                  <strong>自偷本机公开站点（推荐）</strong>
-                  <div class="field-hint">自动写入 <span class="mono">target: "127.0.0.1:8443"</span> 与 <span class="mono">xver: 1</span>，与同机多站点共存且保留真实访客 IP。</div>
-                </div>
-              </label>
-              <label class="m2-radio-card ${defaultTargetType === "external" ? "active" : ""}" data-px-ttype="external">
-                <input type="radio" name="px-ttype" value="external" ${defaultTargetType === "external" ? "checked" : ""} />
-                <div>
-                  <strong>外部公共伪装目标（未建站时可用）</strong>
-                  <div class="field-hint">自动写入 <span class="mono">xver: 0</span>，无需提前建站即可开箱使用。</div>
-                </div>
-              </label>
+          <form id="px-simple-form">
+            <div class="form-group">
+              <label>选择抗审查方案</label>
+              <div class="m2-radio-row">
+                <label class="m2-radio-card ${activeScheme === "vision" ? "active" : ""}" data-px-scheme="vision">
+                  <input type="radio" name="px-scheme" value="vision" ${activeScheme === "vision" ? "checked" : ""} />
+                  <div>
+                    <strong>VLESS + REALITY + Vision（主推）</strong>
+                    <div class="field-hint"><span class="mono">method: "raw"</span> + <span class="mono">xtls-rprx-vision</span>，延迟低。</div>
+                  </div>
+                </label>
+                <label class="m2-radio-card ${activeScheme === "xhttp" ? "active" : ""}" data-px-scheme="xhttp">
+                  <input type="radio" name="px-scheme" value="xhttp" ${activeScheme === "xhttp" ? "checked" : ""} />
+                  <div>
+                    <strong>VLESS + REALITY + XHTTP（备选）</strong>
+                    <div class="field-hint"><span class="mono">method: "xhttp"</span> + <span class="mono">xhttpSettings</span>（禁用 splithttp）。</div>
+                  </div>
+                </label>
+              </div>
             </div>
-          </div>
 
-          <div id="px-self-steal-box" class="form-group ${defaultTargetType === "self_steal" ? "" : "hidden"}">
-            <label for="px-self-domain">本机公开站点（已自动排除面板后台域名）</label>
-            <select id="px-self-domain">
-              ${candidates.length === 0
-                ? `<option value="">暂无已启用且有证书的公开站点</option>`
-                : candidates.map((c) => `<option value="${esc(c.domain)}" ${c.domain === defaultSelfSteal ? "selected" : ""}>${esc(c.domain)}（${esc(c.mode === "php" ? "PHP 站点" : c.mode === "proxy" ? "反向代理" : "静态站点")}）</option>`).join("")}
-            </select>
-            ${blockedDomains.length > 0 ? `<div class="field-hint">安全策略已自动屏蔽面板后台域名：<span class="mono">${esc(blockedDomains.join(", "))}</span>（接口层同步硬拦截）。</div>` : ""}
-          </div>
+            <div class="form-group">
+              <label>选择 REALITY 伪装目标</label>
+              <div class="m2-radio-row">
+                <label class="m2-radio-card ${defaultTargetType === "self_steal" ? "active" : ""} ${candidates.length === 0 ? "is-disabled" : ""}" data-px-ttype="self_steal">
+                  <input type="radio" name="px-ttype" value="self_steal" ${defaultTargetType === "self_steal" ? "checked" : ""} ${candidates.length === 0 ? "disabled" : ""} />
+                  <div>
+                    <strong>自偷本机公开站点（推荐）</strong>
+                    <div class="field-hint"><span class="mono">127.0.0.1:8443</span> + <span class="mono">xver: 1</span>，多站点共存。</div>
+                  </div>
+                </label>
+                <label class="m2-radio-card ${defaultTargetType === "external" ? "active" : ""}" data-px-ttype="external">
+                  <input type="radio" name="px-ttype" value="external" ${defaultTargetType === "external" ? "checked" : ""} />
+                  <div>
+                    <strong>外部公共伪装目标（免建站）</strong>
+                    <div class="field-hint">自动写入 <span class="mono">xver: 0</span>，开箱即用。</div>
+                  </div>
+                </label>
+              </div>
+            </div>
 
-          <div id="px-external-box" class="form-group ${defaultTargetType === "external" ? "" : "hidden"}">
-            <div class="form-row">
-              <div>
-                <label for="px-ext-preset">快速选择公共伪装域名</label>
-                <select id="px-ext-preset">
-                  <option value="">-- 自定义填写 --</option>
-                  ${decoys.map((d) => `<option value="${esc(d.target)}" ${d.target === defaultExternal ? "selected" : ""}>${esc(d.label)}（${esc(d.server_name)}）</option>`).join("")}
+            <div id="px-self-steal-box" class="form-group ${defaultTargetType === "self_steal" ? "" : "hidden"}">
+              <label for="px-self-domain">本机公开站点（已自动排除面板后台域名）</label>
+              <select id="px-self-domain">
+                ${candidates.length === 0
+                  ? `<option value="">暂无已启用且有证书的公开站点</option>`
+                  : candidates.map((c) => `<option value="${esc(c.domain)}" ${c.domain === defaultSelfSteal ? "selected" : ""}>${esc(c.domain)}（${esc(c.mode === "php" ? "PHP 站点" : c.mode === "proxy" ? "反向代理" : "静态站点")}）</option>`).join("")}
+              </select>
+              ${blockedDomains.length > 0 ? `<div class="field-hint">安全策略已自动屏蔽面板后台域名：<span class="mono">${esc(blockedDomains.join(", "))}</span></div>` : ""}
+            </div>
+
+            <div id="px-external-box" class="form-group ${defaultTargetType === "external" ? "" : "hidden"}">
+              <div class="form-2">
+                <div class="field" style="margin-bottom:0">
+                  <label for="px-ext-preset">快速选择公共伪装域名</label>
+                  <select id="px-ext-preset">
+                    <option value="">-- 自定义填写 --</option>
+                    ${decoys.map((d) => `<option value="${esc(d.target)}" ${d.target === defaultExternal ? "selected" : ""}>${esc(d.label)}（${esc(d.server_name)}）</option>`).join("")}
+                  </select>
+                </div>
+                <div class="field" style="margin-bottom:0">
+                  <label for="px-ext-target">外部伪装目标（host:port）</label>
+                  <input id="px-ext-target" class="mono" type="text" placeholder="www.microsoft.com:443" value="${esc(defaultExternal)}" />
+                </div>
+              </div>
+            </div>
+
+            <div class="form-row-3">
+              <div class="field">
+                <label for="px-server-addr">客户端连接地址（选填）</label>
+                <input id="px-server-addr" class="mono" type="text" placeholder="自偷时留空自动用域名" value="${esc(meta.server_address || "")}" />
+              </div>
+              <div class="field">
+                <label for="px-fp">客户端 uTLS 指纹</label>
+                <select id="px-fp">
+                  ${fps.map((f) => `<option value="${esc(f)}" ${f === activeFP ? "selected" : ""}>${esc(f)}${f === "chrome" ? "（推荐）" : ""}</option>`).join("")}
                 </select>
               </div>
-              <div>
-                <label for="px-ext-target">外部伪装目标（host:port）</label>
-                <input id="px-ext-target" class="mono" type="text" placeholder="www.microsoft.com:443" value="${esc(defaultExternal)}" />
+              <div class="field">
+                <label for="px-remark">节点备注名称（选填）</label>
+                <input id="px-remark" type="text" placeholder="VPSHub-REALITY" value="${esc(meta.remark || "")}" />
               </div>
             </div>
+
+            <div id="px-draft-secrets" class="alert ok hidden" style="margin-bottom:12px"></div>
+
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary" id="px-simple-save">
+                ${snap.configured ? "保存并应用配置（1.5s 后平滑重启）" : "一键生成并保存配置（1.5s 后平滑重启）"}
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">运行状态与分享链接</h2>
+              <p class="card-sub">${snap.configured ? (st.scheme === "xhttp" ? "VLESS + REALITY + XHTTP" : "VLESS + REALITY + Vision") : "尚未生成节点"}</p>
+            </div>
+            <span class="badge ${snap.service_active ? "ok" : "warn"}"><i class="dot"></i>${snap.service_active ? "运行中" : esc(snap.service_status || "未运行")}</span>
           </div>
 
-          <div class="form-row-3">
-            <div class="form-group">
-              <label for="px-server-addr">客户端连接地址（选填）</label>
-              <input id="px-server-addr" class="mono" type="text" placeholder="自偷时留空自动用站点域名" value="${esc(meta.server_address || "")}" />
-              <div class="field-hint">外部伪装时请填入本机公网 IP 或解析域名，用于生成二维码。</div>
+          <div class="status-list" style="margin-bottom:12px">
+            <div class="status-kv">
+              <span class="k">节点配置</span>
+              <span class="v">${snap.configured ? `<span class="badge ok">已配置（443）</span>` : `<span class="badge">初始无节点</span>`}</span>
             </div>
-            <div class="form-group">
-              <label for="px-fp">客户端 uTLS 指纹</label>
-              <select id="px-fp">
-                ${fps.map((f) => `<option value="${esc(f)}" ${f === activeFP ? "selected" : ""}>${esc(f)}${f === "chrome" ? "（默认推荐）" : ""}</option>`).join("")}
-              </select>
+            <div class="status-kv">
+              <span class="k">Xray 版本</span>
+              <span class="v" style="font-size:11.5px">${esc(snap.xray_version || "未检测到二进制")}</span>
             </div>
-            <div class="form-group">
-              <label for="px-remark">节点备注名称（选填）</label>
-              <input id="px-remark" type="text" placeholder="VPSHub-REALITY" value="${esc(meta.remark || "")}" />
+            <div class="status-kv">
+              <span class="k">配置文件</span>
+              <span class="v" style="font-size:11.5px">${esc(snap.config_path || "/usr/local/etc/xray/config.json")}</span>
             </div>
           </div>
 
-          <div id="px-draft-secrets" class="alert ok hidden" style="margin-bottom:12px"></div>
-
-          <div class="btn-row">
-            <button type="submit" class="btn btn-primary" id="px-simple-save">
-              ${snap.configured ? "保存并应用配置（1.5s 后平滑重启）" : "一键生成并保存配置（1.5s 后平滑重启）"}
-            </button>
-          </div>
-        </form>
+          ${shareBodyHTML}
+        </div>
       </div>
 
-      <details class="card px-section px-collapse">
+      <details class="adv-box" style="margin-top:16px">
         <summary>
-          <span>专业化配置模式（进阶展开：多用户 / 多 SNI / XHTTP 子模式 / 防探测与后量子）</span>
-          <span class="badge muted">进阶</span>
+          <span class="adv-summary-label">专业化配置模式（多用户 / 多 SNI / XHTTP 子模式 / 防探测与后量子）</span>
+          <span class="badge">进阶</span>
         </summary>
-        <div class="px-collapse-body">
+        <div class="adv-box-body">
           <form id="px-adv-form">
             <div class="form-row">
               <div class="form-group">
@@ -385,7 +374,7 @@ export function renderProxyPage(container, { navigate } = {}) {
 
             <div class="form-group">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
-                <label style="margin:0">多用户 UUID 列表</label>
+                <label style="margin:0;font-weight:550;font-size:13px">多用户 UUID 列表</label>
                 <button type="button" class="btn btn-sm" id="px-add-client">+ 添加用户</button>
               </div>
               <div id="px-clients-wrap" class="px-clients-wrap">
@@ -461,17 +450,17 @@ export function renderProxyPage(container, { navigate } = {}) {
         </div>
       </details>
 
-      <details class="card px-section px-collapse">
+      <details class="adv-box">
         <summary>
-          <span>原始 JSON 高级编辑器（保存前强制执行语法 + 安全拦截 + xray run -test）</span>
-          <span class="badge muted">高级</span>
+          <span class="adv-summary-label">原始 JSON 高级编辑器（保存前强制执行语法 + 安全拦截 + xray run -test）</span>
+          <span class="badge">高级</span>
         </summary>
-        <div class="px-collapse-body">
+        <div class="adv-box-body">
           <p class="field-hint" style="margin:0 0 8px">可直接编辑完整 <span class="mono">config.json</span>。后端严格拦截已过时的 <span class="mono">splithttp</span> 字段、通配符 <span class="mono">*</span> 以及面板后台域名。</p>
           <textarea id="px-raw-json" class="mono px-raw-editor" rows="16" spellcheck="false">${esc(snap.raw_json || "")}</textarea>
           <div class="btn-row" style="margin-top:10px">
-            <button type="button" class="btn" id="px-raw-validate">仅校验语法与安全规则</button>
-            <button type="button" class="btn btn-primary" id="px-raw-save">校验并保存原始 JSON（1.5s 后平滑重启）</button>
+            <button type="button" class="btn btn-sm" id="px-raw-validate">仅校验语法与安全规则</button>
+            <button type="button" class="btn btn-sm btn-primary" id="px-raw-save">校验并保存原始 JSON（1.5s 后平滑重启）</button>
           </div>
         </div>
       </details>
@@ -480,32 +469,12 @@ export function renderProxyPage(container, { navigate } = {}) {
     bindEvents();
   }
 
-  function renderClientRow(c, idx) {
-    return `
-      <div class="px-client-row" data-client-row>
-        <input type="text" class="mono" data-client-uuid placeholder="UUID（留空点右侧按钮生成）" value="${esc(c.id || "")}" />
-        <input type="text" data-client-email placeholder="用户备注（选填）" value="${esc(c.email || "")}" />
-        <button type="button" class="btn btn-sm" data-client-gen title="生成随机 UUID">生成</button>
-        <button type="button" class="btn btn-sm btn-danger" data-client-del ${idx === 0 ? "title=\"移除此行\"" : ""}>删除</button>
-      </div>
-    `;
-  }
-
-  function randomUUIDFallback() {
-    if (crypto && typeof crypto.randomUUID === "function") return crypto.randomUUID();
-    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (ch) => {
-      const r = (Math.random() * 16) | 0;
-      const v = ch === "x" ? r : (r & 0x3) | 0x8;
-      return v.toString(16);
-    });
-  }
-
   function bindEvents() {
-    document.getElementById("px-goto-sites")?.addEventListener("click", () => {
-      if (typeof navigate === "function") navigate("sites");
+    container.querySelector("#px-goto-sites")?.addEventListener("click", () => {
+      if (typeof navigate === "function") navigate("sites/list");
     });
 
-    document.querySelectorAll("[data-copy-link]").forEach((btn) => {
+    container.querySelectorAll("[data-copy-link]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idx = Number(btn.dataset.copyLink);
         const item = (snap.share_links || [])[idx];
@@ -513,67 +482,44 @@ export function renderProxyPage(container, { navigate } = {}) {
       });
     });
 
-    // 小白模式 radio 样式联动
-    document.querySelectorAll('input[name="px-scheme"]').forEach((r) => {
+    container.querySelectorAll('input[name="px-scheme"]').forEach((r) => {
       r.addEventListener("change", () => {
-        document.querySelectorAll("[data-px-scheme]").forEach((card) => {
+        container.querySelectorAll("[data-px-scheme]").forEach((card) => {
           card.classList.toggle("active", card.dataset.pxScheme === r.value);
         });
       });
     });
-    document.querySelectorAll('input[name="px-ttype"]').forEach((r) => {
+    container.querySelectorAll('input[name="px-ttype"]').forEach((r) => {
       r.addEventListener("change", () => {
-        document.querySelectorAll("[data-px-ttype]").forEach((card) => {
+        container.querySelectorAll("[data-px-ttype]").forEach((card) => {
           card.classList.toggle("active", card.dataset.pxTtype === r.value);
         });
-        document.getElementById("px-self-steal-box")?.classList.toggle("hidden", r.value !== "self_steal");
-        document.getElementById("px-external-box")?.classList.toggle("hidden", r.value !== "external");
+        container.querySelector("#px-self-steal-box")?.classList.toggle("hidden", r.value !== "self_steal");
+        container.querySelector("#px-external-box")?.classList.toggle("hidden", r.value !== "external");
       });
     });
-    document.getElementById("px-ext-preset")?.addEventListener("change", (e) => {
+    container.querySelector("#px-ext-preset")?.addEventListener("change", (e) => {
       if (e.target.value) {
-        const inp = document.getElementById("px-ext-target");
+        const inp = container.querySelector("#px-ext-target");
         if (inp) inp.value = e.target.value;
       }
     });
 
-    // 纯 Go 生成随机密钥预览（不落盘）
-    document.getElementById("px-gen-btn")?.addEventListener("click", async () => {
-      try {
-        const res = await apiPost("/api/proxy/xray/generate", {});
-        draftSecrets = res.data;
-        const box = document.getElementById("px-draft-secrets");
-        if (box) {
-          box.classList.remove("hidden");
-          box.innerHTML = `
-            <strong>已生成新密钥预览（尚未写入配置文件，点击下方“保存”才生效）：</strong>
-            <div class="mono" style="font-size:11.5px;margin-top:4px;word-break:break-all">
-              UUID: ${esc(draftSecrets.uuid)}<br/>
-              PublicKey: ${esc(draftSecrets.public_key)}<br/>
-              ShortID: ${esc(draftSecrets.short_id)}
-            </div>
-          `;
-        }
-        toast("已生成新的 X25519 密钥、UUID 与 ShortID 预览", "ok");
-      } catch (err) {
-        toast(`生成密钥失败：${err.message}`, "danger");
-      }
-    });
+    container.querySelector("#px-gen-btn")?.addEventListener("click", generateSecrets);
 
-    // 小白模式提交
-    document.getElementById("px-simple-form")?.addEventListener("submit", async (e) => {
+    container.querySelector("#px-simple-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const btn = document.getElementById("px-simple-save");
-      const scheme = document.querySelector('input[name="px-scheme"]:checked')?.value || "vision";
-      const targetType = document.querySelector('input[name="px-ttype"]:checked')?.value || "external";
+      const btn = container.querySelector("#px-simple-save");
+      const scheme = container.querySelector('input[name="px-scheme"]:checked')?.value || "vision";
+      const targetType = container.querySelector('input[name="px-ttype"]:checked')?.value || "external";
       const payload = {
         scheme,
         target_type: targetType,
-        self_steal_domain: document.getElementById("px-self-domain")?.value || "",
-        external_target: document.getElementById("px-ext-target")?.value.trim() || "",
-        server_address: document.getElementById("px-server-addr")?.value.trim() || "",
-        fingerprint: document.getElementById("px-fp")?.value || "chrome",
-        remark: document.getElementById("px-remark")?.value.trim() || "",
+        self_steal_domain: container.querySelector("#px-self-domain")?.value || "",
+        external_target: container.querySelector("#px-ext-target")?.value.trim() || "",
+        server_address: container.querySelector("#px-server-addr")?.value.trim() || "",
+        fingerprint: container.querySelector("#px-fp")?.value || "chrome",
+        remark: container.querySelector("#px-remark")?.value.trim() || "",
       };
       if (draftSecrets) {
         payload.uuid = draftSecrets.uuid;
@@ -595,10 +541,9 @@ export function renderProxyPage(container, { navigate } = {}) {
       }
     });
 
-    // 专业化模式：XHTTP 参数可见性联动
-    const advScheme = document.getElementById("px-adv-scheme");
+    const advScheme = container.querySelector("#px-adv-scheme");
     const syncAdvXhttpRow = () => {
-      document.getElementById("px-adv-xhttp-row")?.classList.toggle("hidden", advScheme?.value !== "xhttp");
+      container.querySelector("#px-adv-xhttp-row")?.classList.toggle("hidden", advScheme?.value !== "xhttp");
     };
     advScheme?.addEventListener("change", syncAdvXhttpRow);
     syncAdvXhttpRow();
@@ -609,7 +554,7 @@ export function renderProxyPage(container, { navigate } = {}) {
         if (input) input.value = randomUUIDFallback();
       });
       row.querySelector("[data-client-del]")?.addEventListener("click", () => {
-        const wrap = document.getElementById("px-clients-wrap");
+        const wrap = container.querySelector("#px-clients-wrap");
         if (wrap && wrap.querySelectorAll("[data-client-row]").length <= 1) {
           toast("至少需要保留一个用户行", "warn");
           return;
@@ -617,10 +562,10 @@ export function renderProxyPage(container, { navigate } = {}) {
         row.remove();
       });
     };
-    document.querySelectorAll("#px-clients-wrap [data-client-row]").forEach(bindClientRow);
+    container.querySelectorAll("#px-clients-wrap [data-client-row]").forEach(bindClientRow);
 
-    document.getElementById("px-add-client")?.addEventListener("click", () => {
-      const wrap = document.getElementById("px-clients-wrap");
+    container.querySelector("#px-add-client")?.addEventListener("click", () => {
+      const wrap = container.querySelector("#px-clients-wrap");
       if (!wrap) return;
       const tmp = document.createElement("div");
       tmp.innerHTML = renderClientRow({ id: randomUUIDFallback(), email: "" }, wrap.children.length);
@@ -629,43 +574,42 @@ export function renderProxyPage(container, { navigate } = {}) {
       wrap.appendChild(row);
     });
 
-    // 专业化模式提交
-    document.getElementById("px-adv-form")?.addEventListener("submit", async (e) => {
+    container.querySelector("#px-adv-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const btn = document.getElementById("px-adv-save");
+      const btn = container.querySelector("#px-adv-save");
       const clients = [];
-      document.querySelectorAll("#px-clients-wrap [data-client-row]").forEach((row) => {
+      container.querySelectorAll("#px-clients-wrap [data-client-row]").forEach((row) => {
         const id = row.querySelector("[data-client-uuid]")?.value.trim() || "";
         const email = row.querySelector("[data-client-email]")?.value.trim() || "";
         if (id) clients.push({ id, email });
       });
       const payload = {
-        scheme: document.getElementById("px-adv-scheme")?.value || "vision",
-        target_type: document.getElementById("px-adv-ttype")?.value || "external",
-        self_steal_domain: document.getElementById("px-self-domain")?.value || "",
-        external_target: document.getElementById("px-adv-ext")?.value.trim() || "",
-        server_address: document.getElementById("px-server-addr")?.value.trim() || "",
-        fingerprint: document.getElementById("px-fp")?.value || "chrome",
-        remark: document.getElementById("px-remark")?.value.trim() || "",
+        scheme: container.querySelector("#px-adv-scheme")?.value || "vision",
+        target_type: container.querySelector("#px-adv-ttype")?.value || "external",
+        self_steal_domain: container.querySelector("#px-self-domain")?.value || "",
+        external_target: container.querySelector("#px-adv-ext")?.value.trim() || "",
+        server_address: container.querySelector("#px-server-addr")?.value.trim() || "",
+        fingerprint: container.querySelector("#px-fp")?.value || "chrome",
+        remark: container.querySelector("#px-remark")?.value.trim() || "",
         clients,
-        server_names: splitLines(document.getElementById("px-adv-snis")?.value || ""),
-        short_ids: splitLines(document.getElementById("px-adv-sids")?.value || ""),
-        private_key: document.getElementById("px-adv-priv")?.value.trim() || "",
-        xhttp_mode: document.getElementById("px-adv-xmode")?.value || "auto",
-        xhttp_path: document.getElementById("px-adv-xpath")?.value.trim() || "/xhttp",
-        max_time_diff: parseOptionalInt(document.getElementById("px-adv-timediff")?.value),
-        min_client_ver: document.getElementById("px-adv-minver")?.value.trim() || "",
-        max_client_ver: document.getElementById("px-adv-maxver")?.value.trim() || "",
-        mldsa65_seed: document.getElementById("px-adv-mldsa")?.value.trim() || "",
+        server_names: splitLines(container.querySelector("#px-adv-snis")?.value || ""),
+        short_ids: splitLines(container.querySelector("#px-adv-sids")?.value || ""),
+        private_key: container.querySelector("#px-adv-priv")?.value.trim() || "",
+        xhttp_mode: container.querySelector("#px-adv-xmode")?.value || "auto",
+        xhttp_path: container.querySelector("#px-adv-xpath")?.value.trim() || "/xhttp",
+        max_time_diff: parseOptionalInt(container.querySelector("#px-adv-timediff")?.value),
+        min_client_ver: container.querySelector("#px-adv-minver")?.value.trim() || "",
+        max_client_ver: container.querySelector("#px-adv-maxver")?.value.trim() || "",
+        mldsa65_seed: container.querySelector("#px-adv-mldsa")?.value.trim() || "",
         limit_fallback_upload: limitFromInputs(
-          document.getElementById("px-adv-lu-after")?.value,
-          document.getElementById("px-adv-lu-rate")?.value,
-          document.getElementById("px-adv-lu-burst")?.value
+          container.querySelector("#px-adv-lu-after")?.value,
+          container.querySelector("#px-adv-lu-rate")?.value,
+          container.querySelector("#px-adv-lu-burst")?.value
         ),
         limit_fallback_download: limitFromInputs(
-          document.getElementById("px-adv-ld-after")?.value,
-          document.getElementById("px-adv-ld-rate")?.value,
-          document.getElementById("px-adv-ld-burst")?.value
+          container.querySelector("#px-adv-ld-after")?.value,
+          container.querySelector("#px-adv-ld-rate")?.value,
+          container.querySelector("#px-adv-ld-burst")?.value
         ),
       };
       if (btn) btn.disabled = true;
@@ -682,15 +626,14 @@ export function renderProxyPage(container, { navigate } = {}) {
       }
     });
 
-    // 原始 JSON 仅校验 / 保存
     const submitRaw = async (validateOnly) => {
-      const rawText = document.getElementById("px-raw-json")?.value || "";
+      const rawText = container.querySelector("#px-raw-json")?.value || "";
       const payload = {
         raw_json: rawText,
         validate_only: validateOnly,
-        server_address: document.getElementById("px-server-addr")?.value.trim() || "",
-        fingerprint: document.getElementById("px-fp")?.value || "chrome",
-        remark: document.getElementById("px-remark")?.value.trim() || "",
+        server_address: container.querySelector("#px-server-addr")?.value.trim() || "",
+        fingerprint: container.querySelector("#px-fp")?.value || "chrome",
+        remark: container.querySelector("#px-remark")?.value.trim() || "",
       };
       try {
         const res = await apiPost("/api/proxy/xray/raw", payload);
@@ -706,8 +649,8 @@ export function renderProxyPage(container, { navigate } = {}) {
         toast(`原始 JSON 校验失败：${err.message}`, "danger", 6000);
       }
     };
-    document.getElementById("px-raw-validate")?.addEventListener("click", () => submitRaw(true));
-    document.getElementById("px-raw-save")?.addEventListener("click", () => submitRaw(false));
+    container.querySelector("#px-raw-validate")?.addEventListener("click", () => submitRaw(true));
+    container.querySelector("#px-raw-save")?.addEventListener("click", () => submitRaw(false));
   }
 
   loadStatus(false);
@@ -715,6 +658,81 @@ export function renderProxyPage(container, { navigate } = {}) {
   return () => {
     disposed = true;
     if (reloadRefreshTimer) window.clearTimeout(reloadRefreshTimer);
-    if (typeof cleanupHysteria === "function") cleanupHysteria();
+  };
+}
+
+export function renderProxyPage(container, { navigate, initialTab = "reality", onTabChange } = {}) {
+  const validTabs = ["reality", "hy2", "dae", "traffic"];
+  let activeTab = validTabs.includes(initialTab) ? initialTab : "reality";
+  let cleanupInner = null;
+
+  container.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1>代理与分流</h1>
+        <p class="page-desc">统一管理 Xray REALITY（443/TCP）、Hysteria 2（默认 443/UDP）、dae CDN 透明分流与月度出站防超额保护。</p>
+      </div>
+      <div class="header-actions" id="px-header-actions"></div>
+    </div>
+
+    <div class="pill-tabs" role="tablist" aria-label="代理与分流切换">
+      <button type="button" class="pill-tab ${activeTab === "reality" ? "active" : ""}" role="tab" data-px-tab="reality" aria-selected="${activeTab === "reality"}">Reality 代理</button>
+      <button type="button" class="pill-tab ${activeTab === "hy2" ? "active" : ""}" role="tab" data-px-tab="hy2" aria-selected="${activeTab === "hy2"}">Hy2 代理</button>
+      <button type="button" class="pill-tab ${activeTab === "dae" ? "active" : ""}" role="tab" data-px-tab="dae" aria-selected="${activeTab === "dae"}">dae 分流</button>
+      <button type="button" class="pill-tab ${activeTab === "traffic" ? "active" : ""}" role="tab" data-px-tab="traffic" aria-selected="${activeTab === "traffic"}">防超额保护</button>
+    </div>
+
+    <div id="px-tab-slot"></div>
+  `;
+
+  const actionsEl = container.querySelector("#px-header-actions");
+
+  function teardownInner() {
+    if (typeof cleanupInner === "function") {
+      try {
+        cleanupInner();
+      } catch {
+        // ignore cleanup error
+      }
+      cleanupInner = null;
+    }
+  }
+
+  function setTab(tab) {
+    activeTab = validTabs.includes(tab) ? tab : "reality";
+    container.querySelectorAll("[data-px-tab]").forEach((btn) => {
+      const isAct = btn.dataset.pxTab === activeTab;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-selected", String(isAct));
+    });
+    if (typeof onTabChange === "function") onTabChange(activeTab);
+
+    teardownInner();
+    const slot = container.querySelector("#px-tab-slot");
+    if (!slot) return;
+    slot.innerHTML = "";
+    renderHeaderActions(actionsEl, []);
+
+    const onRegisterActions = (actions) => renderHeaderActions(actionsEl, actions);
+
+    if (activeTab === "reality") {
+      cleanupInner = mountRealitySection(slot, { navigate, onRegisterActions });
+    } else if (activeTab === "hy2") {
+      cleanupInner = mountHysteriaSection(slot, { navigate, onRegisterActions });
+    } else if (activeTab === "dae") {
+      cleanupInner = mountDaeSection(slot, { navigate, onRegisterActions });
+    } else {
+      cleanupInner = mountTrafficSection(slot, { onRegisterActions });
+    }
+  }
+
+  container.querySelectorAll("[data-px-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => setTab(btn.dataset.pxTab));
+  });
+
+  setTab(activeTab);
+
+  return () => {
+    teardownInner();
   };
 }

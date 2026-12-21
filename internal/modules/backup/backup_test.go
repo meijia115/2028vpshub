@@ -1256,3 +1256,134 @@ func TestFTPDest_Non550LogErrorPreservesHistory(t *testing.T) {
 		t.Fatalf("BACKUP_LOG.md must NOT be overwritten on non-550 error: overwritten=%v content=%q", logOverwritten, logContent)
 	}
 }
+
+func TestRestorePanelDB_KeepaliveDwellCompat(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 新版源库（含 dwell_min_sec / dwell_max_sec）
+	newSrcPath := filepath.Join(t.TempDir(), "new_src.db")
+	newSrc, err := store.Open(newSrcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := newSrc.UpsertKeepaliveTask(ctx, store.KeepaliveTaskRecord{
+		ID:           "ka_dwell_new",
+		Name:         "New Dwell Task",
+		TemplateID:   "alwaysdata",
+		Enabled:      true,
+		ScheduleMode: "interval_days",
+		IntervalDays: 15,
+		DayOfMonth:   1,
+		DwellMinSec:  95,
+		DwellMaxSec:  320,
+		WindowStart:  "08:00",
+		WindowEnd:    "22:00",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = newSrc.Close()
+
+	// 2. 老版源库（不含 dwell_min_sec / dwell_max_sec）
+	oldSrcPath := filepath.Join(t.TempDir(), "old_src.db")
+	oldSrc, err := store.Open(oldSrcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = oldSrc.DB().ExecContext(ctx, `DROP TABLE keepalive_tasks;
+		CREATE TABLE keepalive_tasks (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			template_id TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 0,
+			schedule_mode TEXT NOT NULL DEFAULT 'daily',
+			schedule_days_json TEXT NOT NULL DEFAULT '[]',
+			interval_days INTEGER NOT NULL DEFAULT 0,
+			day_of_month INTEGER NOT NULL DEFAULT 1,
+			window_start TEXT NOT NULL DEFAULT '08:00',
+			window_end TEXT NOT NULL DEFAULT '22:00',
+			credentials_json TEXT NOT NULL DEFAULT '{}',
+			steps_override_json TEXT NOT NULL DEFAULT '',
+			check_url_override TEXT NOT NULL DEFAULT '',
+			last_run_at TEXT NOT NULL DEFAULT '',
+			last_status TEXT NOT NULL DEFAULT '',
+			last_message TEXT NOT NULL DEFAULT '',
+			last_reused_session INTEGER NOT NULL DEFAULT 0,
+			next_run_at TEXT NOT NULL DEFAULT '',
+			defer_count INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		INSERT INTO keepalive_tasks (id, name, template_id, interval_days, day_of_month, created_at, updated_at)
+		VALUES ('ka_dwell_old', 'Old Schema Task', 'x10hosting', 10, 5, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = oldSrc.Close()
+
+	// 3. 最老版源库（不含 interval_days / day_of_month / dwell_*）
+	oldestSrcPath := filepath.Join(t.TempDir(), "oldest_src.db")
+	oldestSrc, err := store.Open(oldestSrcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = oldestSrc.DB().ExecContext(ctx, `DROP TABLE keepalive_tasks;
+		CREATE TABLE keepalive_tasks (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			template_id TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 0,
+			schedule_mode TEXT NOT NULL DEFAULT 'daily',
+			schedule_days_json TEXT NOT NULL DEFAULT '[]',
+			window_start TEXT NOT NULL DEFAULT '08:00',
+			window_end TEXT NOT NULL DEFAULT '22:00',
+			credentials_json TEXT NOT NULL DEFAULT '{}',
+			steps_override_json TEXT NOT NULL DEFAULT '',
+			check_url_override TEXT NOT NULL DEFAULT '',
+			last_run_at TEXT NOT NULL DEFAULT '',
+			last_status TEXT NOT NULL DEFAULT '',
+			last_message TEXT NOT NULL DEFAULT '',
+			last_reused_session INTEGER NOT NULL DEFAULT 0,
+			next_run_at TEXT NOT NULL DEFAULT '',
+			defer_count INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		INSERT INTO keepalive_tasks (id, name, template_id, created_at, updated_at)
+		VALUES ('ka_dwell_oldest', 'Oldest Schema Task', 'alwaysdata', '2025-12-01T00:00:00Z', '2025-12-01T00:00:00Z');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = oldestSrc.Close()
+
+	// 目标库
+	dstPath := filepath.Join(t.TempDir(), "dst.db")
+	dst, err := store.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+
+	if err := restorePanelDB(ctx, dst, newSrcPath, dstPath, ""); err != nil {
+		t.Fatalf("restorePanelDB(newSrcPath) failed: %v", err)
+	}
+	gotNew, err := dst.GetKeepaliveTask(ctx, "ka_dwell_new")
+	if err != nil || gotNew.DwellMinSec != 95 || gotNew.DwellMaxSec != 320 {
+		t.Fatalf("expected new dwell 95-320 preserved, got %+v err=%v", gotNew, err)
+	}
+
+	if err := restorePanelDB(ctx, dst, oldSrcPath, dstPath, ""); err != nil {
+		t.Fatalf("restorePanelDB(oldSrcPath) failed: %v", err)
+	}
+	gotOld, err := dst.GetKeepaliveTask(ctx, "ka_dwell_old")
+	if err != nil || gotOld.IntervalDays != 10 || gotOld.DayOfMonth != 5 || gotOld.DwellMinSec != 60 || gotOld.DwellMaxSec != 600 {
+		t.Fatalf("expected old task migrated with default dwell 60-600, got %+v err=%v", gotOld, err)
+	}
+
+	if err := restorePanelDB(ctx, dst, oldestSrcPath, dstPath, ""); err != nil {
+		t.Fatalf("restorePanelDB(oldestSrcPath) failed: %v", err)
+	}
+	gotOldest, err := dst.GetKeepaliveTask(ctx, "ka_dwell_oldest")
+	if err != nil || gotOldest.DwellMinSec != 60 || gotOldest.DwellMaxSec != 600 {
+		t.Fatalf("expected oldest task migrated with default dwell 60-600, got %+v err=%v", gotOldest, err)
+	}
+}

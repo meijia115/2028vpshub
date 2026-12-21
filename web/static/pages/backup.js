@@ -47,10 +47,12 @@ function checkPasswordStrength(pw) {
   };
 }
 
-export function renderBackupPage(container) {
+export function renderBackupPage(container, { initialTab = "config", onTabChange } = {}) {
+  const validTabs = ["config", "restore"];
   let disposed = false;
   let pollTimer = null;
   let snap = null;
+  let activeTab = validTabs.includes(initialTab) ? initialTab : "config";
   let versions = [];
   let selectedVersion = null;
   let inspectedManifest = null;
@@ -60,20 +62,38 @@ export function renderBackupPage(container) {
   container.innerHTML = `
     <div class="page-header">
       <div>
-        <h1>加密备份与换机还原</h1>
-        <p class="page-desc">原生纯 Go SQLite 在线热备 + 流式 1 MiB AES-256-GCM 加密打包，支持 GitHub 私有仓库与 Alwaysdata FTPS（TLS 会话复用）多地同时备份、按需勾选回滚与新机一键搬家。</p>
+        <h1>加密备份与还原</h1>
+        <p class="page-desc">原生纯 Go SQLite 在线热备 + 流式 1 MiB AES-256-GCM 加密打包，支持 GitHub 私有仓库与 Alwaysdata FTPS 多地备份及新机一键搬家。</p>
       </div>
       <div class="header-actions">
         <button type="button" class="btn btn-sm" id="bk-refresh">↻ 刷新状态</button>
         <button type="button" class="btn btn-primary btn-sm" id="bk-run-now">立即执行加密备份</button>
       </div>
     </div>
+    <div class="pill-tabs" role="tablist" aria-label="备份与还原切换">
+      <button type="button" class="pill-tab ${activeTab === "config" ? "active" : ""}" role="tab" data-bk-tab="config" aria-selected="${activeTab === "config"}">加密备份</button>
+      <button type="button" class="pill-tab ${activeTab === "restore" ? "active" : ""}" role="tab" data-bk-tab="restore" aria-selected="${activeTab === "restore"}">换机还原与历史</button>
+    </div>
     <div id="bk-root"><div class="card"><span class="td-muted">正在加载备份配置与状态...</span></div></div>
     <div id="bk-modal-root"></div>
   `;
 
-  document.getElementById("bk-refresh")?.addEventListener("click", () => load(true));
-  document.getElementById("bk-run-now")?.addEventListener("click", () => runBackupNow());
+  function setTab(tab) {
+    activeTab = validTabs.includes(tab) ? tab : "config";
+    container.querySelectorAll("[data-bk-tab]").forEach((btn) => {
+      const act = btn.dataset.bkTab === activeTab;
+      btn.classList.toggle("active", act);
+      btn.setAttribute("aria-selected", String(act));
+    });
+    if (typeof onTabChange === "function") onTabChange(activeTab);
+    if (snap) render();
+  }
+
+  container.querySelectorAll("[data-bk-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => setTab(btn.dataset.bkTab));
+  });
+  container.querySelector("#bk-refresh")?.addEventListener("click", () => load(true));
+  container.querySelector("#bk-run-now")?.addEventListener("click", () => runBackupNow());
 
   function stopPoll() {
     if (pollTimer) {
@@ -436,203 +456,238 @@ export function renderBackupPage(container) {
     root.innerHTML = `
       <div id="bk-task-banner"></div>
 
-      <div class="grid-3" style="margin-bottom:14px;">
-        <div class="card">
-          <div class="td-muted" style="font-size:12px;">最近备份状态</div>
-          <div style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            ${meta.last_status ? statusBadge(meta.last_status) : `<span class="badge">尚未执行</span>`}
-            <span style="font-size:13px;">${esc(fmtTime(meta.last_run_at))}</span>
+      <div id="bk-pane-config" class="${activeTab === "config" ? "" : "hidden"}">
+        <div class="grid-3">
+          <div class="metric-card">
+            <div class="metric-label"><span>最近备份状态</span>${meta.last_status ? statusBadge(meta.last_status) : `<span class="badge">尚未执行</span>`}</div>
+            <div class="metric-val" style="font-size:16px">${esc(fmtTime(meta.last_run_at))}</div>
+            <div class="metric-sub">下次定时：${esc(cfg.schedule_enabled ? fmtTime(meta.next_run_at) : "未开启")}</div>
           </div>
-          <div class="td-muted" style="font-size:12px;margin-top:6px;">下次定时：${esc(cfg.schedule_enabled ? fmtTime(meta.next_run_at) : "未开启")}</div>
-        </div>
-        <div class="card">
-          <div class="td-muted" style="font-size:12px;">临时空间与估算体积</div>
-          <div style="margin-top:6px;font-size:18px;font-weight:600;">${esc(fmtBytes(snap.free_disk_bytes))} 可用</div>
-          <div class="td-muted" style="font-size:12px;margin-top:6px;">当前待备数据约 ${esc(fmtBytes(snap.estimated_size_bytes))}</div>
-        </div>
-        <div class="card">
-          <div class="td-muted" style="font-size:12px;">重任务错峰互斥锁</div>
-          <div style="margin-top:6px;font-size:15px;font-weight:600;">
-            ${snap.heavy_lock?.busy ? `🔒 占用中：${esc(snap.heavy_lock.owner)}` : `🟢 空闲可随时备份`}
+          <div class="metric-card">
+            <div class="metric-label"><span>临时空间与估算体积</span></div>
+            <div class="metric-val" style="font-size:18px">${esc(fmtBytes(snap.free_disk_bytes))} 可用</div>
+            <div class="metric-sub">当前待备数据约 ${esc(fmtBytes(snap.estimated_size_bytes))}</div>
           </div>
-          <div class="td-muted" style="font-size:12px;margin-top:6px;">与 Chromium 保活 / Aria2 下载错峰防 OOM</div>
-        </div>
-      </div>
-
-      <div class="card" style="margin-bottom:14px;">
-        <h3 style="margin-top:0;">1. 加密密码、定时轮转与备份模块</h3>
-        <div class="grid-2" style="gap:12px;">
-          <div>
-            <label class="form-label">AES-256 备份加密密码 ${cfg.has_password ? `<span class="badge badge-ok">已设置（留空保留）</span>` : `<span class="badge badge-warn">未设置</span>`}</label>
-            <input type="password" class="input" id="bk-pw-input" placeholder="${cfg.has_password ? "留空保持原密码；修改需 ≥12 位强密码" : "≥12 位，含大小写/数字/符号至少 3 类"}" autocomplete="new-password" />
-            <div id="bk-pw-strength" class="td-muted" style="font-size:12px;margin-top:4px;"></div>
-          </div>
-          <div>
-            <label class="form-label">最大保留份数（超额自动清理旧包）</label>
-            <input type="number" class="input" id="bk-keep-count" min="1" max="90" value="${Number(cfg.keep_count || 7)}" />
+          <div class="metric-card ${snap.heavy_lock?.busy ? "is-warn" : ""}">
+            <div class="metric-label"><span>重任务错峰互斥锁</span><span class="badge ${snap.heavy_lock?.busy ? "warn" : "ok"}">${snap.heavy_lock?.busy ? "占用中" : "空闲"}</span></div>
+            <div class="metric-val" style="font-size:16px">${snap.heavy_lock?.busy ? esc(snap.heavy_lock.owner) : "可随时备份"}</div>
+            <div class="metric-sub">与 Chromium 保活 / Aria2 下载错峰防 OOM</div>
           </div>
         </div>
 
-        <div style="margin-top:12px;display:flex;gap:14px;align-items:center;flex-wrap:wrap;">
-          <label style="display:flex;gap:8px;align-items:center;cursor:pointer;">
-            <input type="checkbox" id="bk-sched-enabled" ${cfg.schedule_enabled ? "checked" : ""} />
-            <strong>启用定时自动加密备份</strong>
-          </label>
-          <select class="input" id="bk-sched-mode" style="width:auto;">
-            <option value="daily" ${cfg.schedule_mode === "daily" ? "selected" : ""}>每天</option>
-            <option value="weekly" ${cfg.schedule_mode === "weekly" ? "selected" : ""}>每周</option>
-            <option value="monthly" ${cfg.schedule_mode === "monthly" ? "selected" : ""}>每月</option>
-            <option value="custom" ${cfg.schedule_mode === "custom" ? "selected" : ""}>自定义间隔（小时）</option>
-          </select>
-          <span id="bk-sched-detail" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            <input type="number" class="input" id="bk-sched-hour" min="0" max="23" value="${Number(cfg.hour ?? 3)}" style="width:72px;" /> 点
-            <input type="number" class="input" id="bk-sched-min" min="0" max="59" value="${Number(cfg.minute ?? 30)}" style="width:72px;" /> 分
-            <select class="input" id="bk-sched-dow" style="width:auto;display:${cfg.schedule_mode === "weekly" ? "inline-block" : "none"};">
-              ${["周日","周一","周二","周三","周四","周五","周六"].map((l, i) => `<option value="${i}" ${Number(cfg.day_of_week || 0) === i ? "selected" : ""}>${l}</option>`).join("")}
-            </select>
-            <input type="number" class="input" id="bk-sched-dom" min="1" max="28" value="${Number(cfg.day_of_month || 1)}" style="width:76px;display:${cfg.schedule_mode === "monthly" ? "inline-block" : "none"};" title="每月几号(1-28)" />
-            <input type="number" class="input" id="bk-sched-every" min="1" max="720" value="${Number(cfg.custom_every_hrs || 24)}" style="width:84px;display:${cfg.schedule_mode === "custom" ? "inline-block" : "none"};" title="每隔多少小时" />
-          </span>
-        </div>
+        <div class="grid-2" style="align-items:start">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">加密密码、定时与模块范围</h2>
+                <p class="card-sub">全部 SQLite 库自动执行原生纯 Go 在线热备（无外部 sqlite3 依赖）。</p>
+              </div>
+            </div>
 
-        <div style="margin-top:14px;">
-          <label class="form-label">默认纳入备份的模块（全部 SQLite 库自动执行原生纯 Go 在线热备）</label>
-          <div class="grid-2" style="gap:8px;margin-top:6px;">
-            ${mods.map((m) => `
-              <label style="display:flex;gap:8px;align-items:flex-start;padding:8px 10px;border:1px solid #30363d;border-radius:6px;background:#0d1117;cursor:pointer;">
-                <input type="checkbox" class="bk-mod-cb" value="${esc(m.id)}" ${checkedMods.has(m.id) ? "checked" : ""} style="margin-top:3px;" />
-                <span>
-                  <strong style="font-size:13px;">${esc(m.label)}</strong><br/>
-                  <span class="td-muted" style="font-size:12px;">${esc(m.description)}</span>
-                </span>
+            <div class="field">
+              <label for="bk-pw-input">AES-256 备份加密密码 ${cfg.has_password ? `<span class="badge badge-ok">已设置（留空保留）</span>` : `<span class="badge badge-warn">未设置</span>`}</label>
+              <input type="password" class="input" id="bk-pw-input" placeholder="${cfg.has_password ? "留空保持原密码；修改需 ≥12 位强密码" : "≥12 位，含大小写/数字/符号至少 3 类"}" autocomplete="new-password" />
+              <div id="bk-pw-strength" class="td-muted" style="font-size:12px;margin-top:4px;"></div>
+            </div>
+
+            <div class="form-2">
+              <div class="field">
+                <label for="bk-keep-count">最大保留份数（超额自动清理）</label>
+                <input type="number" class="input" id="bk-keep-count" min="1" max="90" value="${Number(cfg.keep_count || 7)}" />
+              </div>
+              <div class="field">
+                <label for="bk-sched-mode">定时周期</label>
+                <select class="input" id="bk-sched-mode">
+                  <option value="daily" ${cfg.schedule_mode === "daily" ? "selected" : ""}>每天</option>
+                  <option value="weekly" ${cfg.schedule_mode === "weekly" ? "selected" : ""}>每周</option>
+                  <option value="monthly" ${cfg.schedule_mode === "monthly" ? "selected" : ""}>每月</option>
+                  <option value="custom" ${cfg.schedule_mode === "custom" ? "selected" : ""}>自定义间隔（小时）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="switch-row" style="flex-wrap:wrap">
+              <label style="display:flex;gap:8px;align-items:center;cursor:pointer;">
+                <input type="checkbox" id="bk-sched-enabled" style="width:auto" ${cfg.schedule_enabled ? "checked" : ""} />
+                <strong>启用定时自动加密备份</strong>
               </label>
-            `).join("")}
+              <span id="bk-sched-detail" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <input type="number" class="input mono" id="bk-sched-hour" min="0" max="23" value="${Number(cfg.hour ?? 3)}" style="width:68px;" /> 点
+                <input type="number" class="input mono" id="bk-sched-min" min="0" max="59" value="${Number(cfg.minute ?? 30)}" style="width:68px;" /> 分
+                <select class="input" id="bk-sched-dow" style="width:auto;display:${cfg.schedule_mode === "weekly" ? "inline-block" : "none"};">
+                  ${["周日","周一","周二","周三","周四","周五","周六"].map((l, i) => `<option value="${i}" ${Number(cfg.day_of_week || 0) === i ? "selected" : ""}>${l}</option>`).join("")}
+                </select>
+                <input type="number" class="input mono" id="bk-sched-dom" min="1" max="28" value="${Number(cfg.day_of_month || 1)}" style="width:72px;display:${cfg.schedule_mode === "monthly" ? "inline-block" : "none"};" title="每月几号(1-28)" />
+                <input type="number" class="input mono" id="bk-sched-every" min="1" max="720" value="${Number(cfg.custom_every_hrs || 24)}" style="width:80px;display:${cfg.schedule_mode === "custom" ? "inline-block" : "none"};" title="每隔多少小时" />
+              </span>
+            </div>
+
+            <details class="adv-box is-compact" style="margin-top:10px">
+              <summary><span class="adv-summary-label">选择默认纳入备份的模块（已勾选 ${checkedMods.size} / ${mods.length}）</span></summary>
+              <div class="adv-box-body">
+                <div style="display:grid;gap:8px;margin-bottom:8px">
+                  ${mods.map((m) => `
+                    <label style="display:flex;gap:8px;align-items:flex-start;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);cursor:pointer;">
+                      <input type="checkbox" class="bk-mod-cb" value="${esc(m.id)}" ${checkedMods.has(m.id) ? "checked" : ""} style="width:auto;margin-top:3px;" />
+                      <span>
+                        <strong style="font-size:13px;">${esc(m.label)}</strong><br/>
+                        <span class="td-muted" style="font-size:12px;">${esc(m.description)}</span>
+                      </span>
+                    </label>
+                  `).join("")}
+                </div>
+              </div>
+            </details>
+
+            <div class="btn-row" style="margin-top:14px">
+              <button type="button" class="btn btn-primary" id="bk-save-cfg">保存全部备份与目的地配置</button>
+            </div>
+          </div>
+
+          <div style="display:grid;gap:14px">
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px">
+                <h2 class="card-title">GitHub 私有加密仓库</h2>
+                <label style="display:flex;gap:6px;align-items:center;cursor:pointer;font-size:13px">
+                  <input type="checkbox" id="bk-gh-enabled" style="width:auto" ${gh.enabled ? "checked" : ""} /> 启用
+                </label>
+              </div>
+              <p class="td-muted" style="font-size:12px;margin:0 0 10px">上传至 Releases 并自动轮转清理；仓库内增量追加 <code>BACKUP_LOG.md</code>。</p>
+              <div class="form-2">
+                <div class="field">
+                  <label for="bk-gh-owner">Owner（用户名/组织）</label>
+                  <input type="text" class="input" id="bk-gh-owner" value="${esc(gh.owner || "")}" placeholder="如 yourname" />
+                </div>
+                <div class="field">
+                  <label for="bk-gh-repo">私有仓库名</label>
+                  <input type="text" class="input" id="bk-gh-repo" value="${esc(gh.repo || "")}" placeholder="如 vpshub-backups" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="bk-gh-token">Personal Access Token ${gh.has_token ? `<span class="badge badge-ok">已保存（留空保留）</span>` : ""}</label>
+                <input type="password" class="input" id="bk-gh-token" placeholder="需 repo / Contents + Releases 写权限" autocomplete="new-password" />
+              </div>
+              <div class="form-2">
+                <div class="field">
+                  <label for="bk-gh-log">日志文件</label>
+                  <input type="text" class="input" id="bk-gh-log" value="${esc(gh.log_path || "BACKUP_LOG.md")}" />
+                </div>
+                <div class="field">
+                  <label for="bk-gh-branch">分支（可留空默认）</label>
+                  <input type="text" class="input" id="bk-gh-branch" value="${esc(gh.branch || "")}" placeholder="main" />
+                </div>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-sm" id="bk-gh-test">测试连通性</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px">
+                <h2 class="card-title">FTP / FTPS（适配 Alwaysdata）</h2>
+                <label style="display:flex;gap:6px;align-items:center;cursor:pointer;font-size:13px">
+                  <input type="checkbox" id="bk-ftp-enabled" style="width:auto" ${ftp.enabled ? "checked" : ""} /> 启用
+                </label>
+              </div>
+              <p class="td-muted" style="font-size:12px;margin:0 0 10px">纯 Go 实现，内置控制/数据连接 TLS 会话复用（防 Alwaysdata 522 报错）。</p>
+              <div class="form-2">
+                <div class="field">
+                  <label for="bk-ftp-proto">协议</label>
+                  <select class="input" id="bk-ftp-proto">
+                    <option value="ftps" ${ftp.protocol === "ftps" ? "selected" : ""}>显式 FTPS (AUTH TLS，推荐)</option>
+                    <option value="ftps-implicit" ${ftp.protocol === "ftps-implicit" ? "selected" : ""}>隐式 FTPS (990)</option>
+                    <option value="ftp" ${ftp.protocol === "ftp" ? "selected" : ""}>明文 FTP（不推荐）</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="bk-ftp-port">端口</label>
+                  <input type="number" class="input" id="bk-ftp-port" value="${Number(ftp.port || 21)}" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="bk-ftp-host">主机地址</label>
+                <input type="text" class="input" id="bk-ftp-host" value="${esc(ftp.host || "")}" placeholder="如 ftp-xxx.alwaysdata.net" />
+              </div>
+              <div class="form-2">
+                <div class="field">
+                  <label for="bk-ftp-user">用户名</label>
+                  <input type="text" class="input" id="bk-ftp-user" value="${esc(ftp.username || "")}" />
+                </div>
+                <div class="field">
+                  <label for="bk-ftp-pass">密码 ${ftp.has_password ? `<span class="badge badge-ok">已保存</span>` : ""}</label>
+                  <input type="password" class="input" id="bk-ftp-pass" placeholder="留空保留原密码" autocomplete="new-password" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="bk-ftp-dir">远端存放目录</label>
+                <div style="display:flex;gap:8px;">
+                  <input type="text" class="input" id="bk-ftp-dir" value="${esc(ftp.remote_dir || "/backups/vpshub")}" style="flex:1;" />
+                  <button type="button" class="btn btn-sm" id="bk-ftp-browse">📂 浏览并选择</button>
+                </div>
+              </div>
+              <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
+                <input type="text" class="input" id="bk-ftp-log" value="${esc(ftp.log_path || "BACKUP_LOG.md")}" style="width:160px;" title="增量日志文件名" />
+                <label style="display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer;">
+                  <input type="checkbox" id="bk-ftp-insecure" style="width:auto" ${ftp.insecure_skip_verify ? "checked" : ""} /> 跳过自签证书校验
+                </label>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-sm" id="bk-ftp-test">测试连通性</button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
 
-      <div class="grid-2" style="gap:14px;margin-bottom:14px;">
+      <div id="bk-pane-restore" class="${activeTab === "restore" ? "" : "hidden"}">
         <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <h3 style="margin:0;">2A. GitHub 私有加密仓库</h3>
-            <label style="display:flex;gap:6px;align-items:center;cursor:pointer;">
-              <input type="checkbox" id="bk-gh-enabled" ${gh.enabled ? "checked" : ""} /> 启用
-            </label>
-          </div>
-          <p class="td-muted" style="font-size:12px;">加密包上传至 Releases 并自动轮转清理；仓库内增量追加 <code>BACKUP_LOG.md</code>。</p>
-          <label class="form-label">Owner（用户名或组织名）</label>
-          <input type="text" class="input" id="bk-gh-owner" value="${esc(gh.owner || "")}" placeholder="如 yourname" />
-          <label class="form-label" style="margin-top:8px;">私有仓库名</label>
-          <input type="text" class="input" id="bk-gh-repo" value="${esc(gh.repo || "")}" placeholder="如 vpshub-backups" />
-          <label class="form-label" style="margin-top:8px;">Personal Access Token ${gh.has_token ? `<span class="badge badge-ok">已保存（留空保留）</span>` : ""}</label>
-          <input type="password" class="input" id="bk-gh-token" placeholder="需 repo / Contents + Releases 写权限" autocomplete="new-password" />
-          <div class="grid-2" style="gap:8px;margin-top:8px;">
+          <div class="card-head">
             <div>
-              <label class="form-label">日志文件</label>
-              <input type="text" class="input" id="bk-gh-log" value="${esc(gh.log_path || "BACKUP_LOG.md")}" />
-            </div>
-            <div>
-              <label class="form-label">分支（可留空默认）</label>
-              <input type="text" class="input" id="bk-gh-branch" value="${esc(gh.branch || "")}" placeholder="main" />
+              <h2 class="card-title">按需勾选回滚 &amp; 新机一键搬家向导</h2>
+              <p class="card-sub">拉取历史加密版本 → 输入密码校验预览 → 自由勾选要恢复的模块 → 自动补装缺失软件并替换新机 IPv4 → 输出自检报告与 DNS 修改清单。</p>
             </div>
           </div>
-          <div style="margin-top:12px;display:flex;gap:8px;">
-            <button type="button" class="btn btn-sm" id="bk-gh-test">测试连通性</button>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+            <select class="input" id="bk-ver-src" style="width:auto;">
+              <option value="all">全部已配置来源</option>
+              <option value="github">仅 GitHub 私有仓库</option>
+              <option value="ftp">仅 FTP / FTPS</option>
+            </select>
+            <button type="button" class="btn btn-sm btn-primary" id="bk-load-vers">拉取历史版本列表</button>
           </div>
+          <div id="bk-vers-box">${renderVersionsBox()}</div>
+          <div id="bk-restore-step2" style="margin-top:12px;">${renderRestoreStep2()}</div>
+          <div id="bk-restore-report">${renderRestoreReportHTML(lastRestoreReport)}</div>
         </div>
 
         <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <h3 style="margin:0;">2B. FTP / FTPS（适配 Alwaysdata）</h3>
-            <label style="display:flex;gap:6px;align-items:center;cursor:pointer;">
-              <input type="checkbox" id="bk-ftp-enabled" ${ftp.enabled ? "checked" : ""} /> 启用
-            </label>
-          </div>
-          <p class="td-muted" style="font-size:12px;">零 CGO 纯 Go 实现，内置控制/数据连接 TLS 会话复用（防 Alwaysdata 522 报错）。</p>
-          <div class="grid-2" style="gap:8px;">
+          <div class="card-head">
             <div>
-              <label class="form-label">协议</label>
-              <select class="input" id="bk-ftp-proto">
-                <option value="ftps" ${ftp.protocol === "ftps" ? "selected" : ""}>显式 FTPS (AUTH TLS，推荐)</option>
-                <option value="ftps-implicit" ${ftp.protocol === "ftps-implicit" ? "selected" : ""}>隐式 FTPS (990)</option>
-                <option value="ftp" ${ftp.protocol === "ftp" ? "selected" : ""}>明文 FTP（不推荐）</option>
-              </select>
+              <h2 class="card-title">最近备份与还原历史</h2>
+              <p class="card-sub">记录文件大小、SHA-256 摘要及执行结果。</p>
             </div>
-            <div>
-              <label class="form-label">端口</label>
-              <input type="number" class="input" id="bk-ftp-port" value="${Number(ftp.port || 21)}" />
+            <span class="badge">${history.length} 条记录</span>
+          </div>
+          ${history.length === 0 ? `<div class="empty-box">暂无执行记录。</div>` : `
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>时间</th><th>类型</th><th>状态</th><th>文件 / 大小</th><th>SHA-256</th><th>摘要</th></tr></thead>
+                <tbody>
+                  ${history.map((h) => `
+                    <tr>
+                      <td style="white-space:nowrap;">${esc(fmtTime(h.started_at))}</td>
+                      <td>${h.kind === "restore" ? "还原" : h.trigger_mode === "scheduled" ? "定时备份" : "手动备份"}</td>
+                      <td>${statusBadge(h.status)}</td>
+                      <td><div><code>${esc(h.archive_name || "—")}</code></div><div class="td-muted" style="font-size:12px;">${esc(h.size_bytes ? fmtBytes(h.size_bytes) : "")}</div></td>
+                      <td>${h.sha256 ? `<code title="${esc(h.sha256)}">${esc(h.sha256.slice(0, 12))}...</code>` : "—"}</td>
+                      <td style="font-size:12px;">${esc(h.summary || "")}</td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
             </div>
-          </div>
-          <label class="form-label" style="margin-top:8px;">主机地址</label>
-          <input type="text" class="input" id="bk-ftp-host" value="${esc(ftp.host || "")}" placeholder="如 ftp-xxx.alwaysdata.net" />
-          <div class="grid-2" style="gap:8px;margin-top:8px;">
-            <div>
-              <label class="form-label">用户名</label>
-              <input type="text" class="input" id="bk-ftp-user" value="${esc(ftp.username || "")}" />
-            </div>
-            <div>
-              <label class="form-label">密码 ${ftp.has_password ? `<span class="badge badge-ok">已保存</span>` : ""}</label>
-              <input type="password" class="input" id="bk-ftp-pass" placeholder="留空保留原密码" autocomplete="new-password" />
-            </div>
-          </div>
-          <label class="form-label" style="margin-top:8px;">远端存放目录</label>
-          <div style="display:flex;gap:8px;">
-            <input type="text" class="input" id="bk-ftp-dir" value="${esc(ftp.remote_dir || "/backups/vpshub")}" style="flex:1;" />
-            <button type="button" class="btn btn-sm" id="bk-ftp-browse">📂 浏览并选择</button>
-          </div>
-          <div style="display:flex;gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap;">
-            <input type="text" class="input" id="bk-ftp-log" value="${esc(ftp.log_path || "BACKUP_LOG.md")}" style="width:160px;" title="增量日志文件名" />
-            <label style="display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer;">
-              <input type="checkbox" id="bk-ftp-insecure" ${ftp.insecure_skip_verify ? "checked" : ""} /> 跳过自签证书校验
-            </label>
-          </div>
-          <div style="margin-top:12px;display:flex;gap:8px;">
-            <button type="button" class="btn btn-sm" id="bk-ftp-test">测试连通性</button>
-          </div>
+          `}
         </div>
-      </div>
-
-      <div style="display:flex;justify-content:flex-end;margin-bottom:18px;">
-        <button type="button" class="btn btn-primary" id="bk-save-cfg">保存全部备份与目的地配置</button>
-      </div>
-
-      <div class="card" style="margin-bottom:14px;">
-        <h3 style="margin-top:0;">3. 按需勾选回滚 &amp; 新机一键搬家向导</h3>
-        <p class="td-muted" style="font-size:12px;">拉取历史加密版本 → 输入密码校验预览 → 自由勾选要恢复的模块（可只恢复单模块或全量搬家）→ 自动补装缺失软件并替换新机 IPv4 → 输出自检报告与 DNS 修改清单。</p>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
-          <select class="input" id="bk-ver-src" style="width:auto;">
-            <option value="all">全部已配置来源</option>
-            <option value="github">仅 GitHub 私有仓库</option>
-            <option value="ftp">仅 FTP / FTPS</option>
-          </select>
-          <button type="button" class="btn btn-sm" id="bk-load-vers">拉取历史版本列表</button>
-        </div>
-        <div id="bk-vers-box">${renderVersionsBox()}</div>
-        <div id="bk-restore-step2" style="margin-top:12px;">${renderRestoreStep2()}</div>
-        <div id="bk-restore-report">${renderRestoreReportHTML(lastRestoreReport)}</div>
-      </div>
-
-      <div class="card">
-        <h3 style="margin-top:0;">4. 最近备份与还原历史</h3>
-        ${history.length === 0 ? `<div class="td-muted">暂无执行记录。</div>` : `
-          <div class="table-wrap">
-            <table class="table">
-              <thead><tr><th>时间</th><th>类型</th><th>状态</th><th>文件 / 大小</th><th>SHA-256</th><th>摘要</th></tr></thead>
-              <tbody>
-                ${history.map((h) => `
-                  <tr>
-                    <td style="white-space:nowrap;">${esc(fmtTime(h.started_at))}</td>
-                    <td>${h.kind === "restore" ? "还原" : h.trigger_mode === "scheduled" ? "定时备份" : "手动备份"}</td>
-                    <td>${statusBadge(h.status)}</td>
-                    <td><div><code>${esc(h.archive_name || "—")}</code></div><div class="td-muted" style="font-size:12px;">${esc(h.size_bytes ? fmtBytes(h.size_bytes) : "")}</div></td>
-                    <td>${h.sha256 ? `<code title="${esc(h.sha256)}">${esc(h.sha256.slice(0, 12))}...</code>` : "—"}</td>
-                    <td style="font-size:12px;">${esc(h.summary || "")}</td>
-                  </tr>
-                `).join("")}
-              </tbody>
-            </table>
-          </div>
-        `}
       </div>
     `;
 

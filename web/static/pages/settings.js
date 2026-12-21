@@ -17,48 +17,19 @@ function loadScriptOnce(src) {
   });
 }
 
-export function renderSettingsPage(container, { onUsernameChanged, onForceRelogin }) {
+export function mountSettingsSection(container, { section = "entry", onUsernameChanged, onForceRelogin, onRegisterActions } = {}) {
   let stopped = false;
-  let activeSection = "entry";
   let curSettings = null;
   let recoveryRemaining = 0;
   let canDisableIP = false;
   let auditOffset = 0;
   const auditLimit = 15;
 
-  container.innerHTML = `
-    <div class="page-header">
-      <div>
-        <h1>面板管理与安全</h1>
-        <p class="page-desc">管理登录入口、默认下载源、域名防锁死开关、2FA 动态码、人机验证及操作审计日志。</p>
-      </div>
-      <div class="header-actions">
-        <button type="button" class="btn btn-sm" id="btn-settings-reload">重新读取配置</button>
-      </div>
-    </div>
+  container.innerHTML = `<div class="card"><div class="td-muted">正在读取配置...</div></div>`;
 
-    <div class="section-pills" id="settings-pills">
-      <button type="button" class="pill-btn active" data-sec="entry">入口与下载源</button>
-      <button type="button" class="pill-btn" data-sec="account">账号与防爆破</button>
-      <button type="button" class="pill-btn" data-sec="totp">2FA 二次验证</button>
-      <button type="button" class="pill-btn" data-sec="captcha">人机验证（先测后启）</button>
-      <button type="button" class="pill-btn" data-sec="audit">操作审计日志</button>
-    </div>
-
-    <div id="settings-body">
-      <div class="card"><div class="td-muted">正在读取配置...</div></div>
-    </div>
-  `;
-
-  container.querySelectorAll("#settings-pills .pill-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      activeSection = btn.dataset.sec;
-      container.querySelectorAll("#settings-pills .pill-btn").forEach((b) => b.classList.toggle("active", b === btn));
-      renderActiveSection();
-    });
-  });
-
-  container.querySelector("#btn-settings-reload")?.addEventListener("click", () => loadSettings());
+  if (typeof onRegisterActions === "function") {
+    onRegisterActions([{ label: "↻ 重新读取配置", onClick: () => loadSettings() }]);
+  }
 
   async function loadSettings() {
     try {
@@ -67,107 +38,106 @@ export function renderSettingsPage(container, { onUsernameChanged, onForceRelogi
       curSettings = res.settings;
       recoveryRemaining = Number(res.recovery_codes_remaining || 0);
       canDisableIP = Boolean(res.can_disable_ip_access);
-      renderActiveSection();
+      renderSection();
     } catch (err) {
       if (!stopped) toast(err.message || "读取面板设置失败", "danger");
     }
   }
 
-  function renderActiveSection() {
-    const body = container.querySelector("#settings-body");
-    if (!body || !curSettings) return;
-    if (activeSection === "entry") renderEntrySection(body);
-    else if (activeSection === "account") renderAccountSection(body);
-    else if (activeSection === "totp") renderTOTPSection(body);
-    else if (activeSection === "captcha") renderCaptchaSection(body);
-    else if (activeSection === "audit") renderAuditSection(body);
+  function renderSection() {
+    if (!curSettings) return;
+    if (section === "entry") renderEntrySection(container);
+    else if (section === "security") renderSecuritySection(container);
+    else if (section === "audit") renderAuditSection(container);
   }
 
   function renderEntrySection(body) {
     const s = curSettings;
     body.innerHTML = `
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">修改面板端口与入口路径（防迷路平滑切换）</h2>
-            <p class="card-sub">保存前会自动检测端口是否被占用；修改端口时会先联动防火墙放行新端口，并弹出高亮新地址 + 复制按钮 + 倒计时跳转。</p>
-          </div>
-        </div>
-        <form id="form-endpoint">
-          <div class="form-row">
-            <div class="field">
-              <label for="set-port">面板访问端口（1024–65535，禁止 8443）</label>
-              <input id="set-port" type="number" min="1024" max="65535" value="${esc(s.port)}" required>
+      <div class="grid-2" style="align-items:start">
+        <div style="display:grid;gap:14px">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">修改面板端口与入口路径</h2>
+                <p class="card-sub">修改端口时会先联动防火墙放行新端口，并弹出高亮新地址 + 复制按钮 + 倒计时跳转。</p>
+              </div>
             </div>
-            <div class="field">
-              <label for="set-path">安全入口路径（防止扫描器直接发现面板）</label>
-              <input id="set-path" type="text" value="${esc(s.entry_path)}" placeholder="/a8k3m9p2" required>
-            </div>
+            <form id="form-endpoint">
+              <div class="form-2">
+                <div class="field">
+                  <label for="set-port">面板访问端口（1024–65535，禁止 8443）</label>
+                  <input id="set-port" type="number" min="1024" max="65535" value="${esc(s.port)}" required>
+                </div>
+                <div class="field">
+                  <label for="set-path">安全入口路径（防扫描器）</label>
+                  <input id="set-path" type="text" value="${esc(s.entry_path)}" placeholder="/a8k3m9p2" required>
+                </div>
+              </div>
+              <button type="submit" class="btn btn-primary" id="btn-endpoint-preview">预检并修改入口</button>
+            </form>
           </div>
-          <div class="btn-group">
-            <button type="submit" class="btn btn-primary" id="btn-endpoint-preview">预检并修改入口</button>
-          </div>
-        </form>
-      </div>
 
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">默认首选软件下载源</h2>
-            <p class="card-sub">软件商城与面板升级均严格按你选定的首选源拉取；若拉取失败不会静默切源，而是提示原因后等你确认。</p>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">面板绑定域名与关闭原 IP 访问</h2>
+                <p class="card-sub">可在「网站与证书」一键套用面板反代模板；这里登记域名并控制是否关闭原 IP + 自签端口公网访问。</p>
+              </div>
+              <span class="badge ${s.domain_login_verified ? "ok" : "warn"}">
+                ${s.bound_domain ? (s.domain_login_verified ? "已验证域名登录" : "待域名登录一次") : "未绑定域名"}
+              </span>
+            </div>
+            <form id="form-domain" class="form-inline" style="margin-bottom:14px;">
+              <div class="field" style="flex:1;min-width:200px;margin-bottom:0;">
+                <label for="set-domain">面板自有域名（留空解除绑定）</label>
+                <input id="set-domain" type="text" value="${esc(s.bound_domain)}" placeholder="例如 panel.example.com">
+              </div>
+              <button type="submit" class="btn btn-primary">保存绑定域名</button>
+            </form>
+
+            <div class="switch-row" style="margin-bottom:0">
+              <div>
+                <div class="switch-label">关闭原 IP + 自签端口公网访问</div>
+                <div class="switch-desc">
+                  ${
+                    canDisableIP
+                      ? `已检测到你成功通过 ${esc(s.bound_domain)} 登录过面板，当前可以安全切换。`
+                      : "为防止 DNS 未生效把自己反锁，必须先通过新绑定域名成功登录一次面板，此开关才会解锁。"
+                  }
+                </div>
+              </div>
+              <button type="button" class="btn ${s.disable_ip_access ? "btn-danger" : "btn-accent"}" id="btn-toggle-ip-access" ${!s.disable_ip_access && !canDisableIP ? "disabled" : ""}>
+                ${s.disable_ip_access ? "恢复允许 IP" : "关闭原 IP"}
+              </button>
+            </div>
           </div>
         </div>
-        <div class="choice-grid" id="source-choices">
-          <label class="choice-card ${s.preferred_source === "alwaysdata" ? "selected" : ""}">
-            <input type="radio" name="pref-source" value="alwaysdata" ${s.preferred_source === "alwaysdata" ? "checked" : ""}>
+
+        <div class="card">
+          <div class="card-head">
             <div>
-              <div class="choice-title">Alwaysdata 静态资源站（默认推荐）</div>
-              <div class="choice-desc">https://guitu.alwaysdata.net/ · 不走第三方 CDN，防额外流量扣费。</div>
-            </div>
-          </label>
-          <label class="choice-card ${s.preferred_source === "github" ? "selected" : ""}">
-            <input type="radio" name="pref-source" value="github" ${s.preferred_source === "github" ? "checked" : ""}>
-            <div>
-              <div class="choice-title">GitHub Releases / Raw</div>
-              <div class="choice-desc">适合不限 CDN 流量或国内/国际直连 GitHub 较快的服务器。</div>
-            </div>
-          </label>
-        </div>
-        <button type="button" class="btn btn-primary" id="btn-save-source">保存首选下载源</button>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">面板绑定域名与关闭原 IP 访问</h2>
-            <p class="card-sub">M2 阶段将支持从「网站管理」一键套用面板反代模板；这里可登记域名并控制是否关闭原 IP+自签端口公网访问。</p>
-          </div>
-          <span class="badge ${s.domain_login_verified ? "ok" : "warn"}">
-            ${s.bound_domain ? (s.domain_login_verified ? "已通过域名登录验证" : "待通过新域名登录一次") : "未绑定域名"}
-          </span>
-        </div>
-        <form id="form-domain" class="form-inline" style="margin-bottom:14px;">
-          <div class="field" style="flex:1;min-width:220px;margin-bottom:0;">
-            <label for="set-domain">面板自有域名（留空可解除绑定）</label>
-            <input id="set-domain" type="text" value="${esc(s.bound_domain)}" placeholder="例如 panel.example.com">
-          </div>
-          <button type="submit" class="btn btn-primary">保存绑定域名</button>
-        </form>
-
-        <div class="switch-row">
-          <div>
-            <div class="switch-label">关闭原 IP + 自签端口公网访问</div>
-            <div class="switch-desc">
-              ${
-                canDisableIP
-                  ? `已检测到你成功通过 ${esc(s.bound_domain)} 登录过面板，当前可以安全切换。`
-                  : "为防止 DNS 未生效把自己反锁在门外，必须先通过新绑定域名成功登录一次面板，此开关才会解锁。"
-              }
+              <h2 class="card-title">默认首选软件下载源</h2>
+              <p class="card-sub">软件商城与面板升级严格按选定首选源拉取；失败时绝不静默切源，必须由你明确确认。</p>
             </div>
           </div>
-          <button type="button" class="btn ${s.disable_ip_access ? "btn-danger" : "btn-accent"}" id="btn-toggle-ip-access" ${!s.disable_ip_access && !canDisableIP ? "disabled" : ""}>
-            ${s.disable_ip_access ? "恢复允许 IP 访问" : "关闭原 IP 访问"}
-          </button>
+          <div style="display:grid;gap:10px;margin-bottom:14px" id="source-choices">
+            <label class="choice-card ${s.preferred_source === "alwaysdata" ? "selected" : ""}">
+              <input type="radio" name="pref-source" value="alwaysdata" ${s.preferred_source === "alwaysdata" ? "checked" : ""}>
+              <div>
+                <div class="choice-title">Alwaysdata 静态资源站（默认推荐）</div>
+                <div class="choice-desc">https://guitu.alwaysdata.net/ · 不走第三方 CDN，防额外流量扣费。</div>
+              </div>
+            </label>
+            <label class="choice-card ${s.preferred_source === "github" ? "selected" : ""}">
+              <input type="radio" name="pref-source" value="github" ${s.preferred_source === "github" ? "checked" : ""}>
+              <div>
+                <div class="choice-title">GitHub Releases / Raw</div>
+                <div class="choice-desc">适合不限 CDN 流量或直连 GitHub 较快的服务器。</div>
+              </div>
+            </label>
+          </div>
+          <button type="button" class="btn btn-primary" id="btn-save-source">保存首选下载源</button>
         </div>
       </div>
     `;
@@ -311,59 +281,163 @@ export function renderSettingsPage(container, { onUsernameChanged, onForceRelogi
     }, 1000);
   }
 
-  function renderAccountSection(body) {
+  function renderSecuritySection(body) {
     const s = curSettings;
-    body.innerHTML = `
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">修改管理员用户名与密码</h2>
-            <p class="card-sub">修改密码后会自动清空所有旧会话并要求重新登录，确保账号安全。</p>
-          </div>
-        </div>
-        <form id="form-creds">
-          <div class="field">
-            <label for="cred-cur-pw">当前密码（必填校验）</label>
-            <input id="cred-cur-pw" type="password" required autocomplete="current-password">
-          </div>
-          <div class="form-row">
-            <div class="field">
-              <label for="cred-new-user">新用户名（留空表示不改）</label>
-              <input id="cred-new-user" type="text" placeholder="当前：${esc(s.admin_username)}">
-            </div>
-            <div class="field">
-              <label for="cred-new-pw">新密码（至少 8 位，留空表示不改）</label>
-              <input id="cred-new-pw" type="password" autocomplete="new-password">
-            </div>
-          </div>
-          <button type="submit" class="btn btn-primary">保存新账密</button>
-        </form>
-      </div>
+    let testToken = "";
 
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">会话超时与防爆破策略</h2>
-            <p class="card-sub">长时间无操作自动退出登录；同一来源 IP 连续输错密码达上限后临时锁定。</p>
+    body.innerHTML = `
+      <div class="grid-2" style="align-items:start">
+        <div style="display:grid;gap:14px">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">修改管理员用户名与密码</h2>
+                <p class="card-sub">修改密码后会自动清空旧会话并要求重新登录。</p>
+              </div>
+            </div>
+            <form id="form-creds">
+              <div class="field">
+                <label for="cred-cur-pw">当前密码（必填校验）</label>
+                <input id="cred-cur-pw" type="password" required autocomplete="current-password">
+              </div>
+              <div class="form-2">
+                <div class="field">
+                  <label for="cred-new-user">新用户名（留空不改）</label>
+                  <input id="cred-new-user" type="text" placeholder="当前：${esc(s.admin_username)}">
+                </div>
+                <div class="field">
+                  <label for="cred-new-pw">新密码（≥8 位，留空不改）</label>
+                  <input id="cred-new-pw" type="password" autocomplete="new-password">
+                </div>
+              </div>
+              <button type="submit" class="btn btn-primary">保存新账密</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">会话超时与防爆破策略</h2>
+                <p class="card-sub">长时间无操作自动退出；同来源 IP 连续失败达上限临时锁定。</p>
+              </div>
+            </div>
+            <form id="form-sec-policy">
+              <div class="form-row-3">
+                <div class="field">
+                  <label for="pol-idle">空闲退出（分钟）</label>
+                  <input id="pol-idle" type="number" min="5" max="1440" value="${esc(s.session_idle_minutes)}" required>
+                </div>
+                <div class="field">
+                  <label for="pol-fail">连续失败上限</label>
+                  <input id="pol-fail" type="number" min="3" max="20" value="${esc(s.max_login_failures)}" required>
+                </div>
+                <div class="field">
+                  <label for="pol-lock">锁定时长（分钟）</label>
+                  <input id="pol-lock" type="number" min="1" max="1440" value="${esc(s.lockout_minutes)}" required>
+                </div>
+              </div>
+              <button type="submit" class="btn btn-primary">保存安全策略</button>
+            </form>
           </div>
         </div>
-        <form id="form-sec-policy">
-          <div class="form-row-3">
-            <div class="field">
-              <label for="pol-idle">无操作自动退出（分钟）</label>
-              <input id="pol-idle" type="number" min="5" max="1440" value="${esc(s.session_idle_minutes)}" required>
+
+        <div style="display:grid;gap:14px">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">移动动态码二次验证（TOTP 2FA）</h2>
+                <p class="card-sub">离线生成二维码，扫码验证 6 位动态码通过后生效。</p>
+              </div>
+              <span class="badge ${s.totp_enabled ? "ok" : "warn"}">${s.totp_enabled ? `已启用（剩 ${recoveryRemaining} 码）` : "未启用"}</span>
             </div>
-            <div class="field">
-              <label for="pol-fail">允许连续失败次数</label>
-              <input id="pol-fail" type="number" min="3" max="20" value="${esc(s.max_login_failures)}" required>
-            </div>
-            <div class="field">
-              <label for="pol-lock">临时锁定时长（分钟）</label>
-              <input id="pol-lock" type="number" min="1" max="1440" value="${esc(s.lockout_minutes)}" required>
+            <div id="totp-area">
+              ${
+                s.totp_enabled
+                  ? `
+                <div class="alert ok">2FA 已开启，登录需提供动态码或恢复码。手机丢失可在终端执行 <code>vps_reset --disable-2fa</code>。</div>
+                <form id="form-totp-disable">
+                  <div class="field">
+                    <label for="totp-dis-pw">当前管理员密码</label>
+                    <input id="totp-dis-pw" type="password" required>
+                  </div>
+                  <div class="form-2">
+                    <div class="field">
+                      <label for="totp-dis-code">6 位动态码</label>
+                      <input id="totp-dis-code" type="text" maxlength="6" placeholder="6 位数字">
+                    </div>
+                    <div class="field">
+                      <label for="totp-dis-rec">或应急恢复码</label>
+                      <input id="totp-dis-rec" type="text" placeholder="ABCDE-12345">
+                    </div>
+                  </div>
+                  <button type="submit" class="btn btn-danger">验证并关闭 2FA</button>
+                </form>
+              `
+                  : `
+                <p class="td-muted" style="margin-top:0;font-size:12.5px">支持 Google / Microsoft Authenticator / Authy 等验证器。</p>
+                <button type="button" class="btn btn-primary" id="btn-totp-setup">生成绑定二维码</button>
+                <div id="totp-setup-box" style="margin-top:14px;"></div>
+              `
+              }
             </div>
           </div>
-          <button type="submit" class="btn btn-primary">保存安全策略</button>
-        </form>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">人机验证（先测后启）</h2>
+                <p class="card-sub">平时 100% 离线零外部依赖；需先测试通过才能正式开启。</p>
+              </div>
+              <span class="badge ${s.captcha_enabled ? "ok" : s.captcha_tested ? "accent" : "warn"}">
+                ${s.captcha_enabled ? "已启用" : s.captcha_tested ? "可启用" : "未测试"}
+              </span>
+            </div>
+
+            <form id="form-cap-cfg">
+              <div class="field">
+                <label for="cap-provider">验证服务商</label>
+                <select id="cap-provider">
+                  <option value="" ${!s.captcha_provider ? "selected" : ""}>不使用</option>
+                  <option value="turnstile" ${s.captcha_provider === "turnstile" ? "selected" : ""}>Cloudflare Turnstile（推荐）</option>
+                  <option value="recaptcha" ${s.captcha_provider === "recaptcha" ? "selected" : ""}>Google reCAPTCHA</option>
+                </select>
+              </div>
+              <div class="form-2">
+                <div class="field">
+                  <label for="cap-site">Site Key（公钥）</label>
+                  <input id="cap-site" type="text" value="${esc(s.captcha_site_key)}" placeholder="后台复制">
+                </div>
+                <div class="field">
+                  <label for="cap-secret">Secret Key（私钥）</label>
+                  <input id="cap-secret" type="password" placeholder="${s.captcha_has_secret ? "已保存（留空保留）" : "必填"}">
+                </div>
+              </div>
+              <button type="submit" class="btn btn-primary btn-sm">第一步：保存配置</button>
+            </form>
+
+            <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;">
+
+            <div class="field">
+              <label>第二步：加载组件完成测试验证</label>
+              <div class="btn-group" style="margin-bottom:8px;">
+                <button type="button" class="btn btn-sm" id="btn-cap-load-widget" ${!s.captcha_provider || !s.captcha_site_key ? "disabled" : ""}>加载官方组件</button>
+                <button type="button" class="btn btn-sm btn-accent" id="btn-cap-test" ${!s.captcha_provider || !s.captcha_has_secret ? "disabled" : ""}>提交测试验证</button>
+              </div>
+              <div id="cap-widget-box" class="td-muted" style="margin-bottom:8px;font-size:12px">点击“加载官方组件”后再提交测试。</div>
+              <input id="cap-manual-token" type="text" placeholder="或手动输入测试 Token（离线调试用）">
+            </div>
+
+            <div class="switch-row" style="margin-top:10px;margin-bottom:0;">
+              <div>
+                <div class="switch-label">第三步：正式启用登录页人机验证</div>
+                <div class="switch-desc">${s.captcha_tested ? "已通过测试验证，可安全启用。" : "必须先通过第二步测试验证。"}</div>
+              </div>
+              <button type="button" class="btn btn-sm ${s.captcha_enabled ? "btn-danger" : "btn-primary"}" id="btn-cap-toggle" ${!s.captcha_enabled && !s.captcha_tested ? "disabled" : ""}>
+                ${s.captcha_enabled ? "关闭" : "正式启用"}
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
     `;
 
@@ -378,7 +452,7 @@ export function renderSettingsPage(container, { onUsernameChanged, onForceRelogi
         if (res.username && onUsernameChanged) onUsernameChanged(res.username);
         if (res.relogin_required) {
           toast("密码已更新，请使用新密码重新登录", "ok");
-          onForceRelogin();
+          onForceRelogin?.();
           return;
         }
         toast("用户名已更新", "ok");
@@ -402,53 +476,6 @@ export function renderSettingsPage(container, { onUsernameChanged, onForceRelogi
         toast(err.message || "保存失败", "danger");
       }
     });
-  }
-
-  function renderTOTPSection(body) {
-    const s = curSettings;
-    body.innerHTML = `
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">移动动态码二次验证（TOTP 2FA）</h2>
-            <p class="card-sub">绑定 Google / Microsoft Authenticator / Authy 等验证器。必须扫码后验证一次 6 位动态码通过才会正式生效。</p>
-          </div>
-          <span class="badge ${s.totp_enabled ? "ok" : "warn"}">${s.totp_enabled ? `已启用（剩余恢复码 ${recoveryRemaining} 个）` : "未启用"}</span>
-        </div>
-
-        <div id="totp-area">
-          ${
-            s.totp_enabled
-              ? `
-            <div class="alert ok">2FA 已开启，登录时需要提供 6 位动态码或一次性应急恢复码。若手机丢失可在终端执行 <code>vps_reset --disable-2fa</code>。</div>
-            <form id="form-totp-disable">
-              <div class="form-row-3">
-                <div class="field">
-                  <label for="totp-dis-pw">当前管理员密码</label>
-                  <input id="totp-dis-pw" type="password" required>
-                </div>
-                <div class="field">
-                  <label for="totp-dis-code">6 位动态码（或留空改填恢复码）</label>
-                  <input id="totp-dis-code" type="text" maxlength="6" placeholder="6 位数字">
-                </div>
-                <div class="field">
-                  <label for="totp-dis-rec">一次性应急恢复码</label>
-                  <input id="totp-dis-rec" type="text" placeholder="ABCDE-12345">
-                </div>
-              </div>
-              <button type="submit" class="btn btn-danger">验证并关闭 2FA</button>
-            </form>
-          `
-              : `
-            <p class="td-muted" style="margin-top:0;">点击下方按钮会在服务端离线生成二维码与密钥（纯本地生成，不请求任何外部二维码接口）。</p>
-            <button type="button" class="btn btn-primary" id="btn-totp-setup">生成绑定二维码</button>
-            <div id="totp-setup-box" style="margin-top:14px;"></div>
-          `
-          }
-        </div>
-        <div id="totp-recovery-box"></div>
-      </div>
-    `;
 
     body.querySelector("#btn-totp-setup")?.addEventListener("click", async () => {
       try {
@@ -457,30 +484,30 @@ export function renderSettingsPage(container, { onUsernameChanged, onForceRelogi
         box.innerHTML = `
           <div class="qr-panel">
             <img class="qr-img" src="${esc(res.qr_data_url)}" alt="2FA 二维码">
-            <div style="flex:1;min-width:220px;">
-              <div style="font-weight:600;margin-bottom:6px;">第一步：用手机验证器扫左边二维码</div>
+            <div style="flex:1;min-width:180px;">
+              <div style="font-weight:600;margin-bottom:6px;">第一步：用手机验证器扫二维码</div>
               <div class="field">
-                <label>无法扫码时手动输入密钥（Base32）</label>
-                <div class="url-highlight" style="font-size:12.5px;">
+                <label>手动密钥（Base32）</label>
+                <div class="url-highlight" style="font-size:12px;">
                   <span>${esc(res.secret)}</span>
                   <button type="button" class="btn btn-sm" id="btn-copy-secret">复制</button>
                 </div>
               </div>
               <div class="field">
-                <label>otpauth:// 链接备用</label>
+                <label>otpauth:// 链接</label>
                 <div class="btn-group">
                   <input type="text" readonly value="${esc(res.otpauth_uri)}" style="flex:1;">
-                  <button type="button" class="btn btn-sm" id="btn-copy-uri">复制链接</button>
+                  <button type="button" class="btn btn-sm" id="btn-copy-uri">复制</button>
                 </div>
               </div>
             </div>
           </div>
           <form id="form-totp-verify" class="form-inline">
-            <div class="field" style="width:220px;margin-bottom:0;">
-              <label for="totp-verify-code">第二步：输入验证器显示的 6 位动态码</label>
-              <input id="totp-verify-code" type="text" inputmode="numeric" maxlength="6" placeholder="例如 123456" required>
+            <div class="field" style="width:200px;margin-bottom:0;">
+              <label for="totp-verify-code">第二步：输入 6 位动态码</label>
+              <input id="totp-verify-code" type="text" inputmode="numeric" maxlength="6" placeholder="123456" required>
             </div>
-            <button type="submit" class="btn btn-primary">验证并正式启用 2FA</button>
+            <button type="submit" class="btn btn-primary">验证并启用 2FA</button>
           </form>
         `;
         box.querySelector("#btn-copy-secret")?.addEventListener("click", () => copyText(res.secret, "已复制 2FA 密钥"));
@@ -528,70 +555,6 @@ export function renderSettingsPage(container, { onUsernameChanged, onForceRelogi
         toast(err.message || "关闭 2FA 失败", "danger");
       }
     });
-  }
-
-  function renderCaptchaSection(body) {
-    const s = curSettings;
-    let testToken = "";
-    body.innerHTML = `
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">人机验证（先测后启，防填错密钥锁死自己）</h2>
-            <p class="card-sub">平时面板 100% 离线零外部依赖；仅在你保存并主动点击测试/启用时才按需加载对应官方组件。</p>
-          </div>
-          <span class="badge ${s.captcha_enabled ? "ok" : s.captcha_tested ? "accent" : "warn"}">
-            ${s.captcha_enabled ? "已启用" : s.captcha_tested ? "已测试可启用" : "未测试 / 未启用"}
-          </span>
-        </div>
-
-        <form id="form-cap-cfg">
-          <div class="form-row-3">
-            <div class="field">
-              <label for="cap-provider">验证服务商</label>
-              <select id="cap-provider">
-                <option value="" ${!s.captcha_provider ? "selected" : ""}>不使用</option>
-                <option value="turnstile" ${s.captcha_provider === "turnstile" ? "selected" : ""}>Cloudflare Turnstile（推荐）</option>
-                <option value="recaptcha" ${s.captcha_provider === "recaptcha" ? "selected" : ""}>Google reCAPTCHA</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="cap-site">Site Key（公钥）</label>
-              <input id="cap-site" type="text" value="${esc(s.captcha_site_key)}" placeholder="从 Cloudflare / Google 后台复制">
-            </div>
-            <div class="field">
-              <label for="cap-secret">Secret Key（私钥）</label>
-              <input id="cap-secret" type="password" placeholder="${s.captcha_has_secret ? "已保存（如需更改请重新填写）" : "必填"}">
-            </div>
-          </div>
-          <button type="submit" class="btn btn-primary">第一步：保存配置</button>
-        </form>
-
-        <hr style="border:none;border-top:1px solid var(--border);margin:18px 0;">
-
-        <div class="field">
-          <label>第二步：加载组件完成一次测试验证</label>
-          <div class="btn-group" style="margin-bottom:8px;">
-            <button type="button" class="btn btn-sm" id="btn-cap-load-widget" ${!s.captcha_provider || !s.captcha_site_key ? "disabled" : ""}>加载官方验证组件</button>
-            <button type="button" class="btn btn-sm btn-accent" id="btn-cap-test" ${!s.captcha_provider || !s.captcha_has_secret ? "disabled" : ""}>提交测试验证</button>
-          </div>
-          <div id="cap-widget-box" class="td-muted" style="margin-bottom:8px;">点击“加载官方验证组件”后再提交测试。</div>
-          <input id="cap-manual-token" type="text" placeholder="或手动输入测试 Token（离线调试用）">
-        </div>
-
-        <div class="switch-row" style="margin-top:14px;margin-bottom:0;">
-          <div>
-            <div class="switch-label">第三步：正式启用登录页人机验证</div>
-            <div class="switch-desc">
-              ${s.captcha_tested ? "已通过测试验证，可安全启用。" : "必须先通过第二步测试验证后，才能开启此开关。"}
-            </div>
-          </div>
-          <button type="button" class="btn ${s.captcha_enabled ? "btn-danger" : "btn-primary"}" id="btn-cap-toggle" ${!s.captcha_enabled && !s.captcha_tested ? "disabled" : ""}>
-            ${s.captcha_enabled ? "关闭人机验证" : "正式启用"}
-          </button>
-        </div>
-      </div>
-    `;
 
     body.querySelector("#form-cap-cfg")?.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -673,7 +636,7 @@ export function renderSettingsPage(container, { onUsernameChanged, onForceRelogi
           </div>
         </div>
         <form id="form-audit-filter" class="form-inline" style="margin-bottom:14px;">
-          <div class="field" style="width:150px;margin-bottom:0;">
+          <div class="field" style="width:160px;margin-bottom:0;">
             <label for="aud-module">所属模块</label>
             <select id="aud-module">
               <option value="">全部模块</option>
@@ -682,6 +645,8 @@ export function renderSettingsPage(container, { onUsernameChanged, onForceRelogi
               <option value="firewall">防火墙 (firewall)</option>
               <option value="settings">面板设置 (settings)</option>
               <option value="security">安全策略 (security)</option>
+              <option value="keepalive">网站保活 (keepalive)</option>
+              <option value="backup">加密备份 (backup)</option>
             </select>
           </div>
           <div class="field" style="width:150px;margin-bottom:0;">
@@ -792,4 +757,34 @@ export function renderSettingsPage(container, { onUsernameChanged, onForceRelogi
   return () => {
     stopped = true;
   };
+}
+
+export function renderSettingsPage(container, opts = {}) {
+  container.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1>面板管理与安全</h1>
+        <p class="page-desc">管理登录入口、默认下载源、账密、2FA 动态码、人机验证与操作审计日志。</p>
+      </div>
+      <div class="header-actions" id="set-standalone-actions"></div>
+    </div>
+    <div id="set-standalone-slot"></div>
+  `;
+  const actionsEl = container.querySelector("#set-standalone-actions");
+  return mountSettingsSection(container.querySelector("#set-standalone-slot"), {
+    ...opts,
+    section: opts.section || "entry",
+    onRegisterActions: (actions) => {
+      if (!actionsEl) return;
+      actionsEl.innerHTML = "";
+      actions.forEach((a) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = `btn btn-sm ${a.className || ""}`.trim();
+        b.textContent = a.label;
+        b.addEventListener("click", a.onClick);
+        actionsEl.appendChild(b);
+      });
+    },
+  });
 }

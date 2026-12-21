@@ -26,10 +26,11 @@ function matchCertDomain(domain, certs) {
   return "";
 }
 
-export function renderDrivePage(container, { navigate } = {}) {
+export function renderDrivePage(container, { navigate, initialTab = "", onTabChange } = {}) {
+  const validSteps = ["teldrive", "rclone", "openlist", "aria2"];
   let disposed = false;
   let snap = null;
-  let activeStep = "teldrive";
+  let activeStep = validSteps.includes(initialTab) ? initialTab : "teldrive";
   let lastDbTest = null;
   let lastRcTest = null;
   let lastAria2Test = null;
@@ -38,13 +39,15 @@ export function renderDrivePage(container, { navigate } = {}) {
   let showWebdavPass = false;
   let showOlDavPass = false;
 
-  try {
-    const saved = window.sessionStorage.getItem("vpshub_drive_step") || "";
-    if (["teldrive", "rclone", "openlist", "aria2"].includes(saved)) {
-      activeStep = saved;
+  if (!validSteps.includes(initialTab)) {
+    try {
+      const saved = window.sessionStorage.getItem("vpshub_drive_step") || "";
+      if (validSteps.includes(saved)) {
+        activeStep = saved;
+      }
+    } catch {
+      // ignore storage errors
     }
-  } catch {
-    // ignore storage errors
   }
 
   container.innerHTML = `
@@ -58,18 +61,18 @@ export function renderDrivePage(container, { navigate } = {}) {
       </div>
     </div>
 
-    <div class="px-tabs drv-tabs" role="tablist" aria-label="网盘四步向导">
-      <button type="button" class="px-tab ${activeStep === "teldrive" ? "active" : ""}" role="tab" data-drv-step="teldrive">
-        <span class="drv-step-num">1</span> Teldrive 2.0
+    <div class="pill-tabs" role="tablist" aria-label="网盘四步向导">
+      <button type="button" class="pill-tab ${activeStep === "teldrive" ? "active" : ""}" role="tab" data-drv-step="teldrive" aria-selected="${activeStep === "teldrive"}">
+        <span class="step-num">1</span>Teldrive 2.0
       </button>
-      <button type="button" class="px-tab ${activeStep === "rclone" ? "active" : ""}" role="tab" data-drv-step="rclone">
-        <span class="drv-step-num">2</span> 专版 Rclone 与 WebDAV
+      <button type="button" class="pill-tab ${activeStep === "rclone" ? "active" : ""}" role="tab" data-drv-step="rclone" aria-selected="${activeStep === "rclone"}">
+        <span class="step-num">2</span>专版 Rclone 与 WebDAV
       </button>
-      <button type="button" class="px-tab ${activeStep === "openlist" ? "active" : ""}" role="tab" data-drv-step="openlist">
-        <span class="drv-step-num">3</span> OpenList 聚合
+      <button type="button" class="pill-tab ${activeStep === "openlist" ? "active" : ""}" role="tab" data-drv-step="openlist" aria-selected="${activeStep === "openlist"}">
+        <span class="step-num">3</span>OpenList 聚合
       </button>
-      <button type="button" class="px-tab ${activeStep === "aria2" ? "active" : ""}" role="tab" data-drv-step="aria2">
-        <span class="drv-step-num">4</span> Aria2 离线下载
+      <button type="button" class="pill-tab ${activeStep === "aria2" ? "active" : ""}" role="tab" data-drv-step="aria2" aria-selected="${activeStep === "aria2"}">
+        <span class="step-num">4</span>Aria2 离线下载
       </button>
     </div>
 
@@ -79,14 +82,15 @@ export function renderDrivePage(container, { navigate } = {}) {
   `;
 
   function setStep(step) {
-    activeStep = step;
+    activeStep = validSteps.includes(step) ? step : "teldrive";
     try {
-      window.sessionStorage.setItem("vpshub_drive_step", step);
+      window.sessionStorage.setItem("vpshub_drive_step", activeStep);
     } catch {
       // ignore
     }
+    if (typeof onTabChange === "function") onTabChange(activeStep);
     container.querySelectorAll("[data-drv-step]").forEach((btn) => {
-      const act = btn.dataset.drvStep === step;
+      const act = btn.dataset.drvStep === activeStep;
       btn.classList.toggle("active", act);
       btn.setAttribute("aria-selected", String(act));
     });
@@ -145,35 +149,26 @@ export function renderDrivePage(container, { navigate } = {}) {
     const proxiesText = Array.isArray(td.trusted_proxies) ? td.trusted_proxies.join(", ") : "127.0.0.1/32";
 
     root.innerHTML = `
-      <div class="card" style="margin-bottom:16px">
+      <div class="card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">第一步：配置 Teldrive 2.0（固定 2.0.17）</h2>
-            <p class="card-sub">严格对齐 2.0.17 官方 <span class="mono">config.toml</span> 结构（<span class="mono">[http]/[database]/[telegram]/[encryption]/[security]/[uploads]/[cache.memory]/[logging]</span>），绝不写入废弃的 1.x 旧段。</p>
+            <h2 class="card-title">
+              第一步：Teldrive 2.0（固定 2.0.17）
+              <span class="badge ${td.installed ? "ok" : "warn"}">${td.installed ? "已安装" : "未安装"}</span>
+              <span class="badge ${td.service_active ? "ok" : ""}">${td.service_active ? "运行中" : esc(td.service_status || "未运行")}</span>
+              ${td.healthy ? `<span class="badge ok">健康</span>` : ""}
+              ${td.config_perm ? `<span class="badge ${td.config_perm === "0600" ? "ok" : "warn"}">${esc(td.config_perm)}</span>` : ""}
+            </h2>
+            <p class="card-sub">对齐 2.0.17 官方 <span class="mono">config.toml</span> 结构${td.installed && td.health_message ? ` · ${esc(td.health_message)}` : ""}。</p>
           </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-            <span class="badge ${td.installed ? "ok" : "warn"}">${td.installed ? "已安装" : "未安装"}</span>
-            <span class="badge ${td.service_active ? "ok" : "muted"}">${td.service_active ? "运行中" : esc(td.service_status || "未运行")}</span>
-            ${td.healthy ? `<span class="badge ok">健康</span>` : ""}
-            ${td.config_perm ? `<span class="badge ${td.config_perm === "0600" ? "ok" : "warn"}">权限 ${esc(td.config_perm)}</span>` : ""}
+          <div class="btn-group">
+            ${!td.installed
+              ? `<button type="button" class="btn btn-sm btn-primary" id="td-goto-store">前往软件商城安装</button>`
+              : `<button type="button" class="btn btn-sm" id="td-svc-start">启动</button>
+                 <button type="button" class="btn btn-sm" id="td-svc-restart">重启</button>
+                 <button type="button" class="btn btn-sm" id="td-svc-stop">停止</button>`}
           </div>
         </div>
-
-        ${!td.installed ? `
-          <div class="alert warn" style="margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-            <span>尚未检测到 <span class="mono">${esc(td.binary_path || "/usr/local/bin/teldrive")}</span>，请先前往软件商城安装固定版 <strong>Teldrive 2.0（2.0.17）</strong>。</span>
-            <button type="button" class="btn btn-sm btn-primary" id="td-goto-store">前往软件商城安装</button>
-          </div>
-        ` : `
-          <div class="alert ${td.healthy ? "ok" : td.service_active ? "warn" : "info"}" style="margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-            <span><strong>运行诊断：</strong>${esc(td.health_message || "尚未启动")}</span>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button type="button" class="btn btn-sm" id="td-svc-start">启动</button>
-              <button type="button" class="btn btn-sm" id="td-svc-restart">重启</button>
-              <button type="button" class="btn btn-sm" id="td-svc-stop">停止</button>
-            </div>
-          </div>
-        `}
 
         <!-- 数据库方案二选一 -->
         <h3 style="margin:6px 0 10px;font-size:14.5px">1. 选择 PostgreSQL 数据库方案（二选一）</h3>
@@ -232,7 +227,7 @@ export function renderDrivePage(container, { navigate } = {}) {
           <strong>新手提示：</strong>当前已默认填入 Teldrive 官方通用体验凭证（<span class="mono">app-id = 2496</span>），新手上手体验完全够用；<strong>若长期重度存储重要大文件，建议点击下方展开更换为自己申请的专属凭证（my.telegram.org），降低风控限速风险。</strong>
         </div>
 
-        <details class="drv-details" ${td.using_default_tg ? "" : "open"}>
+        <details class="adv-box is-compact" ${td.using_default_tg ? "" : "open"}>
           <summary>展开查看/更换 Telegram 凭证与速率高级参数 ${td.using_default_tg ? '<span class="badge">当前使用通用默认</span>' : '<span class="badge ok">已使用专属凭证</span>'}</summary>
           <div class="grid-2" style="margin-top:12px">
             <div class="field">
@@ -297,7 +292,7 @@ export function renderDrivePage(container, { navigate } = {}) {
         </div>
 
         <!-- [security] 密钥折叠 -->
-        <details class="drv-details" style="margin-top:12px">
+        <details class="adv-box is-compact" style="margin-top:12px">
           <summary>安全密钥（<span class="mono">[security] signing-key / data-key</span>，保存默认保留不覆盖）</summary>
           <div class="alert danger" style="margin-top:10px">
             <strong>重要提醒：</strong><span class="mono">data-key</span> 用于加密数据库中的 Telegram 登录态。<strong>首次新装留空自动生成；若对接已有 Supabase/Neon 云端数据库，请填入原有密钥以解密 Telegram 登录态。一旦丢失或强行更换，原数据库中已保存的 Telegram 会话将无法解密！</strong>后续修改表单留空保存时系统会自动保留原有密钥。
@@ -566,7 +561,7 @@ export function renderDrivePage(container, { navigate } = {}) {
       footerButtons: certsList.length === 0
         ? [
             { label: "关闭" },
-            { label: "前往 SSL 证书签发", className: "btn-primary", onClick: (close) => { close(); navigate && navigate("certs"); } },
+            { label: "前往 SSL 证书签发", className: "btn-primary", onClick: (close) => { close(); navigate && navigate("sites/certs"); } },
           ]
         : [
             { label: "取消" },
@@ -605,27 +600,17 @@ export function renderDrivePage(container, { navigate } = {}) {
 
     root.innerHTML = `
       <!-- 卡片 1：专版 Rclone v1.76.1 -->
-      <div class="card" style="margin-bottom:16px">
+      <div class="card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">第二步（A）：配置专版 Rclone（固定 v1.76.1）</h2>
-            <p class="card-sub">严格使用 <span class="mono">tgdrive/rclone v1.76.1</span> 新版 <span class="mono">api_key</span> 字段（绝不使用已废弃的 <span class="mono">access_token</span>）。</p>
+            <h2 class="card-title">
+              第二步（A）：专版 Rclone（固定 v1.76.1）
+              <span class="badge ${rc.installed ? "ok" : "warn"}">${rc.installed ? "已安装" : "未安装"}</span>
+              ${rc.config_perm ? `<span class="badge ${rc.config_perm === "0600" ? "ok" : "warn"}">${esc(rc.config_perm)}</span>` : ""}
+            </h2>
+            <p class="card-sub">使用 <span class="mono">tgdrive/rclone v1.76.1</span> 新版 <span class="mono">api_key</span> 字段${rc.memory_tip ? ` · ${esc(rc.memory_tip)}` : ""}。</p>
           </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-            <span class="badge ${rc.installed ? "ok" : "warn"}">${rc.installed ? "已安装" : "未安装"}</span>
-            ${rc.config_perm ? `<span class="badge ${rc.config_perm === "0600" ? "ok" : "warn"}">权限 ${esc(rc.config_perm)}</span>` : ""}
-          </div>
-        </div>
-
-        ${!rc.installed ? `
-          <div class="alert warn" style="margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-            <span>尚未检测到 <span class="mono">${esc(rc.binary_path || "/usr/local/bin/rclone")}</span>，请先前往软件商城安装固定版 <strong>专版 Rclone v1.76.1</strong>。</span>
-            <button type="button" class="btn btn-sm btn-primary" id="rc-goto-store">前往软件商城安装</button>
-          </div>
-        ` : ""}
-
-        <div class="alert ${rc.is_low_mem ? "warn" : "info"}" style="margin-bottom:14px">
-          <strong>内存保护建议：</strong>${esc(rc.memory_tip || "")}
+          ${!rc.installed ? `<button type="button" class="btn btn-sm btn-primary" id="rc-goto-store">前往软件商城安装</button>` : ""}
         </div>
 
         <div class="grid-2">
@@ -666,7 +651,7 @@ export function renderDrivePage(container, { navigate } = {}) {
           </div>
         </div>
 
-        <details class="drv-details" style="margin-top:8px">
+        <details class="adv-box is-compact" style="margin-top:8px">
           <summary>展开高级选项（<span class="mono">hash_enabled / encrypt_files / channel_id / page_size</span>）</summary>
           <div class="grid-2" style="margin-top:12px">
             <div class="field">
@@ -849,36 +834,27 @@ export function renderDrivePage(container, { navigate } = {}) {
     const certs = snap.certificates || [];
 
     root.innerHTML = `
-      <div class="card" style="margin-bottom:16px">
+      <div class="card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">第三步：配置 OpenList（v4.2.10 musl 静态版）</h2>
-            <p class="card-sub">统一聚合网盘网页入口，默认锁定本机 <span class="mono">127.0.0.1:5244</span>（不暴露公网裸端口，无需去终端翻找初始密码）。</p>
+            <h2 class="card-title">
+              第三步：OpenList（v4.2.10 musl 静态版）
+              <span class="badge ${ol.installed ? "ok" : "warn"}">${ol.installed ? "已安装" : "未安装"}</span>
+              <span class="badge ${ol.service_active ? "ok" : ""}">${ol.service_active ? "运行中" : esc(ol.service_status || "未运行")}</span>
+              <span class="badge ${ol.locked_local ? "ok" : "warn"}">${ol.locked_local ? "仅本机回环" : "未锁本机"}</span>
+              ${ol.config_perm ? `<span class="badge ${ol.config_perm === "0600" ? "ok" : "warn"}">${esc(ol.config_perm)}</span>` : ""}
+            </h2>
+            <p class="card-sub">监听 <span class="mono">${esc(ol.listen_address || "127.0.0.1:5244")}</span> · 配置文件 <span class="mono">${esc(ol.config_path || "/opt/openlist/data/config.json")}</span></p>
           </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-            <span class="badge ${ol.installed ? "ok" : "warn"}">${ol.installed ? "已安装" : "未安装"}</span>
-            <span class="badge ${ol.service_active ? "ok" : "muted"}">${ol.service_active ? "运行中" : esc(ol.service_status || "未运行")}</span>
-            <span class="badge ${ol.locked_local ? "ok" : "warn"}">${ol.locked_local ? "已锁定本机回环" : "未锁定本机监听"}</span>
-            ${ol.config_perm ? `<span class="badge ${ol.config_perm === "0600" ? "ok" : "warn"}">权限 ${esc(ol.config_perm)}</span>` : ""}
+          <div class="btn-group">
+            ${!ol.installed
+              ? `<button type="button" class="btn btn-sm btn-primary" id="ol-goto-store">前往软件商城安装</button>`
+              : `<button type="button" class="btn btn-sm btn-accent" id="ol-lock-cfg">锁定 127.0.0.1:5244</button>
+                 <button type="button" class="btn btn-sm" id="ol-svc-start">启动</button>
+                 <button type="button" class="btn btn-sm" id="ol-svc-restart">重启</button>
+                 <button type="button" class="btn btn-sm" id="ol-svc-stop">停止</button>`}
           </div>
         </div>
-
-        ${!ol.installed ? `
-          <div class="alert warn" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-            <span>尚未检测到 OpenList（优先检测 <span class="mono">${esc(ol.binary_path || "/opt/openlist/openlist")}</span>），请先前往软件商城安装 <strong>OpenList v4.2.10（musl 静态版）</strong>。</span>
-            <button type="button" class="btn btn-sm btn-primary" id="ol-goto-store">前往软件商城安装</button>
-          </div>
-        ` : `
-          <div class="alert ${ol.locked_local ? "info" : "warn"}" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-            <span>当前监听：<span class="mono">${esc(ol.listen_address || "127.0.0.1:5244")}</span> ｜ 配置文件：<span class="mono">${esc(ol.config_path || "/opt/openlist/data/config.json")}</span></span>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button type="button" class="btn btn-sm btn-accent" id="ol-lock-cfg">锁定 127.0.0.1:5244</button>
-              <button type="button" class="btn btn-sm" id="ol-svc-start">启动</button>
-              <button type="button" class="btn btn-sm" id="ol-svc-restart">重启</button>
-              <button type="button" class="btn btn-sm" id="ol-svc-stop">停止</button>
-            </div>
-          </div>
-        `}
 
         <div class="alert danger" style="margin-bottom:12px">
           <strong>重要提醒（切勿误存）：</strong>${esc(ol.temp_dir_warning || "OpenList 的 data/temp 目录每次重启都会被自动清空，严禁存放永久文件！")}
@@ -1128,35 +1104,26 @@ export function renderDrivePage(container, { navigate } = {}) {
     const diskLow = Boolean(disk.disk_low);
 
     root.innerHTML = `
-      <div class="card" style="margin-bottom:16px">
+      <div class="card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">第四步：Aria2 离线下载联动与硬盘防爆闭环（1.37.0 静态版）</h2>
-            <p class="card-sub">自动预建 <span class="mono">aria2.session</span> 与下载缓存目录，锁定本机 RPC（<span class="mono">rpc-listen-all=false</span>）与低配机防卡盘参数（<span class="mono">disk-cache=16M / file-allocation=none / seed-time=0</span>）。</p>
+            <h2 class="card-title">
+              第四步：Aria2 离线下载（1.37.0 静态版）
+              <span class="badge ${ar.installed ? "ok" : "warn"}">${ar.installed ? "已安装" : "未安装"}</span>
+              <span class="badge ${ar.service_active ? "ok" : ""}">${ar.service_active ? "运行中" : esc(ar.service_status || "未运行")}</span>
+              <span class="badge ${ar.session_exists ? "ok" : "warn"}">${ar.session_exists ? "session 就绪" : "待建 session"}</span>
+              ${ar.config_perm ? `<span class="badge ${ar.config_perm === "0600" ? "ok" : "warn"}">${esc(ar.config_perm)}</span>` : ""}
+            </h2>
+            <p class="card-sub">RPC：<span class="mono">${esc(ar.rpc_uri || "http://127.0.0.1:6800/jsonrpc")}</span> · 低配防卡盘参数已默认套用。</p>
           </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-            <span class="badge ${ar.installed ? "ok" : "warn"}">${ar.installed ? "已安装" : "未安装"}</span>
-            <span class="badge ${ar.service_active ? "ok" : "muted"}">${ar.service_active ? "运行中" : esc(ar.service_status || "未运行")}</span>
-            <span class="badge ${ar.session_exists ? "ok" : "warn"}">${ar.session_exists ? "session 就绪" : "待建 session"}</span>
-            ${ar.config_perm ? `<span class="badge ${ar.config_perm === "0600" ? "ok" : "warn"}">权限 ${esc(ar.config_perm)}</span>` : ""}
+          <div class="btn-group">
+            ${!ar.installed
+              ? `<button type="button" class="btn btn-sm btn-primary" id="ar-goto-store">前往软件商城安装</button>`
+              : `<button type="button" class="btn btn-sm" id="ar-svc-start">启动</button>
+                 <button type="button" class="btn btn-sm" id="ar-svc-restart">重启</button>
+                 <button type="button" class="btn btn-sm" id="ar-svc-stop">停止</button>`}
           </div>
         </div>
-
-        ${!ar.installed ? `
-          <div class="alert warn" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-            <span>尚未检测到 <span class="mono">${esc(ar.binary_path || "/usr/local/bin/aria2c")}</span>，请先前往软件商城安装 <strong>Aria2（静态版 1.37.0）</strong>。</span>
-            <button type="button" class="btn btn-sm btn-primary" id="ar-goto-store">前往软件商城安装</button>
-          </div>
-        ` : `
-          <div class="alert info" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-            <span>RPC 地址：<span class="mono">${esc(ar.rpc_uri || "http://127.0.0.1:6800/jsonrpc")}</span> ｜ 配置文件：<span class="mono">${esc(ar.config_path || "/etc/aria2/aria2.conf")}</span></span>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button type="button" class="btn btn-sm" id="ar-svc-start">启动</button>
-              <button type="button" class="btn btn-sm" id="ar-svc-restart">重启</button>
-              <button type="button" class="btn btn-sm" id="ar-svc-stop">停止</button>
-            </div>
-          </div>
-        `}
 
         <div class="alert ${diskLow ? "danger" : "ok"}" style="margin-bottom:14px">
           <strong>硬盘防爆预检：</strong>${esc(disk.message || "正在读取分区空间...")}
@@ -1188,7 +1155,7 @@ export function renderDrivePage(container, { navigate } = {}) {
           </div>
         </div>
 
-        <details class="drv-details" style="margin-top:8px">
+        <details class="adv-box is-compact" style="margin-top:8px">
           <summary>展开查看/微调低内存参数（默认已针对 1C1G 优化）</summary>
           <div class="grid-2" style="margin-top:10px">
             <div class="field">

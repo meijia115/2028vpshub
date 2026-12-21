@@ -239,6 +239,8 @@ func (s *Store) migrate(ctx context.Context) error {
 			schedule_days_json TEXT NOT NULL DEFAULT '[]',
 			interval_days INTEGER NOT NULL DEFAULT 0,
 			day_of_month INTEGER NOT NULL DEFAULT 1,
+			dwell_min_sec INTEGER NOT NULL DEFAULT 60,
+			dwell_max_sec INTEGER NOT NULL DEFAULT 600,
 			window_start TEXT NOT NULL DEFAULT '08:00',
 			window_end TEXT NOT NULL DEFAULT '22:00',
 			credentials_json TEXT NOT NULL DEFAULT '{}',
@@ -304,6 +306,8 @@ func (s *Store) migrate(ctx context.Context) error {
 	}{
 		{"keepalive_tasks", "interval_days", "INTEGER NOT NULL DEFAULT 0"},
 		{"keepalive_tasks", "day_of_month", "INTEGER NOT NULL DEFAULT 1"},
+		{"keepalive_tasks", "dwell_min_sec", "INTEGER NOT NULL DEFAULT 60"},
+		{"keepalive_tasks", "dwell_max_sec", "INTEGER NOT NULL DEFAULT 600"},
 		{"keepalive_runs", "final_url", "TEXT NOT NULL DEFAULT ''"},
 		{"keepalive_runs", "page_title", "TEXT NOT NULL DEFAULT ''"},
 		{"keepalive_runs", "has_screenshot", "INTEGER NOT NULL DEFAULT 0"},

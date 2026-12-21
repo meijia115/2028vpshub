@@ -49,7 +49,7 @@ export function renderDashboardPage(container, { navigate }) {
     </div>
 
     <div class="grid-2">
-      <div class="card" style="margin-bottom:0">
+      <div class="card">
         <div class="card-head">
           <div>
             <h2 class="card-title">一键开启 BBR 网络加速</h2>
@@ -61,7 +61,7 @@ export function renderDashboardPage(container, { navigate }) {
         <button type="button" class="btn btn-primary" id="btn-enable-bbr">一键开启 BBR</button>
       </div>
 
-      <div class="card" style="margin-bottom:0">
+      <div class="card">
         <div class="card-head">
           <div>
             <h2 class="card-title">一键设置 Swap 虚拟内存</h2>
@@ -85,7 +85,23 @@ export function renderDashboardPage(container, { navigate }) {
       </div>
     </div>
 
-    <div class="card" style="margin-top:16px;">
+    <div class="card" id="dash-traffic-card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">本月出站流量与防超额</h2>
+          <p class="card-sub">持续采集默认公网网卡出站（TX）字节并写入数据库，服务器重启后不丢当月计数。</p>
+        </div>
+        <div class="header-actions">
+          <span class="badge" id="dash-traffic-badge">读取中</span>
+          <button type="button" class="btn btn-sm" id="btn-dash-traffic-manage">管理策略</button>
+        </div>
+      </div>
+      <div id="dash-traffic-body">
+        <div class="td-muted">正在读取本周期出站流量...</div>
+      </div>
+    </div>
+
+    <div class="card">
       <div class="card-head">
         <div>
           <h2 class="card-title">底座核心服务状态</h2>
@@ -96,10 +112,6 @@ export function renderDashboardPage(container, { navigate }) {
       <div class="grid-3" id="dash-services" style="margin-bottom:0">
         <div class="service-card"><div class="td-muted">正在查询服务状态...</div></div>
       </div>
-    </div>
-
-    <div class="alert info">
-      本月出站流量统计与防超额进度条将在 <strong>M3（分流与防超额模块）</strong> 接入后显示真实数据；当前阶段不展示模拟数值。
     </div>
   `;
 
@@ -144,16 +156,16 @@ export function renderDashboardPage(container, { navigate }) {
               <div class="step-desc">直接在下方点一下，防止低配小机内存爆掉死机，并提升网络速度。</div>
             </div>
             <div class="step-item">
-              <div class="step-title"><span class="step-num">2</span>按需确认安全与防火墙</div>
-              <div class="step-desc">先到「防火墙管理」核对放行端口，并在「面板管理与安全」绑好 2FA。</div>
+              <div class="step-title"><span class="step-num">2</span>确认防火墙与 2FA 安全</div>
+              <div class="step-desc">先到「系统与安全」核对放行端口、配置 SMTP 通知并绑定 2FA 二次验证。</div>
             </div>
             <div class="step-item">
-              <div class="step-title"><span class="step-num">3</span>后续建站与签证书（M2）</div>
-              <div class="step-desc">后续阶段开放软件商城后，再按需装 acme.sh / PHP 8.3 并配置代理自偷。</div>
+              <div class="step-title"><span class="step-num">3</span>建站、签证书与代理</div>
+              <div class="step-desc">在「网站与证书」配置 DNS、签发 SSL 证书并建站，再前往「代理与分流」开启自偷。</div>
             </div>
             <div class="step-item">
-              <div class="step-title"><span class="step-num">4</span>按需扩展网盘与备份（M4/M5）</div>
-              <div class="step-desc">等对应阶段开放后再装 Teldrive、OpenList、自动保活与定时加密备份。</div>
+              <div class="step-title"><span class="step-num">4</span>按需扩展网盘与备份</div>
+              <div class="step-desc">在软件商城按需安装组件，启用网盘下载、网站自动保活与定时加密备份。</div>
             </div>
           </div>
         </div>
@@ -329,6 +341,69 @@ export function renderDashboardPage(container, { navigate }) {
     }
   }
 
+  function renderTraffic(tr) {
+    const badge = container.querySelector("#dash-traffic-badge");
+    const body = container.querySelector("#dash-traffic-body");
+    if (!badge || !body) return;
+
+    const cfg = tr.config || {};
+    const usedGiB = Number(tr.used_gib || 0);
+    const limitGiB = Number(cfg.limit_gib || 180);
+    const rawPct = Number(tr.percent || 0);
+    const pct = Math.min(100, Math.max(0, rawPct));
+    const level = tr.guard_active || rawPct >= 90 ? "danger" : rawPct >= 80 ? "warn" : "ok";
+
+    badge.className = `badge ${level}`;
+    badge.innerHTML = tr.guard_active
+      ? `<span class="dot"></span>已触发出站阻断`
+      : `<span class="dot"></span>已用 ${rawPct.toFixed(1)}%`;
+
+    body.innerHTML = `
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px;">
+        <div style="font-size:20px;font-weight:700;" class="mono">
+          ${usedGiB.toFixed(2)} GiB <span class="td-muted" style="font-size:13.5px;font-weight:500;">/ ${limitGiB.toFixed(0)} GiB</span>
+        </div>
+        <div class="td-muted" style="font-size:12.5px;">
+          周期：${esc(tr.cycle_start || "-")} 至 ${esc(tr.cycle_end || "-")}（剩 ${esc(String(tr.days_remaining ?? "-"))} 天）
+          · 网卡：<code class="mono">${esc(tr.active_interface || "未探测")}</code>
+        </div>
+      </div>
+      <div class="progress ${level}" style="height:10px;margin-bottom:8px;">
+        <i style="width:${pct.toFixed(1)}%"></i>
+      </div>
+      <div class="td-muted" style="font-size:12px;">
+        累计字节：${esc(formatBytes(tr.accumulated_tx_bytes || 0))}
+        ${tr.last_sampled_at ? ` · 上次采样：${esc(tr.last_sampled_at.replace("T", " ").slice(0, 19))}` : " · 等待首次采样"}
+        ${tr.guard_active ? ` · <strong style="color:var(--danger)">防超额出站阻断已生效，请前往「代理与分流 → 防超额保护」处理。</strong>` : ""}
+      </div>
+    `;
+  }
+
+  async function loadTraffic() {
+    const badge = container.querySelector("#dash-traffic-badge");
+    const body = container.querySelector("#dash-traffic-body");
+    try {
+      const res = await apiGet("/api/routing/traffic");
+      if (stopped) return;
+      if (res?.data) {
+        renderTraffic(res.data);
+      } else if (badge && body) {
+        badge.className = "badge";
+        badge.textContent = "暂无数据";
+        body.innerHTML = `<div class="td-muted">尚未生成本周期流量统计记录，可前往「代理与分流 → 防超额保护」手动采样或调整上限。</div>`;
+      }
+    } catch {
+      if (stopped) return;
+      if (badge) {
+        badge.className = "badge";
+        badge.textContent = "暂不可用";
+      }
+      if (body) {
+        body.innerHTML = `<div class="td-muted">当前暂无法读取本月出站流量数据（不影响仪表盘其他功能），可点击右上角「管理策略」查看详情。</div>`;
+      }
+    }
+  }
+
   async function toggleOnboarding(open) {
     try {
       await apiPut("/api/dashboard/onboarding", { open });
@@ -361,8 +436,10 @@ export function renderDashboardPage(container, { navigate }) {
   container.querySelector("#btn-dash-refresh")?.addEventListener("click", () => {
     loadSnapshot();
     loadServices();
+    loadTraffic();
   });
   container.querySelector("#btn-services-refresh")?.addEventListener("click", () => loadServices());
+  container.querySelector("#btn-dash-traffic-manage")?.addEventListener("click", () => navigate("proxy/traffic"));
 
   container.querySelector("#btn-enable-bbr")?.addEventListener("click", async () => {
     const btn = container.querySelector("#btn-enable-bbr");
@@ -392,6 +469,7 @@ export function renderDashboardPage(container, { navigate }) {
 
   loadSnapshot();
   loadServices();
+  loadTraffic();
   timer = window.setInterval(() => {
     if (!stopped && !document.hidden) loadSnapshot();
   }, REFRESH_MS);

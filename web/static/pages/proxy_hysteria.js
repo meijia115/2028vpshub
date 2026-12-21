@@ -46,22 +46,48 @@ function formatHeaders(mapObj) {
     .join("\n");
 }
 
-export function mountHysteriaSection(container, { navigate } = {}) {
+export function mountHysteriaSection(container, { navigate, onRegisterActions } = {}) {
   let disposed = false;
   let snap = null;
 
-  container.innerHTML = `<div class="card px-section"><span class="td-muted">正在加载 Hysteria 2 状态与可用证书...</span></div>`;
+  container.innerHTML = `<div class="card"><span class="td-muted">正在加载 Hysteria 2 状态与可用证书...</span></div>`;
+
+  function registerActions() {
+    if (typeof onRegisterActions !== "function") return;
+    const acts = [{ label: "↻ 刷新状态", onClick: () => load(true) }];
+    if (snap && snap.installed) {
+      acts.push({ label: "🎲 随机生成密码", onClick: () => generatePassword() });
+    }
+    onRegisterActions(acts);
+  }
+
+  registerActions();
+
+  async function generatePassword() {
+    try {
+      const res = await apiPost("/api/proxy/hysteria/generate", {});
+      const d = res.data || {};
+      const a = container.querySelector("#hy-auth-pw");
+      const o = container.querySelector("#hy-obfs-pw");
+      if (a && d.auth_password) a.value = d.auth_password;
+      if (o && d.obfs_password) o.value = d.obfs_password;
+      toast("已生成新的强随机密码与混淆密码（点击保存后生效）", "ok", 2800);
+    } catch (err) {
+      toast(`生成密码失败：${err.message}`, "danger");
+    }
+  }
 
   async function load(showToast = false) {
     try {
       const res = await apiGet("/api/proxy/hysteria");
       if (disposed) return;
       snap = res.data || {};
+      registerActions();
       render();
       if (showToast) toast("已刷新 Hysteria 2 状态", "ok", 2000);
     } catch (err) {
       if (disposed) return;
-      container.innerHTML = `<div class="card px-section"><div class="alert danger">加载 Hysteria 2 状态失败：${esc(err.message)}</div></div>`;
+      container.innerHTML = `<div class="card"><div class="alert danger">加载 Hysteria 2 状态失败：${esc(err.message)}</div></div>`;
     }
   }
 
@@ -70,14 +96,14 @@ export function mountHysteriaSection(container, { navigate } = {}) {
 
     if (!snap.installed) {
       container.innerHTML = `
-        <div class="card px-section">
-          <div class="card-head" style="margin-bottom:10px">
+        <div class="card">
+          <div class="card-head" style="margin-bottom:0">
             <div>
-              <h2 style="display:flex;align-items:center;gap:8px">
-                Hysteria 2（app/v2.14.1 · 高速 UDP / 端口跳跃抗审查）
+              <h2 class="card-title">
+                Hysteria 2（高速 UDP / 端口跳跃抗审查）
                 <span class="badge warn">未安装</span>
               </h2>
-              <p class="card-sub" style="margin-bottom:0">未检测到 <span class="mono">${esc(snap.binary_path || "/usr/local/bin/hysteria")}</span>。请先前往软件商城按需安装 Hysteria 2 后，再回来一键配置证书、混淆与端口跳跃。</p>
+              <p class="card-sub">未检测到 <span class="mono">${esc(snap.binary_path || "/usr/local/bin/hysteria")}</span>。请先前往软件商城按需安装 Hysteria 2 后，再回来一键配置证书、混淆与端口跳跃。</p>
             </div>
             <button type="button" class="btn btn-primary btn-sm" id="hy-goto-store">前往软件商城安装</button>
           </div>
@@ -123,20 +149,18 @@ export function mountHysteriaSection(container, { navigate } = {}) {
     if (certs.length === 0) {
       banners.push(`
         <div class="alert warn m2-banner">
-          <div>尚未在「SSL 证书」签发真实域名证书。Hysteria 2 强抗审查模式必须复用真实域名证书（sniGuard: strict）。</div>
-          <button type="button" class="btn btn-sm" id="hy-goto-certs">前往 SSL 证书</button>
+          <div>尚未在「网站与证书 → 证书管理」签发真实域名证书。Hysteria 2 强抗审查模式必须复用真实域名证书（sniGuard: strict）。</div>
+          <button type="button" class="btn btn-sm" id="hy-goto-certs">前往证书管理</button>
         </div>
       `);
     }
 
     const statusBadge = snap.service_active
-      ? `<span class="badge ok">运行中</span>`
-      : `<span class="badge warn">${esc(snap.service_status || "未启动")}</span>`;
+      ? `<span class="badge ok"><i class="dot"></i>运行中</span>`
+      : `<span class="badge warn"><i class="dot"></i>${esc(snap.service_status || "未启动")}</span>`;
 
-    const shareHTML = snap.configured && links.length ? `
-      <div style="margin-bottom:16px">
-        <div style="font-size:13px;font-weight:600;margin-bottom:8px">客户端分享链接与离线二维码</div>
-        <div class="px-links-grid">
+    const shareHTML = snap.configured && links.length
+      ? `<div class="px-links-grid">
           ${links.map((item, idx) => `
             <div class="px-link-card">
               <div class="px-link-meta">
@@ -151,112 +175,152 @@ export function mountHysteriaSection(container, { navigate } = {}) {
               </div>
             </div>
           `).join("")}
-        </div>
-      </div>
-    ` : "";
+        </div>`
+      : `<div class="empty-box">保存配置后，此处将自动生成客户端分享链接与纯 Go 离线二维码。</div>`;
 
     container.innerHTML = `
-      <div class="card px-section">
-        <div class="card-head">
-          <div>
-            <h2 style="display:flex;align-items:center;gap:8px">
-              Hysteria 2（高速 UDP / 端口跳跃抗审查）
-              ${statusBadge}
-              <span class="badge accent">${esc(snap.hysteria_version || "已安装")}</span>
-            </h2>
-            <p class="card-sub">运行用户：<span class="mono">${esc(snap.service_user || "root")}</span> · 配置文件：<span class="mono">${esc(snap.config_path)}</span> · 禁用联网查更新：${snap.update_check_disabled ? "已启用" : "未检测到"}</p>
+      ${banners.join("")}
+
+      <div class="grid-2-1">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">小白精简配置（默认 4 项）</h2>
+              <p class="card-sub">默认开启 <span class="mono">ignoreClientBandwidth: true</span> + <span class="mono">congestion: bbr (standard)</span> 与 HTTP/3 严格证书校验。</p>
+            </div>
+            <button type="button" class="btn btn-sm" id="hy-gen-pw-inline">🎲 生成密码</button>
           </div>
-          <div class="header-actions">
-            <button type="button" class="btn btn-sm" id="hy-refresh">↻ 刷新</button>
-            <button type="button" class="btn btn-sm" id="hy-gen-pw">🎲 随机生成密码</button>
-          </div>
+
+          <form id="hy-simple-form">
+            <div class="form-2">
+              <div class="field">
+                <label for="hy-listen">监听端口（listen）</label>
+                <input id="hy-listen" class="input mono" value="${esc(activeListen)}" placeholder=":443" />
+                <span class="field-hint">默认 UDP 443，与 Xray TCP 443 互不冲突。</span>
+              </div>
+
+              <div class="field">
+                <label for="hy-cert-domain">复用证书（sniGuard: strict）</label>
+                <select id="hy-cert-domain" class="input">
+                  <option value="">— 请选择已签发域名证书 —</option>
+                  ${certs.map((c) => `
+                    <option value="${esc(c.domain)}" data-cert="${esc(c.cert_path)}" data-key="${esc(c.key_path)}" ${c.domain === activeCertDomain ? "selected" : ""}>
+                      ${esc(c.domain)}${c.exists ? "" : "（文件缺失）"}
+                    </option>`).join("")}
+                </select>
+                <span class="field-hint">来自 acme.sh 独立证书目录。</span>
+              </div>
+
+              <div class="field">
+                <label for="hy-auth-pw">连接密码（auth.password）</label>
+                <input id="hy-auth-pw" class="input mono" value="${esc(activeAuth.type === "password" ? (activeAuth.password || "") : "")}" placeholder="留空保存时自动生成强密码" />
+              </div>
+
+              <div class="field">
+                <label for="hy-remark">节点备注</label>
+                <input id="hy-remark" class="input" value="${esc(meta.remark || "VPSHub-Hy2")}" placeholder="VPSHub-Hy2" />
+              </div>
+            </div>
+
+            <div class="btn-row" style="margin-top:6px">
+              <button type="submit" class="btn btn-primary" id="hy-simple-save">一键保存并应用（小白强抗审查模式）</button>
+            </div>
+          </form>
         </div>
 
-        ${banners.join("")}
-        ${shareHTML}
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">运行状态与分享链接</h2>
+              <p class="card-sub">离线二维码不请求任何第三方接口。</p>
+            </div>
+            ${statusBadge}
+          </div>
+          <div class="status-list" style="margin-bottom:12px">
+            <div class="status-kv">
+              <span class="k">程序版本</span>
+              <span class="v">${esc(snap.hysteria_version || "已安装")}</span>
+            </div>
+            <div class="status-kv">
+              <span class="k">运行用户</span>
+              <span class="v">${esc(snap.service_user || "root")}</span>
+            </div>
+            <div class="status-kv">
+              <span class="k">禁用查更新</span>
+              <span class="v">${snap.update_check_disabled ? `<span class="badge ok">已启用</span>` : `<span class="badge warn">未检测到</span>`}</span>
+            </div>
+            <div class="status-kv">
+              <span class="k">配置文件</span>
+              <span class="v" style="font-size:11.5px">${esc(snap.config_path)}</span>
+            </div>
+          </div>
+          ${shareHTML}
+        </div>
+      </div>
 
-        <form id="hy-simple-form" class="form-grid" style="margin-top:10px">
-          <div class="field">
-            <label>监听端口（listen）</label>
-            <input id="hy-listen" class="input mono" value="${esc(activeListen)}" placeholder=":443" />
-            <span class="field-hint">默认 UDP 443，与 Xray TCP 443 协议不同、互不冲突。</span>
+      <details class="adv-box" ${activeObfs.type || activeHopOn ? "open" : ""}>
+        <summary>
+          <span class="adv-summary-label">伪装网站、公网连接地址、Salamander 混淆与端口跳跃（进阶可选）</span>
+          <span class="badge">${activeHopOn ? "已开跳跃" : activeObfs.type ? "已开混淆" : "默认"}</span>
+        </summary>
+        <div class="adv-box-body">
+          <div class="form-2">
+            <div class="field">
+              <label for="hy-server-addr">公网连接地址 / 域名（用于生成分享链接）</label>
+              <input id="hy-server-addr" class="input mono" value="${esc(meta.server_address || activeCertDomain)}" placeholder="例如 hy2.example.com" />
+            </div>
+
+            <div class="field">
+              <label for="hy-masq-url">伪装网站（masquerade.type: proxy）</label>
+              <input id="hy-masq-url" class="input mono" value="${esc(activeMasq.proxy?.url || "https://news.ycombinator.com/")}" placeholder="https://news.ycombinator.com/" />
+              <span class="field-hint">默认开启 rewriteHost: true，主动探测流量会透明反代合法网站。</span>
+            </div>
           </div>
 
-          <div class="field">
-            <label>复用 acme.sh 真实域名证书（sniGuard: strict）</label>
-            <select id="hy-cert-domain" class="input">
-              <option value="">— 请选择已签发域名证书 —</option>
-              ${certs.map((c) => `
-                <option value="${esc(c.domain)}" data-cert="${esc(c.cert_path)}" data-key="${esc(c.key_path)}" ${c.domain === activeCertDomain ? "selected" : ""}>
-                  ${esc(c.domain)}${c.exists ? "" : "（文件缺失）"}
-                </option>`).join("")}
-            </select>
-          </div>
-
-          <div class="field">
-            <label>公网连接地址 / 域名（用于生成分享链接）</label>
-            <input id="hy-server-addr" class="input mono" value="${esc(meta.server_address || activeCertDomain)}" placeholder="例如 hy2.example.com" />
-          </div>
-
-          <div class="field">
-            <label>节点备注</label>
-            <input id="hy-remark" class="input" value="${esc(meta.remark || "VPSHub-Hy2")}" placeholder="VPSHub-Hy2" />
-          </div>
-
-          <div class="field">
-            <label>连接密码（auth.password）</label>
-            <input id="hy-auth-pw" class="input mono" value="${esc(activeAuth.type === "password" ? (activeAuth.password || "") : "")}" placeholder="留空保存时自动生成强密码" />
-          </div>
-
-          <div class="field">
-            <label>伪装网站（masquerade.type: proxy）</label>
-            <input id="hy-masq-url" class="input mono" value="${esc(activeMasq.proxy?.url || "https://news.ycombinator.com/")}" placeholder="https://news.ycombinator.com/" />
-            <span class="field-hint">默认开启 rewriteHost: true，主动探测流量会透明反代合法网站。</span>
-          </div>
-
-          <div class="field field-full">
+          <div class="field" style="margin-top:4px">
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
-              <input type="checkbox" id="hy-obfs-enabled" ${activeObfs.type ? "checked" : ""} />
+              <input type="checkbox" id="hy-obfs-enabled" style="width:auto" ${activeObfs.type ? "checked" : ""} />
               <span>开启 Salamander 混淆（默认关闭）</span>
             </label>
-            <div class="field-hint" style="margin-top:4px">默认关闭以保持完整 HTTP/3 伪装抗主动探测；仅当本地网络专门拦截 QUIC/HTTP3 时再开启混淆（开启后 HTTP/3 伪装会失效）。</div>
+            <div class="field-hint">默认关闭以保持完整 HTTP/3 伪装抗主动探测；仅当本地网络专门拦截 QUIC/HTTP3 时再开启混淆（开启后 HTTP/3 伪装会失效）。</div>
             <input id="hy-obfs-pw" class="input mono" style="margin-top:6px" value="${esc(activeObfsPW)}" placeholder="混淆密码（开启混淆时填写或留空自动生成）" />
           </div>
 
-          <div class="field field-full" style="padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--bg)">
+          <div style="padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset);margin-top:10px">
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600">
-              <input type="checkbox" id="hy-hop-enabled" ${activeHopOn ? "checked" : ""} />
+              <input type="checkbox" id="hy-hop-enabled" style="width:auto" ${activeHopOn ? "checked" : ""} />
               <span>一键开启端口跳跃（Port Hopping，缓解运营商 UDP 限速）</span>
             </label>
-            <div class="form-grid" style="margin-top:10px">
-              <div class="field">
-                <label>起始端口</label>
+            <div class="form-row-3" style="margin-top:10px">
+              <div class="field" style="margin-bottom:0">
+                <label for="hy-hop-start">起始端口</label>
                 <input id="hy-hop-start" type="number" min="1" max="65535" class="input mono" value="${esc(String(hopStart))}" />
               </div>
-              <div class="field">
-                <label>结束端口</label>
+              <div class="field" style="margin-bottom:0">
+                <label for="hy-hop-end">结束端口</label>
                 <input id="hy-hop-end" type="number" min="1" max="65535" class="input mono" value="${esc(String(hopEnd))}" />
               </div>
-              <div class="field">
-                <label>公网网卡（自动探测）</label>
+              <div class="field" style="margin-bottom:0">
+                <label for="hy-hop-iface">公网网卡（自动探测）</label>
                 <input id="hy-hop-iface" class="input mono" value="${esc(hopIface)}" placeholder="自动探测（如 eth0 / ens3）" />
               </div>
             </div>
-            <p class="field-hint" style="margin-top:6px">开启后自动写入独立表 <span class="mono">table inet hysteria_porthopping</span> 并持久化到 <span class="mono">/etc/nftables.conf</span>（重启不丢失），同时联动防火墙放行主 UDP 端口与跳跃端口段。</p>
-            <p class="field-hint" style="margin-top:4px;color:var(--warn, #d29922)">重要提醒：甲骨文云（OCI）/ AWS / GCP 等云主机还需同时在<strong>云控制台安全组 / 安全列表</strong>中放行入站 <strong>UDP 443</strong> 及上述跳跃端口段，否则客户端 UDP 包会被云防火墙拦截。</p>
+            <p class="field-hint" style="margin:8px 0 0">开启后自动写入独立表 <span class="mono">table inet hysteria_porthopping</span> 并持久化到 <span class="mono">/etc/nftables.conf</span>（重启不丢失），同时联动防火墙放行主 UDP 端口与跳跃端口段。</p>
+            <p class="field-hint" style="margin:4px 0 0;color:var(--warn, #d29922)">重要提醒：甲骨文云（OCI）/ AWS / GCP 等云主机还需同时在<strong>云控制台安全组 / 安全列表</strong>中放行入站 <strong>UDP 443</strong> 及上述跳跃端口段，否则客户端 UDP 包会被云防火墙拦截。</p>
           </div>
+          <div class="field-hint" style="margin-top:8px">提示：修改以上选项后，请点击上方「一键保存并应用」或下方「保存专业化配置」使其生效。</div>
+        </div>
+      </details>
 
-          <div class="field field-full" style="display:flex;gap:10px;align-items:center">
-            <button type="submit" class="btn btn-primary" id="hy-simple-save">一键保存并应用（小白强抗审查模式）</button>
-            <span class="td-muted" style="font-size:12px">默认开启 ignoreClientBandwidth: true + congestion: bbr (standard)</span>
-          </div>
-        </form>
-
-        <details style="margin-top:18px;border-top:1px solid var(--border);padding-top:14px">
-          <summary style="cursor:pointer;font-weight:600;color:var(--accent)">专业化配置模式（多用户 / Brutal 带宽 / QUIC / Gecko / ECH / mimic / ACL / 原始 YAML）</summary>
-          <form id="hy-adv-form" class="form-grid" style="margin-top:12px">
+      <details class="adv-box">
+        <summary>
+          <span class="adv-summary-label">专业化配置模式（多用户 / Brutal 带宽 / QUIC / Gecko / ECH / mimic / ACL）</span>
+          <span class="badge">进阶</span>
+        </summary>
+        <div class="adv-box-body">
+          <form id="hy-adv-form" class="form-grid">
             <div class="field">
-              <label>认证方式（auth.type）</label>
+              <label for="hy-adv-auth-type">认证方式（auth.type）</label>
               <select id="hy-adv-auth-type" class="input">
                 <option value="password" ${(activeAuth.type || "password") === "password" ? "selected" : ""}>password（单密码）</option>
                 <option value="userpass" ${activeAuth.type === "userpass" ? "selected" : ""}>userpass（多用户）</option>
@@ -264,16 +328,16 @@ export function mountHysteriaSection(container, { navigate } = {}) {
               </select>
             </div>
             <div class="field">
-              <label>HTTP 鉴权地址（auth.http.url，仅 http 模式）</label>
+              <label for="hy-adv-auth-url">HTTP 鉴权地址（auth.http.url，仅 http 模式）</label>
               <input id="hy-adv-auth-url" class="input mono" value="${esc(activeAuth.http?.url || "")}" placeholder="https://auth.example.com/check" />
             </div>
             <div class="field field-full">
-              <label>多用户列表（userpass，每行 格式：用户名:密码）</label>
+              <label for="hy-adv-userpass">多用户列表（userpass，每行 格式：用户名:密码）</label>
               <textarea id="hy-adv-userpass" class="input mono" rows="3" placeholder="alice:StrongPass1&#10;bob:StrongPass2">${esc(formatUserPass(activeAuth.userpass))}</textarea>
             </div>
 
             <div class="field">
-              <label>伪装类型（masquerade.type）</label>
+              <label for="hy-adv-masq-type">伪装类型（masquerade.type）</label>
               <select id="hy-adv-masq-type" class="input">
                 <option value="proxy" ${(activeMasq.type || "proxy") === "proxy" ? "selected" : ""}>proxy（反代合法站点）</option>
                 <option value="file" ${activeMasq.type === "file" ? "selected" : ""}>file（本地静态目录）</option>
@@ -294,14 +358,14 @@ export function mountHysteriaSection(container, { navigate } = {}) {
             </div>
 
             <div class="field">
-              <label>拥塞算法（congestion.type）</label>
+              <label for="hy-adv-cong">拥塞算法（congestion.type）</label>
               <select id="hy-adv-cong" class="input">
                 <option value="bbr" ${(activeCong.type || "bbr") === "bbr" ? "selected" : ""}>bbr（推荐）</option>
                 <option value="reno" ${activeCong.type === "reno" ? "selected" : ""}>reno</option>
               </select>
             </div>
             <div class="field">
-              <label>BBR 档位（bbrProfile）</label>
+              <label for="hy-adv-bbr-profile">BBR 档位（bbrProfile）</label>
               <select id="hy-adv-bbr-profile" class="input">
                 <option value="standard" ${(activeCong.bbrProfile || "standard") === "standard" ? "selected" : ""}>standard</option>
                 <option value="conservative" ${activeCong.bbrProfile === "conservative" ? "selected" : ""}>conservative</option>
@@ -310,22 +374,22 @@ export function mountHysteriaSection(container, { navigate } = {}) {
             </div>
 
             <div class="field">
-              <label>Brutal 上行带宽（bandwidth.up）</label>
+              <label for="hy-adv-bw-up">Brutal 上行带宽（bandwidth.up）</label>
               <input id="hy-adv-bw-up" class="input mono" value="${esc(activeBW.up || "")}" placeholder="如 100 mbps（留空不启用）" />
             </div>
             <div class="field">
-              <label>Brutal 下行带宽（bandwidth.down）</label>
+              <label for="hy-adv-bw-down">Brutal 下行带宽（bandwidth.down）</label>
               <input id="hy-adv-bw-down" class="input mono" value="${esc(activeBW.down || "")}" placeholder="如 100 mbps（留空不启用）" />
             </div>
             <div class="field field-full">
               <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
-                <input type="checkbox" id="hy-adv-ignore-bw" ${cfg.ignoreClientBandwidth !== false ? "checked" : ""} />
+                <input type="checkbox" id="hy-adv-ignore-bw" style="width:auto" ${cfg.ignoreClientBandwidth !== false ? "checked" : ""} />
                 <span>忽略客户端声明带宽（ignoreClientBandwidth: true）</span>
               </label>
             </div>
 
             <div class="field">
-              <label>混淆模式（obfs.type）</label>
+              <label for="hy-adv-obfs-type">混淆模式（obfs.type）</label>
               <select id="hy-adv-obfs-type" class="input">
                 <option value="none" ${!activeObfs.type ? "selected" : ""}>关闭</option>
                 <option value="salamander" ${activeObfsType === "salamander" && activeObfs.type ? "selected" : ""}>salamander（稳定推荐）</option>
@@ -333,7 +397,7 @@ export function mountHysteriaSection(container, { navigate } = {}) {
               </select>
             </div>
             <div class="field">
-              <label>ECH 私钥路径（ech.keyPath，可选）</label>
+              <label for="hy-adv-ech">ECH 私钥路径（ech.keyPath，可选）</label>
               <input id="hy-adv-ech" class="input mono" value="${esc(cfg.ech?.keyPath || "")}" placeholder="/etc/ssl/vpshub/ech.key" />
             </div>
 
@@ -359,15 +423,15 @@ export function mountHysteriaSection(container, { navigate } = {}) {
               </div>
             </div>
 
-            <div class="field field-full" style="padding:10px;border:1px solid var(--border);border-radius:8px">
+            <div class="field field-full" style="padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset)">
               <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--warn)">
-                <input type="checkbox" id="hy-adv-mimic" ${activeMimic ? "checked" : ""} />
+                <input type="checkbox" id="hy-adv-mimic" style="width:auto" ${activeMimic ? "checked" : ""} />
                 <span>启用 mimic（Fake TCP 伪装）— 注意：与端口跳跃严格互斥，勾选将自动关闭端口跳跃！</span>
               </label>
             </div>
 
             <div class="field field-full">
-              <label>ACL 内联规则（official 字段 acl.inline，每行一条）</label>
+              <label for="hy-adv-acl">ACL 内联规则（官方字段 acl.inline，每行一条）</label>
               <textarea id="hy-adv-acl" class="input mono" rows="3" placeholder="reject(geoip:cn)&#10;direct(all)">${esc(activeACLInline)}</textarea>
             </div>
 
@@ -375,17 +439,22 @@ export function mountHysteriaSection(container, { navigate } = {}) {
               <button type="submit" class="btn btn-primary" id="hy-adv-save">保存专业化配置并应用</button>
             </div>
           </form>
+        </div>
+      </details>
 
-          <div style="margin-top:16px;border-top:1px solid var(--border);padding-top:14px">
-            <div style="font-weight:600;margin-bottom:6px">原始 YAML 高级编辑器（保存前严格校验字段与互斥规则）</div>
-            <textarea id="hy-raw-yaml" class="input mono" rows="12" placeholder="listen: :443&#10;...">${esc(snap.raw_yaml || "")}</textarea>
-            <div style="display:flex;gap:10px;margin-top:8px">
-              <button type="button" class="btn btn-sm" id="hy-raw-validate">仅校验 YAML</button>
-              <button type="button" class="btn btn-sm btn-primary" id="hy-raw-save">校验并保存 YAML</button>
-            </div>
+      <details class="adv-box">
+        <summary>
+          <span class="adv-summary-label">原始 YAML 高级编辑器（保存前严格校验字段与互斥规则）</span>
+          <span class="badge">高级</span>
+        </summary>
+        <div class="adv-box-body">
+          <textarea id="hy-raw-yaml" class="input mono px-raw-editor" rows="12" placeholder="listen: :443&#10;...">${esc(snap.raw_yaml || "")}</textarea>
+          <div class="btn-row" style="margin-top:10px">
+            <button type="button" class="btn btn-sm" id="hy-raw-validate">仅校验 YAML</button>
+            <button type="button" class="btn btn-sm btn-primary" id="hy-raw-save">校验并保存 YAML</button>
           </div>
-        </details>
-      </div>
+        </div>
+      </details>
     `;
 
     bindEvents();
@@ -411,26 +480,11 @@ export function mountHysteriaSection(container, { navigate } = {}) {
   }
 
   function bindEvents() {
-    container.querySelector("#hy-refresh")?.addEventListener("click", () => load(true));
+    container.querySelector("#hy-gen-pw-inline")?.addEventListener("click", generatePassword);
     container.querySelector("#hy-goto-certs")?.addEventListener("click", () => {
-      if (typeof navigate === "function") navigate("certs");
+      if (typeof navigate === "function") navigate("sites/certs");
     });
 
-    container.querySelector("#hy-gen-pw")?.addEventListener("click", async () => {
-      try {
-        const res = await apiPost("/api/proxy/hysteria/generate", {});
-        const d = res.data || {};
-        const a = container.querySelector("#hy-auth-pw");
-        const o = container.querySelector("#hy-obfs-pw");
-        if (a && d.auth_password) a.value = d.auth_password;
-        if (o && d.obfs_password) o.value = d.obfs_password;
-        toast("已生成新的强随机密码与混淆密码（点击保存后生效）", "ok", 2800);
-      } catch (err) {
-        toast(`生成密码失败：${err.message}`, "danger");
-      }
-    });
-
-    // 复制分享链接
     container.querySelectorAll("[data-hy-copy]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idx = Number(btn.dataset.hyCopy);
