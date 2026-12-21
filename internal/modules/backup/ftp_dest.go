@@ -107,21 +107,29 @@ func (d *FTPDest) UploadBackup(ctx context.Context, cfg FTPConfig, localPath, sh
 	if err := c.Rename(tmpRemote, remoteFile); err != nil {
 		// 少数精简 FTP 可能不支持同目录原子重命名，尝试直接覆盖回退
 		if _, serr := f.Seek(0, 0); serr != nil {
+			_ = c.Delete(tmpRemote)
 			return "", 0, err
 		}
 		if err2 := c.Store(ctx, remoteFile, f); err2 != nil {
-			return "", 0, err
+			_ = c.Delete(tmpRemote)
+			return "", 0, err2
 		}
 		_ = c.Delete(tmpRemote)
 	}
 
-	// 增量追加远端 BACKUP_LOG.md
+	// 增量追加远端 BACKUP_LOG.md（仅在确认 550 不存在时视为首次创建，避免网络错误清空历史日志）
 	logName := strings.Trim(strings.TrimSpace(cfg.LogPath), "/")
 	if logName == "" {
 		logName = DefaultLogFile
 	}
 	logPath := path.Join(remoteDir, logName)
-	existingBytes, _ := c.RetrieveBytes(ctx, logPath, 4<<20)
+	existingBytes, rerr := c.RetrieveBytes(ctx, logPath, 4<<20)
+	if rerr != nil {
+		if !isFTPNotFoundErr(rerr) {
+			return remoteFile, 0, fmt.Errorf("加密包已上传，但读取远端 %s 失败（已中止覆写以保护历史日志）: %w", logName, rerr)
+		}
+		existingBytes = nil
+	}
 	now := time.Now().UTC()
 	row := formatBackupLogRow(now, fileName, modules, sizeBytes, shaHex, "成功")
 	updated := appendLogRowText(string(existingBytes), row)

@@ -22,6 +22,47 @@ var (
 	epsvRe = regexp.MustCompile(`\(\|\|\|(\d+)\|\)`)
 )
 
+type ftpReplyError struct {
+	Op   string
+	Code int
+	Msg  string
+}
+
+func (e *ftpReplyError) Error() string {
+	return fmt.Sprintf("%s (%d %s)", e.Op, e.Code, e.Msg)
+}
+
+func isFTPNotFoundErr(err error) bool {
+	var re *ftpReplyError
+	return errors.As(err, &re) && re.Code == 550
+}
+
+type deadlineConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (d *deadlineConn) Read(p []byte) (int, error) {
+	if d.idle > 0 {
+		_ = d.Conn.SetReadDeadline(time.Now().Add(d.idle))
+	}
+	return d.Conn.Read(p)
+}
+
+func (d *deadlineConn) Write(p []byte) (int, error) {
+	if d.idle > 0 {
+		_ = d.Conn.SetWriteDeadline(time.Now().Add(d.idle))
+	}
+	return d.Conn.Write(p)
+}
+
+func (c *ftpClient) dataIdleTimeout() time.Duration {
+	if c.timeout > 60*time.Second {
+		return c.timeout
+	}
+	return 2 * time.Minute
+}
+
 // FTPEntry 描述远端目录中的一个条目。
 type FTPEntry struct {
 	Name  string `json:"name"`
@@ -222,22 +263,41 @@ func (c *ftpClient) openDataConn(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("建立 FTP 数据连接 %s 失败: %w", addr, err)
 	}
-	_ = dconn.SetDeadline(time.Now().Add(5 * time.Minute))
+	_ = dconn.SetDeadline(time.Now().Add(c.dataIdleTimeout()))
 	// 注意：按 RFC 4217 规范，此处先仅建立 TCP 数据连接，待发送 MLSD/LIST/STOR/RETR 并收到 150/125 响应后再执行 TLS 握手。
 	return dconn, nil
 }
 
+func (c *ftpClient) drainControlAfterDataFail() string {
+	if c.conn == nil || c.tp == nil {
+		return ""
+	}
+	_ = c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	code, msg, err := c.tp.ReadResponse(-1)
+	_ = c.conn.SetDeadline(time.Now().Add(c.timeout))
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("服务端回复 %d %s", code, msg)
+}
+
 func (c *ftpClient) wrapDataTLS(ctx context.Context, raw net.Conn) (net.Conn, error) {
+	idle := c.dataIdleTimeout()
 	if !c.useTLS {
-		return raw, nil
+		return &deadlineConn{Conn: raw, idle: idle}, nil
 	}
 	// 必须复用同一个 c.tlsCfg（含相同 ServerName 与 ClientSessionCache），防止 Alwaysdata Pure-FTPd 报 522
+	_ = raw.SetDeadline(time.Now().Add(c.timeout))
 	tlsConn := tls.Client(raw, c.tlsCfg)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = raw.Close()
+		extra := c.drainControlAfterDataFail()
+		if extra != "" {
+			return nil, fmt.Errorf("FTPS 数据连接 TLS 握手失败（%s）: %w", extra, err)
+		}
 		return nil, fmt.Errorf("FTPS 数据连接 TLS 握手失败（会话复用异常）: %w", err)
 	}
-	return tlsConn, nil
+	return &deadlineConn{Conn: tlsConn, idle: idle}, nil
 }
 
 func (c *ftpClient) readTransferReply() error {
@@ -459,9 +519,13 @@ func (c *ftpClient) Retrieve(ctx context.Context, remotePath string, w io.Writer
 		return err
 	}
 	code, msg, err := c.cmdAny("RETR %s", remotePath)
-	if err != nil || (code != 150 && code != 125) {
+	if err != nil {
 		_ = rawConn.Close()
-		return fmt.Errorf("下载 %s 失败 (%d %s): %v", remotePath, code, msg, err)
+		return fmt.Errorf("下载 %s 失败: %w", remotePath, err)
+	}
+	if code != 150 && code != 125 {
+		_ = rawConn.Close()
+		return &ftpReplyError{Op: fmt.Sprintf("下载 %s 失败", remotePath), Code: code, Msg: msg}
 	}
 	dconn, err := c.wrapDataTLS(ctx, rawConn)
 	if err != nil {
@@ -500,9 +564,13 @@ func (c *ftpClient) RetrieveBytes(ctx context.Context, remotePath string, maxByt
 		return nil, err
 	}
 	code, msg, err := c.cmdAny("RETR %s", remotePath)
-	if err != nil || (code != 150 && code != 125) {
+	if err != nil {
 		_ = rawConn.Close()
-		return nil, fmt.Errorf("RETR %d %s", code, msg)
+		return nil, fmt.Errorf("RETR %s 失败: %w", remotePath, err)
+	}
+	if code != 150 && code != 125 {
+		_ = rawConn.Close()
+		return nil, &ftpReplyError{Op: fmt.Sprintf("RETR %s", remotePath), Code: code, Msg: msg}
 	}
 	dconn, err := c.wrapDataTLS(ctx, rawConn)
 	if err != nil {

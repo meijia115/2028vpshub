@@ -55,6 +55,7 @@ export function renderBackupPage(container) {
   let selectedVersion = null;
   let inspectedManifest = null;
   let lastRestoreReport = null;
+  let lastRestoreReq = null;
 
   container.innerHTML = `
     <div class="page-header">
@@ -114,6 +115,22 @@ export function renderBackupPage(container) {
         } else {
           if (t.state === "succeeded") {
             toast(t.kind === "restore" ? "还原任务已完成" : "加密备份已完成", "ok", 4000);
+          } else if (t.kind === "restore" && t.error_code === "SOURCE_SWITCH_REQUIRED" && lastRestoreReq && t.suggested_fallback) {
+            showSourceSwitchModal(t, async () => {
+              const retryPayload = { ...lastRestoreReq, source_override: t.suggested_fallback };
+              lastRestoreReq = retryPayload;
+              try {
+                const retryRes = await apiPost("/api/backup/restore", retryPayload);
+                if (retryRes.task) {
+                  snap.active_task = retryRes.task;
+                  updateTaskBanner(retryRes.task);
+                  pollTask(retryRes.task.id);
+                }
+                toast(`已按您的确认临时切换到 ${t.suggested_fallback} 并重新发起还原`, "info", 4000);
+              } catch (retryErr) {
+                toast(retryErr.message || "切源重试失败", "danger", 5500);
+              }
+            });
           } else {
             toast(t.message || "任务结束（含失败/警告）", "warn", 5000);
           }
@@ -159,17 +176,24 @@ export function renderBackupPage(container) {
     }
   }
 
+  function numVal(id, fallback) {
+    const raw = document.getElementById(id)?.value;
+    if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+    const n = Number(raw);
+    return Number.isNaN(n) ? fallback : n;
+  }
+
   function readFormConfig() {
     const modChecks = [...document.querySelectorAll(".bk-mod-cb:checked")].map((el) => el.value);
     return {
       schedule_enabled: Boolean(document.getElementById("bk-sched-enabled")?.checked),
       schedule_mode: document.getElementById("bk-sched-mode")?.value || "daily",
-      hour: Number(document.getElementById("bk-sched-hour")?.value || 3),
-      minute: Number(document.getElementById("bk-sched-min")?.value || 30),
-      day_of_week: Number(document.getElementById("bk-sched-dow")?.value || 0),
-      day_of_month: Number(document.getElementById("bk-sched-dom")?.value || 1),
-      custom_every_hrs: Number(document.getElementById("bk-sched-every")?.value || 24),
-      keep_count: Number(document.getElementById("bk-keep-count")?.value || 7),
+      hour: numVal("bk-sched-hour", 3),
+      minute: numVal("bk-sched-min", 30),
+      day_of_week: numVal("bk-sched-dow", 0),
+      day_of_month: numVal("bk-sched-dom", 1),
+      custom_every_hrs: numVal("bk-sched-every", 24),
+      keep_count: numVal("bk-keep-count", 7),
       modules: modChecks,
       github: {
         enabled: Boolean(document.getElementById("bk-gh-enabled")?.checked),
@@ -196,6 +220,34 @@ export function renderBackupPage(container) {
   function closeModal() {
     const m = document.getElementById("bk-modal-root");
     if (m) m.innerHTML = "";
+  }
+
+  function showSourceSwitchModal(task, onConfirm) {
+    const root = document.getElementById("bk-modal-root");
+    if (!root) return;
+    root.innerHTML = `
+      <div class="modal-backdrop" style="position:fixed;inset:0;background:rgba(0,0,0,.68);z-index:1000;display:flex;align-items:center;justify-content:center;padding:12px;">
+        <div class="card" style="width:min(480px,96vw);max-height:90vh;overflow-y:auto;">
+          <h3 style="margin-top:0;">确认临时切换软件下载源</h3>
+          <div class="alert warn" style="margin:10px 0;">
+            ${esc(task.message || "补装缺失软件时首选下载源不可达，系统已停止并等待您的明确确认。")}
+          </div>
+          <p class="td-muted" style="font-size:13px;">
+            失败源：<code>${esc(task.failed_source || "未知")}</code> → 建议临时切换至：<code>${esc(task.suggested_fallback || "")}</code>。
+            不会修改您的默认首选源配置，仅对本次换机补装生效。
+          </p>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+            <button type="button" class="btn btn-sm" id="bk-src-cancel">取消</button>
+            <button type="button" class="btn btn-primary btn-sm" id="bk-src-ok">确认临时切换并重试</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById("bk-src-cancel")?.addEventListener("click", closeModal);
+    document.getElementById("bk-src-ok")?.addEventListener("click", () => {
+      closeModal();
+      onConfirm();
+    });
   }
 
   function showPasswordConfirmModal(newPassword, onConfirmed) {
@@ -794,17 +846,19 @@ export function renderBackupPage(container) {
       const mods = [...document.querySelectorAll(".bk-res-mod:checked")].map((el) => el.value);
       if (!pw) return toast("请先输入解密密码", "warn");
       if (!mods.length) return toast("请至少勾选一个要恢复的模块", "warn");
+      const reqPayload = {
+        source: selectedVersion.source,
+        id: selectedVersion.id,
+        name: selectedVersion.name,
+        password: pw,
+        modules: mods,
+        auto_install_app: Boolean(document.getElementById("bk-res-autoinstall")?.checked),
+        replace_ip: Boolean(document.getElementById("bk-res-replaceip")?.checked),
+        start_services: Boolean(document.getElementById("bk-res-startsvc")?.checked),
+      };
+      lastRestoreReq = reqPayload;
       try {
-        const res = await apiPost("/api/backup/restore", {
-          source: selectedVersion.source,
-          id: selectedVersion.id,
-          name: selectedVersion.name,
-          password: pw,
-          modules: mods,
-          auto_install_app: Boolean(document.getElementById("bk-res-autoinstall")?.checked),
-          replace_ip: Boolean(document.getElementById("bk-res-replaceip")?.checked),
-          start_services: Boolean(document.getElementById("bk-res-startsvc")?.checked),
-        });
+        const res = await apiPost("/api/backup/restore", reqPayload);
         if (res.task) {
           snap.active_task = res.task;
           updateTaskBanner(res.task);

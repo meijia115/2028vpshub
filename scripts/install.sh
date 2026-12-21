@@ -1384,6 +1384,11 @@ __VPSHUB_CLI_VPS_UPDATE__
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [ "$(id -u)" -ne 0 ]; then
+  echo "[ERROR] 请使用 root 或 sudo 运行 vps_restore。" >&2
+  exit 1
+fi
+
 BIN="/usr/local/bin/vpshub"
 
 if [ ! -x "${BIN}" ]; then

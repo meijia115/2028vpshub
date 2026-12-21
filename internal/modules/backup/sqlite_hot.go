@@ -1,16 +1,44 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
 	_ "modernc.org/sqlite"
 )
+
+var sqliteMagicHeader = []byte("SQLite format 3\x00")
+
+// IsRealSQLiteFile 通过文件头魔数（SQLite format 3\x00）判断是否为真实 SQLite 数据库，防止 Thumbs.db 等非库文件打断热备。
+func IsRealSQLiteFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var buf [16]byte
+	if _, err := io.ReadFull(f, buf[:]); err != nil {
+		return false
+	}
+	return bytes.Equal(buf[:], sqliteMagicHeader)
+}
+
+func encodeSQLiteFileURI(absPath, query string) string {
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absPath),
+		RawQuery: query,
+	}
+	return u.String()
+}
 
 // IsSQLiteFile 判断文件名是否为需要在线热备的 SQLite 数据库后缀。
 func IsSQLiteFile(path string) bool {
@@ -44,7 +72,7 @@ func HotBackupSQLite(ctx context.Context, srcPath, dstPath string) error {
 	}
 	_ = os.Remove(dstAbs)
 
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)", filepath.ToSlash(srcAbs))
+	dsn := encodeSQLiteFileURI(srcAbs, "_pragma=busy_timeout(5000)")
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return fmt.Errorf("打开源 SQLite 数据库 %s 失败: %w", srcPath, err)
@@ -68,7 +96,11 @@ func HotBackupSQLite(ctx context.Context, srcPath, dstPath string) error {
 
 // VerifySQLiteIntegrity 对热备后的 SQLite 快照文件执行 PRAGMA integrity_check(1)。
 func VerifySQLiteIntegrity(ctx context.Context, dbPath string) error {
-	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)", filepath.ToSlash(dbPath))
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return err
+	}
+	dsn := encodeSQLiteFileURI(absPath, "mode=ro&_pragma=busy_timeout(5000)")
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return err
@@ -106,7 +138,7 @@ func ScanSQLiteFiles(rootDir string, skipDirs map[string]bool) ([]string, error)
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		if IsSQLiteFile(path) {
+		if IsSQLiteFile(path) && IsRealSQLiteFile(path) {
 			found = append(found, path)
 		}
 		return nil

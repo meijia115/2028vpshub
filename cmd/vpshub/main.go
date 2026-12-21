@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime"
 	"strconv"
@@ -681,6 +682,37 @@ func cmdRestore(args []string) error {
 		}
 		return line
 	}
+	promptSecret := func(label string) string {
+		fi, err := os.Stdin.Stat()
+		isTTY := err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+		if isTTY {
+			if sttyBin, lerr := exec.LookPath("stty"); lerr == nil {
+				fmt.Printf("%s（输入已隐藏）: ", label)
+				off := exec.Command(sttyBin, "-echo")
+				off.Stdin = os.Stdin
+				if off.Run() == nil {
+					defer func() {
+						on := exec.Command(sttyBin, "echo")
+						on.Stdin = os.Stdin
+						_ = on.Run()
+						fmt.Println()
+					}()
+					line, _ := reader.ReadString('\n')
+					return strings.TrimSpace(line)
+				}
+				fmt.Println()
+			}
+		}
+		return prompt(label+"（当前终端不支持隐藏输入）", "")
+	}
+	paths := config.ResolvePaths(*dataDir)
+	createDownloadTemp := func() (*os.File, error) {
+		tmpParent := paths.DataDir
+		if err := os.MkdirAll(tmpParent, 0o700); err != nil {
+			tmpParent = ""
+		}
+		return os.CreateTemp(tmpParent, "vpshub-cli-restore-*"+backup.ArchiveSuffix)
+	}
 
 	src := strings.ToLower(strings.TrimSpace(*source))
 	if src == "" {
@@ -705,7 +737,6 @@ func cmdRestore(args []string) error {
 	if err != nil {
 		return fmt.Errorf("内嵌 Ed25519 公钥校验失败: %w", err)
 	}
-	paths := config.ResolvePaths(*dataDir)
 	var st *store.Store
 	if fileExists(paths.DBPath) {
 		if opened, oerr := store.Open(paths.DBPath); oerr == nil {
@@ -754,7 +785,7 @@ func cmdRestore(args []string) error {
 			token = strings.TrimSpace(os.Getenv("VPSHUB_GH_TOKEN"))
 		}
 		if token == "" {
-			token = prompt("GitHub Personal Access Token（需 repo 权限）", "")
+			token = promptSecret("GitHub Personal Access Token（需 repo 权限）")
 		}
 		ghCfg := backup.GitHubConfig{Owner: owner, Repo: repo, Token: token}
 		fmt.Println("正在拉取 GitHub Releases 备份列表...")
@@ -774,7 +805,7 @@ func cmdRestore(args []string) error {
 			return errors.New("编号无效")
 		}
 		chosen := versions[idx-1]
-		tmp, err := os.CreateTemp("", "vpshub-cli-restore-*"+backup.ArchiveSuffix)
+		tmp, err := createDownloadTemp()
 		if err != nil {
 			return err
 		}
@@ -809,7 +840,7 @@ func cmdRestore(args []string) error {
 			pass = os.Getenv("VPSHUB_FTP_PASS")
 		}
 		if pass == "" {
-			pass = prompt("FTP/FTPS 密码", "")
+			pass = promptSecret("FTP/FTPS 密码")
 		}
 		rdir := strings.TrimSpace(*ftpDir)
 		if rdir == "" {
@@ -841,7 +872,7 @@ func cmdRestore(args []string) error {
 			return errors.New("编号无效")
 		}
 		chosen := versions[idx-1]
-		tmp, err := os.CreateTemp("", "vpshub-cli-restore-*"+backup.ArchiveSuffix)
+		tmp, err := createDownloadTemp()
 		if err != nil {
 			return err
 		}
@@ -872,7 +903,7 @@ func cmdRestore(args []string) error {
 		pw = os.Getenv("VPSHUB_BACKUP_PASSWORD")
 	}
 	if pw == "" {
-		pw = prompt("请输入 AES-256 备份解密密码", "")
+		pw = promptSecret("请输入 AES-256 备份解密密码")
 	}
 	if pw == "" {
 		return errors.New("解密密码不能为空")

@@ -60,10 +60,11 @@ type GitHubTestResult struct {
 	Private       bool   `json:"private"`
 	DefaultBranch string `json:"default_branch"`
 	CanPush       bool   `json:"can_push"`
+	Empty         bool   `json:"empty"`
 	Warning       string `json:"warning,omitempty"`
 }
 
-// TestConnection 验证仓库存在、私有性及 Token 写权限。
+// TestConnection 验证仓库存在、私有性、空仓库状态及 Token 写权限。
 func (c *GitHubClient) TestConnection(ctx context.Context, cfg GitHubConfig) (GitHubTestResult, error) {
 	if cfg.Owner == "" || cfg.Repo == "" || cfg.Token == "" {
 		return GitHubTestResult{}, errors.New("请完整填写 GitHub Owner、仓库名与 Token")
@@ -88,6 +89,7 @@ func (c *GitHubClient) TestConnection(ctx context.Context, cfg GitHubConfig) (Gi
 		FullName      string `json:"full_name"`
 		Private       bool   `json:"private"`
 		DefaultBranch string `json:"default_branch"`
+		Size          int64  `json:"size"`
 		Permissions   struct {
 			Push bool `json:"push"`
 		} `json:"permissions"`
@@ -101,13 +103,91 @@ func (c *GitHubClient) TestConnection(ctx context.Context, cfg GitHubConfig) (Gi
 		DefaultBranch: repo.DefaultBranch,
 		CanPush:       repo.Permissions.Push,
 	}
+	var warnings []string
 	if !repo.Private {
-		res.Warning = "注意：当前仓库为公开仓库！虽然备份包已做 AES-256 加密，但强烈建议切换为私有（Private）仓库。"
+		warnings = append(warnings, "注意：当前仓库为公开仓库！虽然备份包已做 AES-256 加密，但强烈建议切换为私有（Private）仓库。")
+	}
+	empty, emptyCheckErr := c.isRepoEmpty(ctx, cfg, repo.Size)
+	if emptyCheckErr == nil && empty {
+		res.Empty = true
+		warnings = append(warnings, "提示：当前仓库为空仓库（尚无分支或提交）。首次执行备份时面板会自动初始化 BACKUP_LOG.md 创建默认分支，再上传 Release 备份包。")
+	}
+	if len(warnings) > 0 {
+		res.Warning = strings.Join(warnings, " ")
 	}
 	if !repo.Permissions.Push {
 		return res, errors.New("当前 Token 缺少仓库写入权限（需要 repo / Contents + Releases 写权限）")
 	}
 	return res, nil
+}
+
+// isRepoEmpty 检测 GitHub 仓库是否尚无任何分支/提交（空仓库无法直接创建 Release）。
+func (c *GitHubClient) isRepoEmpty(ctx context.Context, cfg GitHubConfig, repoSize int64) (bool, error) {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/branches?per_page=1",
+		c.apiBase(), url.PathEscape(cfg.Owner), url.PathEscape(cfg.Repo))
+	req, err := c.newReq(ctx, http.MethodGet, endpoint, cfg.Token, nil)
+	if err != nil {
+		return repoSize == 0, err
+	}
+	resp, err := c.client().Do(req)
+	if err != nil {
+		return repoSize == 0, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return repoSize == 0, fmt.Errorf("检查仓库分支失败 (HTTP %d)", resp.StatusCode)
+	}
+	var branches []struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(body, &branches); err != nil {
+		return repoSize == 0, err
+	}
+	return len(branches) == 0, nil
+}
+
+// ensureRepoInitialized 若仓库为空，先通过 Contents API 初始化日志文件以创建首个提交与默认分支。
+func (c *GitHubClient) ensureRepoInitialized(ctx context.Context, cfg GitHubConfig) (bool, error) {
+	empty, err := c.isRepoEmpty(ctx, cfg, -1)
+	if err != nil || !empty {
+		return false, nil
+	}
+	logPath := strings.TrimPrefix(strings.TrimSpace(cfg.LogPath), "/")
+	if logPath == "" {
+		logPath = DefaultLogFile
+	}
+	parts := strings.Split(logPath, "/")
+	for i := range parts {
+		parts[i] = url.PathEscape(parts[i])
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/contents/%s",
+		c.apiBase(), url.PathEscape(cfg.Owner), url.PathEscape(cfg.Repo), strings.Join(parts, "/"))
+
+	const initContent = "# VPS Hub 加密备份日志\n\n| 时间 | 版本 / 文件 | 备份模块 | 大小 | SHA-256 | 状态 |\n| --- | --- | --- | --- | --- | --- |\n"
+	payload := map[string]any{
+		"message": "chore(backup): initialize repository with backup log",
+		"content": base64.StdEncoding.EncodeToString([]byte(initContent)),
+	}
+	if cfg.Branch != "" {
+		payload["branch"] = cfg.Branch
+	}
+	putBytes, _ := json.Marshal(payload)
+	req, err := c.newReq(ctx, http.MethodPut, endpoint, cfg.Token, bytes.NewReader(putBytes))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.client().Do(req)
+	if err != nil {
+		return false, fmt.Errorf("初始化空仓库 %s 失败: %w", logPath, err)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return false, fmt.Errorf("初始化空仓库 %s 失败 (HTTP %d)：%s", logPath, resp.StatusCode, extractGHError(body))
+	}
+	return true, nil
 }
 
 type ghRelease struct {
@@ -131,6 +211,10 @@ type ghAsset struct {
 func (c *GitHubClient) UploadBackup(ctx context.Context, cfg GitHubConfig, localPath, shaHex string, sizeBytes int64, modules []string, keepCount int) (tag string, pruned int, err error) {
 	if cfg.Owner == "" || cfg.Repo == "" || cfg.Token == "" {
 		return "", 0, errors.New("GitHub 目的地配置不完整")
+	}
+	// 空仓库无法直接创建 Release/Tag，先提交初始 BACKUP_LOG.md 创建默认分支
+	if _, initErr := c.ensureRepoInitialized(ctx, cfg); initErr != nil {
+		return "", 0, initErr
 	}
 	now := time.Now().UTC()
 	tag = "backup-" + now.Format("20060102-150405")
@@ -405,10 +489,58 @@ func (c *GitHubClient) pruneOldReleases(ctx context.Context, cfg GitHubConfig, k
 
 func extractGHError(body []byte) string {
 	var e struct {
-		Message string `json:"message"`
+		Message string            `json:"message"`
+		Errors  []json.RawMessage `json:"errors"`
 	}
-	if json.Unmarshal(body, &e) == nil && e.Message != "" {
-		return e.Message
+	if json.Unmarshal(body, &e) == nil && (e.Message != "" || len(e.Errors) > 0) {
+		msg := strings.TrimSpace(e.Message)
+		var details []string
+		for _, raw := range e.Errors {
+			var asStr string
+			if json.Unmarshal(raw, &asStr) == nil && strings.TrimSpace(asStr) != "" {
+				details = append(details, strings.TrimSpace(asStr))
+				continue
+			}
+			var obj struct {
+				Resource string `json:"resource"`
+				Field    string `json:"field"`
+				Code     string `json:"code"`
+				Message  string `json:"message"`
+			}
+			if json.Unmarshal(raw, &obj) == nil {
+				parts := make([]string, 0, 3)
+				if obj.Resource != "" {
+					parts = append(parts, obj.Resource)
+				}
+				if obj.Field != "" {
+					parts = append(parts, obj.Field)
+				}
+				label := strings.Join(parts, ".")
+				val := strings.TrimSpace(obj.Message)
+				if val == "" {
+					val = strings.TrimSpace(obj.Code)
+				}
+				switch {
+				case label != "" && val != "":
+					details = append(details, label+": "+val)
+				case val != "":
+					details = append(details, val)
+				case label != "":
+					details = append(details, label)
+				}
+			}
+		}
+		if len(details) > 0 {
+			if msg != "" {
+				msg = msg + " [" + strings.Join(details, "; ") + "]"
+			} else {
+				msg = strings.Join(details, "; ")
+			}
+		}
+		if len(msg) > 400 {
+			msg = msg[:400] + "..."
+		}
+		return msg
 	}
 	s := strings.TrimSpace(string(body))
 	if len(s) > 200 {

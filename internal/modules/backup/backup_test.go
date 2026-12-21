@@ -758,3 +758,501 @@ func TestService_HeavyLockAndAlerts(t *testing.T) {
 		t.Fatalf("expected backup_failed alert, got %v", alerts)
 	}
 }
+
+func TestGitHubClient_EmptyRepoAutoInitAndErrorsDetail(t *testing.T) {
+	var mu sync.Mutex
+	hasBranch := false
+	logContent := ""
+	logSHA := ""
+	initBeforeRelease := false
+	releaseCreated := false
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/u/empty":
+			size := int64(0)
+			if hasBranch {
+				size = 4
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"full_name": "u/empty", "private": true, "default_branch": "main", "size": size,
+				"permissions": map[string]bool{"push": true},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/u/empty/branches":
+			if !hasBranch {
+				_ = json.NewEncoder(w).Encode([]any{})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"name": "main"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/u/empty/contents/BACKUP_LOG.md":
+			if logContent == "" {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Not Found"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sha": logSHA, "content": base64.StdEncoding.EncodeToString([]byte(logContent)),
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/repos/u/empty/contents/BACKUP_LOG.md":
+			var req struct {
+				Content string `json:"content"`
+				SHA     string `json:"sha"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			dec, _ := base64.StdEncoding.DecodeString(req.Content)
+			if !releaseCreated && !hasBranch {
+				initBeforeRelease = true
+			}
+			logContent = string(dec)
+			hasBranch = true
+			if logSHA == "" {
+				logSHA = "sha-init"
+			} else {
+				logSHA = "sha-next"
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"content": map[string]string{"sha": logSHA}})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/u/empty/releases":
+			if !hasBranch {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"message": "Validation Failed",
+					"errors":  []map[string]string{{"resource": "Release", "field": "target_commitish", "code": "invalid"}},
+				})
+				return
+			}
+			releaseCreated = true
+			rel := ghRelease{
+				ID: 1, TagName: "backup-test",
+				UploadURL: srv.URL + "/upload/1{?name}",
+				CreatedAt: time.Now().UTC().Format(time.RFC3339),
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(rel)
+		case r.Method == http.MethodPost && r.URL.Path == "/upload/1":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(ghAsset{ID: 10, Name: r.URL.Query().Get("name"), Size: 5})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/u/empty/releases":
+			_ = json.NewEncoder(w).Encode([]ghRelease{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := &GitHubClient{APIBase: srv.URL, HTTPClient: srv.Client()}
+	cfg := GitHubConfig{Enabled: true, Owner: "u", Repo: "empty", Token: "tok", LogPath: "BACKUP_LOG.md"}
+
+	res, err := c.TestConnection(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("TestConnection failed: %v", err)
+	}
+	if !res.Empty || !strings.Contains(res.Warning, "空仓库") {
+		t.Fatalf("expected empty repo warning, got %+v", res)
+	}
+
+	tmp := filepath.Join(t.TempDir(), "vpshub-backup-20261221-050000-new"+ArchiveSuffix)
+	_ = os.WriteFile(tmp, []byte("hello"), 0o600)
+	if _, _, err := c.UploadBackup(context.Background(), cfg, tmp, strings.Repeat("c", 64), 5, []string{ModPanel}, 7); err != nil {
+		t.Fatalf("UploadBackup on empty repo failed: %v", err)
+	}
+	if !initBeforeRelease || !releaseCreated || !strings.Contains(logContent, "成功 |") {
+		t.Fatalf("unexpected empty-repo init flow: initBefore=%v rel=%v log=%s", initBeforeRelease, releaseCreated, logContent)
+	}
+
+	// Verify extractGHError includes errors[] details
+	rawErr := []byte(`{"message":"Validation Failed","errors":[{"resource":"Release","field":"target_commitish","code":"invalid"},{"message":"extra reason"}]}`)
+	got := extractGHError(rawErr)
+	if !strings.Contains(got, "Validation Failed") || !strings.Contains(got, "Release.target_commitish: invalid") || !strings.Contains(got, "extra reason") {
+		t.Fatalf("extractGHError lost details: %q", got)
+	}
+}
+
+func TestBackupRestore_V105ManifestSchemaWALAndPerms(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	srcData := filepath.Join(root, "src-vpshub")
+	srcPaths := Paths{
+		DataDir:             srcData,
+		PanelDB:             filepath.Join(srcData, "vpshub.db"),
+		PanelTLSDir:         filepath.Join(srcData, "tls"),
+		WebRoot:             filepath.Join(root, "src-www"),
+		WebDAVHtpasswd:      filepath.Join(root, "src-rclone/webdav.htpasswd"),
+		OpenListDB:          filepath.Join(root, "src-openlist/data.db"),
+		KeepaliveRoot:       filepath.Join(root, "src-keepalive/profiles"),
+		KeepalivePluginsDir: filepath.Join(root, "src-vpshub-etc/keepalive-templates"),
+		HysteriaConfig:      filepath.Join(root, "src-hy2/config.yaml"),
+		DaeConfig:           filepath.Join(root, "src-dae/config.dae"),
+	}
+
+	srcStore, err := store.Open(srcPaths.PanelDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcStore.Close()
+	_, _, _ = srcStore.EnsureDefaults(ctx, store.Defaults{})
+	if err := srcStore.UpsertKeepaliveTask(ctx, store.KeepaliveTaskRecord{
+		ID:           "ka_123456",
+		Name:         "test-ka",
+		TemplateID:   "alwaysdata",
+		Enabled:      true,
+		ScheduleMode: "interval_days",
+		IntervalDays: 14,
+		DayOfMonth:   18,
+		WindowStart:  "08:00",
+		WindowEnd:    "18:00",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = srcStore.DB().ExecContext(ctx, `INSERT INTO recovery_codes(code_hash, used_at) VALUES ('hash-abc', '')`)
+	_, _ = srcStore.DB().ExecContext(ctx, `INSERT INTO traffic_cycles(cycle_key, iface, accumulated_tx_bytes, last_kernel_tx_bytes, last_sampled_at, alerted_thresholds, guard_triggered, guard_action, updated_at) VALUES ('2026-12', 'eth0', 123456, 789, '2026-12-21T00:00:00Z', '[80]', 0, 'alert_only', '2026-12-21T00:00:00Z')`)
+
+	writeFile := func(p, content string, perm os.FileMode) {
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte(content), perm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(filepath.Join(srcPaths.PanelTLSDir, "panel.crt"), "cert", 0o644)
+	writeFile(srcPaths.WebDAVHtpasswd, "openlist_dav:$2a$12$hash\n", 0o600)
+	writeFile(filepath.Join(srcPaths.KeepalivePluginsDir, "custom.json"), `{"id":"custom"}`, 0o644)
+	writeFile(filepath.Join(srcPaths.KeepaliveRoot, "ka_123456/identity.json"), `{"ua":"ok"}`, 0o600)
+	writeFile(filepath.Join(srcPaths.KeepaliveRoot, "ka_123456/GPUPersistentCache/GPUCache/x"), "skip", 0o600)
+	writeFile(filepath.Join(srcPaths.KeepaliveRoot, "ka_123456/segmentation_platform/y"), "skip", 0o600)
+	writeFile(srcPaths.HysteriaConfig, "listen: :443\n", 0o600)
+	writeFile(srcPaths.DaeConfig, "global {}\n", 0o600)
+	// Thumbs.db non-SQLite file must NOT abort backup
+	writeFile(filepath.Join(srcPaths.WebRoot, "site/Thumbs.db"), "not-a-sqlite-file", 0o644)
+	writeFile(filepath.Join(srcPaths.WebRoot, "site/foo..bar.js"), "console.log(1);", 0o644)
+
+	_ = os.MkdirAll(filepath.Dir(srcPaths.OpenListDB), 0o755)
+	olDB, err := sql.Open("sqlite", encodeSQLiteFileURI(srcPaths.OpenListDB, "_pragma=journal_mode(WAL)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := olDB.Exec(`CREATE TABLE kv(k TEXT); INSERT INTO kv VALUES ('fresh');`); err != nil {
+		_ = olDB.Close()
+		t.Fatal(err)
+	}
+	_ = olDB.Close()
+
+	workDir := filepath.Join(root, "work")
+	_ = os.MkdirAll(workDir, 0o700)
+	encPath := filepath.Join(workDir, "v105"+ArchiveSuffix)
+	_, _, _, err = BuildEncryptedBackup(ctx, BuildEncryptedBackupArgs{
+		Paths:        srcPaths,
+		Store:        srcStore,
+		WorkDir:      workDir,
+		OutputPath:   encPath,
+		Password:     "Str0ng!Backup#2026",
+		PanelVersion: "v1.0.5",
+		Arch:         "fake-other-arch",
+		PublicIPFn:   func(context.Context) string { return "1.1.1.1" },
+	})
+	if err != nil {
+		t.Fatalf("BuildEncryptedBackup failed: %v", err)
+	}
+
+	// Restore into a target store with stale WAL/SHM/Journal sidecars
+	dstRoot := filepath.Join(root, "dst")
+	dstData := filepath.Join(dstRoot, "vpshub")
+	dstPaths := Paths{
+		DataDir:             dstData,
+		PanelDB:             filepath.Join(dstData, "vpshub.db"),
+		PanelTLSDir:         filepath.Join(dstData, "tls"),
+		WebRoot:             filepath.Join(dstRoot, "www"),
+		WebDAVHtpasswd:      filepath.Join(dstRoot, "rclone/webdav.htpasswd"),
+		OpenListDB:          filepath.Join(dstRoot, "openlist/data.db"),
+		KeepaliveRoot:       filepath.Join(dstRoot, "keepalive/profiles"),
+		KeepalivePluginsDir: filepath.Join(dstRoot, "etc-vpshub/keepalive-templates"),
+		HysteriaConfig:      filepath.Join(dstRoot, "hy2/config.yaml"),
+		DaeConfig:           filepath.Join(dstRoot, "dae/config.dae"),
+	}
+	dstStore, err := store.Open(dstPaths.PanelDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstStore.Close()
+	_, _, _ = dstStore.EnsureDefaults(ctx, store.Defaults{})
+
+	writeFile(dstPaths.OpenListDB+"-wal", "stale-wal", 0o600)
+	writeFile(dstPaths.OpenListDB+"-shm", "stale-shm", 0o600)
+	writeFile(dstPaths.OpenListDB+"-journal", "stale-journal", 0o600)
+
+	var stopped []string
+	reloaded := false
+	report, err := ExecuteRestore(ctx, dstPaths, dstStore, RestoreOptions{
+		ArchivePath:   encPath,
+		Password:      "Str0ng!Backup#2026",
+		StartServices: true,
+		StopServiceFn: func(_ context.Context, unit string) error {
+			stopped = append(stopped, unit)
+			return nil
+		},
+		DaemonReloadFn: func(context.Context) error {
+			reloaded = true
+			return nil
+		},
+		ServiceCtrlFn: func(_ context.Context, unit string) ServiceCheckItem {
+			return ServiceCheckItem{Name: unit, Unit: unit, Status: "ok"}
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRestore failed: %v", err)
+	}
+	if !report.CrossArch || !report.PanelRestartRequired || !reloaded || len(stopped) == 0 {
+		t.Fatalf("unexpected report flags: cross=%v restart=%v reloaded=%v stopped=%v", report.CrossArch, report.PanelRestartRequired, reloaded, stopped)
+	}
+
+	// Verify unitsForModules uses php8.3-fpm.service
+	foundPHP83 := false
+	for _, sc := range report.ServiceChecks {
+		if sc.Unit == "php-fpm.service" {
+			t.Fatal("must use php8.3-fpm.service instead of php-fpm.service")
+		}
+		if sc.Unit == "php8.3-fpm.service" {
+			foundPHP83 = true
+		}
+	}
+	if !foundPHP83 {
+		t.Fatalf("expected php8.3-fpm.service in service checks: %+v", report.ServiceChecks)
+	}
+
+	// Verify webdav.htpasswd (0600), keepalive template, foo..bar.js, and cache exclusions
+	if fi, err := os.Stat(dstPaths.WebDAVHtpasswd); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected webdav.htpasswd perm 0600, got %v %v", fi, err)
+	}
+	if _, err := os.Stat(filepath.Join(dstPaths.KeepalivePluginsDir, "custom.json")); err != nil {
+		t.Fatalf("missing restored keepalive template: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstPaths.WebRoot, "site/foo..bar.js")); err != nil {
+		t.Fatalf("foo..bar.js should not be blocked by path traversal check: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstPaths.KeepaliveRoot, "ka_123456/GPUPersistentCache/GPUCache/x")); !os.IsNotExist(err) {
+		t.Fatal("GPUPersistentCache must be excluded")
+	}
+	if _, err := os.Stat(filepath.Join(dstPaths.KeepaliveRoot, "ka_123456/segmentation_platform/y")); !os.IsNotExist(err) {
+		t.Fatal("segmentation_platform must be excluded")
+	}
+
+	// Verify stale WAL/SHM/Journal deleted
+	for _, suf := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Stat(dstPaths.OpenListDB + suf); !os.IsNotExist(err) {
+			t.Fatalf("expected stale %s removed", suf)
+		}
+	}
+
+	// Verify strict permissions
+	if fi, err := os.Stat(dstPaths.HysteriaConfig); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected hysteria config 0600, got %v %v", fi, err)
+	}
+	if fi, err := os.Stat(dstPaths.PanelTLSDir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("expected tls dir 0700, got %v %v", fi, err)
+	}
+	if fi, err := os.Stat(filepath.Dir(dstPaths.DaeConfig)); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("expected dae dir 0700, got %v %v", fi, err)
+	}
+
+	// Verify keepalive_tasks new cols + recovery_codes + traffic_cycles merged
+	task, err := dstStore.GetKeepaliveTask(ctx, "ka_123456")
+	if err != nil || task.IntervalDays != 14 || task.DayOfMonth != 18 {
+		t.Fatalf("expected interval_days=14 day_of_month=18, got %+v err=%v", task, err)
+	}
+	var rcCount, tcBytes int
+	if err := dstStore.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM recovery_codes WHERE code_hash='hash-abc'`).Scan(&rcCount); err != nil || rcCount != 1 {
+		t.Fatalf("expected recovery_codes restored, got %d err=%v", rcCount, err)
+	}
+	if err := dstStore.DB().QueryRowContext(ctx, `SELECT accumulated_tx_bytes FROM traffic_cycles WHERE cycle_key='2026-12'`).Scan(&tcBytes); err != nil || tcBytes != 123456 {
+		t.Fatalf("expected traffic_cycles restored, got %d err=%v", tcBytes, err)
+	}
+}
+
+func TestHotBackupSQLite_SpecialCharsAndThumbsDB(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "site #1?v=2")
+	_ = os.MkdirAll(dir, 0o755)
+	srcDB := filepath.Join(dir, "app.db")
+	db, err := sql.Open("sqlite", encodeSQLiteFileURI(srcDB, "_pragma=journal_mode(WAL)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.Exec(`CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('ok');`)
+	_ = db.Close()
+
+	// Non-SQLite file named Thumbs.db
+	_ = os.WriteFile(filepath.Join(dir, "Thumbs.db"), []byte("not sqlite"), 0o644)
+
+	found, err := ScanSQLiteFiles(dir, nil)
+	if err != nil || len(found) != 1 || filepath.Base(found[0]) != "app.db" {
+		t.Fatalf("expected only real app.db, got %v err=%v", found, err)
+	}
+	hot := filepath.Join(t.TempDir(), "hot.db")
+	if err := HotBackupSQLite(context.Background(), srcDB, hot); err != nil {
+		t.Fatalf("HotBackupSQLite special chars failed: %v", err)
+	}
+}
+
+func TestExecuteRestore_RollbackOnCriticalFailure(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	srcPaths := Paths{
+		DataDir:    filepath.Join(root, "src"),
+		PanelDB:    filepath.Join(root, "src/vpshub.db"),
+		WebRoot:    filepath.Join(root, "src-www"),
+		OpenListDB: filepath.Join(root, "src-openlist/data.db"),
+	}
+	_ = os.MkdirAll(filepath.Join(srcPaths.WebRoot, "s"), 0o755)
+	_ = os.WriteFile(filepath.Join(srcPaths.WebRoot, "s/index.html"), []byte("new-version"), 0o644)
+	_ = os.MkdirAll(filepath.Dir(srcPaths.OpenListDB), 0o755)
+	olDB, err := sql.Open("sqlite", encodeSQLiteFileURI(srcPaths.OpenListDB, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := olDB.Exec(`CREATE TABLE t(x TEXT);`); err != nil {
+		_ = olDB.Close()
+		t.Fatal(err)
+	}
+	_ = olDB.Close()
+
+	encPath := filepath.Join(root, "rb"+ArchiveSuffix)
+	if _, _, _, err := BuildEncryptedBackup(ctx, BuildEncryptedBackupArgs{
+		Paths:      srcPaths,
+		WorkDir:    filepath.Join(root, "work"),
+		OutputPath: encPath,
+		Password:   "Str0ng!Backup#2026",
+		Modules:    []string{ModSites, ModDrive},
+		PublicIPFn: func(context.Context) string { return "1.2.3.4" },
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prepare dst with existing web file, and make OpenListDB path a directory so atomic write fails fatally
+	dstPaths := Paths{
+		DataDir:    filepath.Join(root, "dst"),
+		PanelDB:    filepath.Join(root, "dst/vpshub.db"),
+		WebRoot:    filepath.Join(root, "dst-www"),
+		OpenListDB: filepath.Join(root, "dst-openlist/data.db"),
+	}
+	_ = os.MkdirAll(filepath.Join(dstPaths.WebRoot, "s"), 0o755)
+	_ = os.WriteFile(filepath.Join(dstPaths.WebRoot, "s/index.html"), []byte("original-version"), 0o644)
+	_ = os.MkdirAll(dstPaths.OpenListDB, 0o755) // causes atomic rename over dir to fail
+
+	_, err = ExecuteRestore(ctx, dstPaths, nil, RestoreOptions{
+		ArchivePath:   encPath,
+		Password:      "Str0ng!Backup#2026",
+		Modules:       []string{ModSites, ModDrive},
+		StartServices: false,
+	})
+	if err == nil {
+		t.Fatal("expected ExecuteRestore to fail when OpenListDB target is a directory")
+	}
+	got, rerr := os.ReadFile(filepath.Join(dstPaths.WebRoot, "s/index.html"))
+	if rerr != nil || string(got) != "original-version" {
+		t.Fatalf("expected web file rolled back to original-version, got %q err=%v", string(got), rerr)
+	}
+}
+
+func TestFTPDest_Non550LogErrorPreservesHistory(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	var mu sync.Mutex
+	logContent := "OLD_HISTORY_LINE\n"
+	logOverwritten := false
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				writeLine := func(s string) { _, _ = fmt.Fprintf(c, "%s\r\n", s) }
+				writeLine("220 Mock FTP")
+				br := bufio.NewReader(c)
+				var dataLn net.Listener
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					parts := strings.SplitN(strings.TrimSpace(line), " ", 2)
+					cmd := strings.ToUpper(parts[0])
+					arg := ""
+					if len(parts) > 1 {
+						arg = parts[1]
+					}
+					switch cmd {
+					case "USER":
+						writeLine("331 pw")
+					case "PASS":
+						writeLine("230 ok")
+					case "TYPE", "CWD":
+						writeLine("250 ok")
+					case "EPSV":
+						dl, _ := net.Listen("tcp", "127.0.0.1:0")
+						dataLn = dl
+						writeLine(fmt.Sprintf("229 (|||%d|)", dl.Addr().(*net.TCPAddr).Port))
+					case "STOR":
+						writeLine("150 go")
+						dc, _ := dataLn.Accept()
+						_ = dataLn.Close()
+						b, _ := io.ReadAll(dc)
+						_ = dc.Close()
+						if strings.HasSuffix(arg, "BACKUP_LOG.md") {
+							mu.Lock()
+							logOverwritten = true
+							logContent = string(b)
+							mu.Unlock()
+						}
+						writeLine("226 done")
+					case "RNFR":
+						writeLine("350 ready")
+					case "RNTO":
+						writeLine("250 ok")
+					case "RETR":
+						// Simulate transient 425 failure (NOT 550!)
+						writeLine("425 Can't open data connection")
+					case "QUIT":
+						writeLine("221 bye")
+						return
+					default:
+						writeLine("200 ok")
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	cfg := FTPConfig{
+		Enabled:   true,
+		Protocol:  FTPProtoFTP,
+		Host:      "127.0.0.1",
+		Port:      port,
+		Username:  "u",
+		Password:  "p",
+		RemoteDir: "/backups",
+		LogPath:   "BACKUP_LOG.md",
+	}
+	tmp := filepath.Join(t.TempDir(), "vpshub-backup-20261221-060000-n"+ArchiveSuffix)
+	_ = os.WriteFile(tmp, []byte("blob"), 0o600)
+
+	dest := &FTPDest{Timeout: 5 * time.Second}
+	_, _, err = dest.UploadBackup(context.Background(), cfg, tmp, strings.Repeat("d", 64), 4, []string{ModPanel}, 5)
+	if err == nil {
+		t.Fatal("expected error when RETR BACKUP_LOG.md fails with 425")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if logOverwritten || logContent != "OLD_HISTORY_LINE\n" {
+		t.Fatalf("BACKUP_LOG.md must NOT be overwritten on non-550 error: overwritten=%v content=%q", logOverwritten, logContent)
+	}
+}

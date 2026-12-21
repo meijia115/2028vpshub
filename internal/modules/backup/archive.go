@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/meijia115/2028vpshub/internal/core/store"
@@ -45,6 +46,8 @@ var keepaliveCacheSkipRel = map[string]bool{
 	"ShaderCache":                           true,
 	"GrShaderCache":                         true,
 	"GraphiteDawnCache":                     true,
+	"GPUPersistentCache":                    true,
+	"segmentation_platform":                 true,
 	"component_crx_cache":                   true,
 	"extensions_crx_cache":                  true,
 	"Crashpad":                              true,
@@ -65,15 +68,17 @@ type Paths struct {
 	WebRoot          string
 	Caddyfile        string
 	PHPDir           string
-	TeldriveConfig   string
-	RcloneConfig     string
-	WebDAVEnv        string
-	OpenListConfig   string
-	OpenListDB       string
-	Aria2Config      string
-	Aria2Session     string
-	KeepaliveRoot    string
-	XrayConfig       string
+	TeldriveConfig      string
+	RcloneConfig        string
+	WebDAVEnv           string
+	WebDAVHtpasswd      string
+	OpenListConfig      string
+	OpenListDB          string
+	Aria2Config         string
+	Aria2Session        string
+	KeepaliveRoot       string
+	KeepalivePluginsDir string
+	XrayConfig          string
 	HysteriaConfig   string
 	HysteriaNFT      string
 	DaeConfig        string
@@ -97,15 +102,17 @@ func DefaultPaths(dataDir string) Paths {
 		WebRoot:        sites.DefaultWebRootBase,
 		Caddyfile:      "/etc/caddy/Caddyfile",
 		PHPDir:         "/etc/php/8.3",
-		TeldriveConfig: drive.DefaultTeldriveConfig,
-		RcloneConfig:   drive.DefaultRcloneConfig,
-		WebDAVEnv:      drive.DefaultWebDAVEnvPath,
-		OpenListConfig: drive.DefaultOpenListConfig,
-		OpenListDB:     "/opt/openlist/data/data.db",
-		Aria2Config:    drive.DefaultAria2Config,
-		Aria2Session:   drive.DefaultAria2Session,
-		KeepaliveRoot:  keepalive.DefaultProfilesRoot,
-		XrayConfig:     sites.DefaultXrayConfig,
+		TeldriveConfig:      drive.DefaultTeldriveConfig,
+		RcloneConfig:        drive.DefaultRcloneConfig,
+		WebDAVEnv:           drive.DefaultWebDAVEnvPath,
+		WebDAVHtpasswd:      drive.DefaultWebDAVHtpasswd,
+		OpenListConfig:      drive.DefaultOpenListConfig,
+		OpenListDB:          "/opt/openlist/data/data.db",
+		Aria2Config:         drive.DefaultAria2Config,
+		Aria2Session:        drive.DefaultAria2Session,
+		KeepaliveRoot:       keepalive.DefaultProfilesRoot,
+		KeepalivePluginsDir: keepalive.DefaultPluginsDir,
+		XrayConfig:          sites.DefaultXrayConfig,
 		HysteriaConfig: proxy.DefaultHysteriaConfigPath,
 		HysteriaNFT:    proxy.DefaultHysteriaNFTPath,
 		DaeConfig:      routing.DefaultDaeConfigPath,
@@ -198,6 +205,7 @@ func EstimateSizeBytes(paths Paths, modules []string) int64 {
 		addPath(paths.TeldriveConfig)
 		addPath(paths.RcloneConfig)
 		addPath(paths.WebDAVEnv)
+		addPath(paths.WebDAVHtpasswd)
 		addPath(paths.OpenListConfig)
 		addPath(paths.OpenListDB)
 		addPath(paths.Aria2Config)
@@ -205,6 +213,7 @@ func EstimateSizeBytes(paths Paths, modules []string) int64 {
 	}
 	if want[ModKeepalive] {
 		addPath(paths.KeepaliveRoot)
+		addPath(paths.KeepalivePluginsDir)
 	}
 	if want[ModProxy] {
 		addPath(paths.XrayConfig)
@@ -552,6 +561,9 @@ func BuildEncryptedBackup(ctx context.Context, args BuildEncryptedBackupArgs) (M
 				if err := w.addFile(args.Paths.WebDAVEnv, "modules/drive/rclone/webdav.env", ModDrive); err != nil {
 					return err
 				}
+				if err := w.addFile(args.Paths.WebDAVHtpasswd, "modules/drive/rclone/webdav.htpasswd", ModDrive); err != nil {
+					return err
+				}
 				if err := w.addFile(args.Paths.OpenListConfig, "modules/drive/openlist/config.json", ModDrive); err != nil {
 					return err
 				}
@@ -581,6 +593,9 @@ func BuildEncryptedBackup(ctx context.Context, args BuildEncryptedBackupArgs) (M
 				if err := w.addDir(args.Paths.KeepaliveRoot, "modules/keepalive/profiles", ModKeepalive, func(rel string, d fs.DirEntry) bool {
 					return isKeepaliveCachePath(rel)
 				}, nil); err != nil {
+					return err
+				}
+				if err := w.addDir(args.Paths.KeepalivePluginsDir, "modules/keepalive/templates", ModKeepalive, nil, nil); err != nil {
 					return err
 				}
 			}
@@ -672,6 +687,15 @@ func BuildEncryptedBackup(ctx context.Context, args BuildEncryptedBackupArgs) (M
 	return manifest, sizeBytes, shaHex, nil
 }
 
+func hasDotDotSegment(slashPath string) bool {
+	for _, seg := range strings.Split(slashPath, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 // DecryptAndExtract 解密备份包到指定目录并返回 manifest.json（严格防路径穿越与 symlink 攻击）。
 func DecryptAndExtract(ctx context.Context, encPath, password, extractDir string) (Manifest, error) {
 	f, err := os.Open(encPath)
@@ -698,11 +722,21 @@ func DecryptAndExtract(ctx context.Context, encPath, password, extractDir string
 		decErrCh <- err
 	}()
 
+	var stopOnce sync.Once
+	var decErr error
+	stopDec := func() error {
+		stopOnce.Do(func() {
+			_ = pr.Close()
+			decErr = <-decErrCh
+		})
+		return decErr
+	}
+	defer func() { _ = stopDec() }()
+
 	gz, gzErr := gzip.NewReader(pr)
 	if gzErr != nil {
-		_ = pr.Close()
-		if decErr := <-decErrCh; decErr != nil {
-			return Manifest{}, decErr
+		if derr := stopDec(); derr != nil {
+			return Manifest{}, derr
 		}
 		return Manifest{}, fmt.Errorf("解压备份流失败: %w", gzErr)
 	}
@@ -714,8 +748,7 @@ func DecryptAndExtract(ctx context.Context, encPath, password, extractDir string
 
 	for {
 		if err := ctx.Err(); err != nil {
-			_ = pr.Close()
-			<-decErrCh
+			_ = stopDec()
 			return Manifest{}, err
 		}
 		hdr, err := tr.Next()
@@ -723,16 +756,14 @@ func DecryptAndExtract(ctx context.Context, encPath, password, extractDir string
 			break
 		}
 		if err != nil {
-			_ = pr.Close()
-			if decErr := <-decErrCh; decErr != nil {
-				return Manifest{}, decErr
+			if derr := stopDec(); derr != nil {
+				return Manifest{}, derr
 			}
 			return Manifest{}, fmt.Errorf("读取备份归档失败: %w", err)
 		}
 		name := filepath.ToSlash(hdr.Name)
-		if strings.HasPrefix(name, "/") || strings.Contains(name, "..") {
-			_ = pr.Close()
-			<-decErrCh
+		if strings.HasPrefix(name, "/") || hasDotDotSegment(name) {
+			_ = stopDec()
 			return Manifest{}, fmt.Errorf("检测到非法归档路径，已拦截：%s", hdr.Name)
 		}
 		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
@@ -741,8 +772,7 @@ func DecryptAndExtract(ctx context.Context, encPath, password, extractDir string
 		target := filepath.Join(cleanRoot, filepath.FromSlash(name))
 		rel, rerr := filepath.Rel(cleanRoot, target)
 		if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			_ = pr.Close()
-			<-decErrCh
+			_ = stopDec()
 			return Manifest{}, fmt.Errorf("检测到路径穿越风险，已拦截：%s", hdr.Name)
 		}
 		if hdr.Typeflag == tar.TypeDir {
@@ -777,9 +807,8 @@ func DecryptAndExtract(ctx context.Context, encPath, password, extractDir string
 	}
 
 	_ = gz.Close()
-	_ = pr.Close()
-	if decErr := <-decErrCh; decErr != nil {
-		return Manifest{}, decErr
+	if derr := stopDec(); derr != nil {
+		return Manifest{}, derr
 	}
 	if !foundManifest {
 		return Manifest{}, errors.New("备份包中缺少 manifest.json 元信息")

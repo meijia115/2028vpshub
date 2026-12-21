@@ -24,7 +24,20 @@ func ensureParentDir(dir string) string {
 	return d
 }
 
+func removeSQLiteSidecars(dbPath string) {
+	if strings.TrimSpace(dbPath) == "" {
+		return
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		_ = os.Remove(dbPath + suffix)
+	}
+}
+
 func atomicWriteFile(dstPath, srcPath string, perm os.FileMode) error {
+	return atomicWriteFileWithDirPerm(dstPath, srcPath, perm, 0o755)
+}
+
+func atomicWriteFileWithDirPerm(dstPath, srcPath string, perm, dirPerm os.FileMode) error {
 	data, err := os.ReadFile(srcPath)
 	if err != nil {
 		return err
@@ -36,14 +49,41 @@ func atomicWriteFile(dstPath, srcPath string, perm os.FileMode) error {
 			perm = 0o600
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+	if dirPerm == 0 {
+		dirPerm = 0o755
+	}
+	parent := filepath.Dir(dstPath)
+	if err := os.MkdirAll(parent, dirPerm); err != nil {
 		return err
+	}
+	if dirPerm == 0o700 {
+		_ = os.Chmod(parent, 0o700)
 	}
 	return atomic.AtomicWriteAndReload(atomic.WriteOptions{
 		Path:    dstPath,
 		Content: data,
 		Perm:    perm,
 	})
+}
+
+func copyFileStream(srcPath, dstPath string, perm os.FileMode) error {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 func copyDirContents(srcDir, dstDir string, forceDirPerm os.FileMode) error {
@@ -63,6 +103,9 @@ func copyDirContents(srcDir, dstDir string, forceDirPerm os.FileMode) error {
 	}
 	if err := os.MkdirAll(dstDir, dirPerm); err != nil {
 		return err
+	}
+	if forceDirPerm != 0 {
+		_ = os.Chmod(dstDir, forceDirPerm)
 	}
 	return filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {

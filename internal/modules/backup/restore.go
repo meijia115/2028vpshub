@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -32,12 +33,135 @@ type RestoreOptions struct {
 	Actor          string
 	ClientIP       string
 	// 可注入钩子（便于免 root 单元测试）
-	PublicIPFn    func(ctx context.Context) string
-	InstallAppFn  func(ctx context.Context, appID, sourceOverride string) error
-	PGRestoreFn   func(ctx context.Context, dbURL, dumpPath string) error
-	ServiceCtrlFn func(ctx context.Context, unit string) ServiceCheckItem
+	PublicIPFn     func(ctx context.Context) string
+	InstallAppFn   func(ctx context.Context, appID, sourceOverride string) error
+	PGRestoreFn    func(ctx context.Context, dbURL, dumpPath string) error
+	StopServiceFn  func(ctx context.Context, unit string) error
+	DaemonReloadFn func(ctx context.Context) error
+	ServiceCtrlFn  func(ctx context.Context, unit string) ServiceCheckItem
 	FirewallSyncFn func(ctx context.Context) error
-	Logf          func(format string, args ...any)
+	Logf           func(format string, args ...any)
+}
+
+func defaultStopService(ctx context.Context, unit string) error {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return nil
+	}
+	listCmd := exec.CommandContext(ctx, "systemctl", "list-unit-files", unit)
+	if out, err := listCmd.CombinedOutput(); err != nil || !strings.Contains(string(out), unit) {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "systemctl", "stop", unit)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("停止服务 %s 失败: %v (%s)", unit, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func defaultDaemonReload(ctx context.Context) error {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "systemctl", "daemon-reload")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl daemon-reload 失败: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+type rollbackEntry struct {
+	dstPath  string
+	snapPath string
+	existed  bool
+	isDir    bool
+	perm     os.FileMode
+}
+
+type restoreRollback struct {
+	root          string
+	entries       []rollbackEntry
+	seen          map[string]bool
+	panelSnapPath string
+	panelLive     bool
+}
+
+func newRestoreRollback(root string) *restoreRollback {
+	return &restoreRollback{
+		root: root,
+		seen: map[string]bool{},
+	}
+}
+
+func (rb *restoreRollback) snapshotPath(dst string) {
+	if rb == nil || strings.TrimSpace(dst) == "" {
+		return
+	}
+	clean := filepath.Clean(dst)
+	if rb.seen[clean] {
+		return
+	}
+	rb.seen[clean] = true
+	info, err := os.Stat(clean)
+	if err != nil {
+		if os.IsNotExist(err) {
+			rb.entries = append(rb.entries, rollbackEntry{dstPath: clean, existed: false})
+		}
+		return
+	}
+	snapPath := filepath.Join(rb.root, fmt.Sprintf("entry-%d", len(rb.entries)))
+	if info.IsDir() {
+		if err := copyDirContents(clean, snapPath, 0); err != nil {
+			return
+		}
+		rb.entries = append(rb.entries, rollbackEntry{
+			dstPath:  clean,
+			snapPath: snapPath,
+			existed:  true,
+			isDir:    true,
+			perm:     info.Mode().Perm(),
+		})
+		return
+	}
+	if err := copyFileStream(clean, snapPath, info.Mode().Perm()); err != nil {
+		return
+	}
+	rb.entries = append(rb.entries, rollbackEntry{
+		dstPath:  clean,
+		snapPath: snapPath,
+		existed:  true,
+		isDir:    false,
+		perm:     info.Mode().Perm(),
+	})
+}
+
+func (rb *restoreRollback) restoreAll(ctx context.Context, liveStore *store.Store, panelDBPath, keepBackupCfgRaw string, logf func(string, ...any)) {
+	if rb == nil {
+		return
+	}
+	logf("检测到还原步骤失败，正在自动回滚已覆盖的文件与数据库...")
+	if rb.panelLive && rb.panelSnapPath != "" && fileExists(rb.panelSnapPath) && liveStore != nil {
+		if err := restorePanelDB(ctx, liveStore, rb.panelSnapPath, panelDBPath, keepBackupCfgRaw); err != nil {
+			logf("[警告] 回滚面板数据库失败: %v", err)
+		}
+	}
+	for i := len(rb.entries) - 1; i >= 0; i-- {
+		e := rb.entries[i]
+		if !e.existed {
+			_ = os.RemoveAll(e.dstPath)
+			continue
+		}
+		if e.isDir {
+			_ = os.RemoveAll(e.dstPath)
+			if err := copyDirContents(e.snapPath, e.dstPath, e.perm); err != nil {
+				logf("[警告] 回滚目录 %s 失败: %v", e.dstPath, err)
+			}
+			continue
+		}
+		removeSQLiteSidecars(e.dstPath)
+		if err := atomicWriteFile(e.dstPath, e.snapPath, e.perm); err != nil {
+			logf("[警告] 回滚文件 %s 失败: %v", e.dstPath, err)
+		}
+	}
 }
 
 func defaultPGRestore(ctx context.Context, dbURL, dumpPath string) error {
@@ -145,9 +269,18 @@ func ExecuteRestore(ctx context.Context, paths Paths, st *store.Store, opts Rest
 	report := RestoreReport{
 		ArchiveName:     filepath.Base(opts.ArchivePath),
 		OldIP:           strings.TrimSpace(manifest.PublicIP),
+		SourceArch:      strings.TrimSpace(manifest.Arch),
+		TargetArch:      runtime.GOARCH,
 		RestoredModules: toRestore,
 		ServiceChecks:   make([]ServiceCheckItem, 0),
 		DNSChecklist:    make([]DNSChecklistItem, 0),
+	}
+	if report.SourceArch != "" && report.TargetArch != "" && !strings.EqualFold(report.SourceArch, report.TargetArch) {
+		report.CrossArch = true
+		msg := fmt.Sprintf("检测到跨架构迁移（备份源：%s → 当前主机：%s）。配置文件可通用恢复，请确保已安装的程序二进制均为 %s 架构（建议开启自动补装或通过软件商城重装）。",
+			report.SourceArch, report.TargetArch, report.TargetArch)
+		logf("[提示] %s", msg)
+		report.Warnings = append(report.Warnings, msg)
 	}
 
 	// 1. 新机自动补装缺失的已用软件（绝不静默切源）
@@ -183,7 +316,108 @@ func ExecuteRestore(ctx context.Context, paths Paths, st *store.Store, opts Rest
 		}
 	}
 
-	// 2. 按依赖顺序恢复文件与数据库
+	// 2. 还原前创建本地回滚快照（任一关键步骤失败自动回滚）
+	rollbackDir := filepath.Join(tmpDir, "_rollback")
+	_ = os.MkdirAll(rollbackDir, 0o700)
+	rb := newRestoreRollback(rollbackDir)
+	var savedBackupCfgRaw string
+	if want[ModCerts] {
+		rb.snapshotPath(paths.AcmeHome)
+		rb.snapshotPath(paths.SSLDir)
+	}
+	if want[ModPanel] {
+		if st != nil {
+			savedBackupCfgRaw, _, _ = st.GetSetting(ctx, SettingKeyConfig)
+			if fileExists(paths.PanelDB) {
+				snapDB := filepath.Join(rollbackDir, "panel-rollback.db")
+				if err := HotBackupSQLite(ctx, paths.PanelDB, snapDB); err == nil {
+					rb.panelSnapPath = snapDB
+					rb.panelLive = true
+				}
+			}
+		} else {
+			rb.snapshotPath(paths.PanelDB)
+		}
+		rb.snapshotPath(paths.PanelTLSDir)
+	}
+	if want[ModSites] {
+		rb.snapshotPath(paths.WebRoot)
+		rb.snapshotPath(paths.Caddyfile)
+		rb.snapshotPath(paths.PHPDir)
+	}
+	if want[ModDrive] {
+		rb.snapshotPath(paths.TeldriveConfig)
+		rb.snapshotPath(paths.RcloneConfig)
+		rb.snapshotPath(paths.WebDAVEnv)
+		rb.snapshotPath(paths.WebDAVHtpasswd)
+		rb.snapshotPath(paths.OpenListConfig)
+		rb.snapshotPath(paths.OpenListDB)
+		rb.snapshotPath(paths.Aria2Config)
+		rb.snapshotPath(paths.Aria2Session)
+	}
+	if want[ModKeepalive] {
+		rb.snapshotPath(paths.KeepaliveRoot)
+		rb.snapshotPath(paths.KeepalivePluginsDir)
+	}
+	if want[ModProxy] {
+		rb.snapshotPath(paths.XrayConfig)
+		rb.snapshotPath(paths.HysteriaConfig)
+		rb.snapshotPath(paths.HysteriaNFT)
+	}
+	if want[ModRouting] {
+		rb.snapshotPath(paths.DaeConfig)
+		rb.snapshotPath(paths.DaeCDNDat)
+	}
+	if want[ModFirewall] {
+		rb.snapshotPath(paths.FirewallNFT)
+	}
+
+	stopFn := opts.StopServiceFn
+	if stopFn == nil && opts.StartServices {
+		stopFn = defaultStopService
+	}
+	stoppedUnits := make([]string, 0, 6)
+	stopUnit := func(unit string) {
+		if stopFn == nil {
+			return
+		}
+		logf("正在停止服务 %s 以安全覆盖数据文件...", unit)
+		if err := stopFn(ctx, unit); err != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("停止 %s 警告：%s", unit, err.Error()))
+		} else {
+			stoppedUnits = append(stoppedUnits, unit)
+		}
+	}
+	restartStoppedOnRollback := func() {
+		if len(stoppedUnits) == 0 {
+			return
+		}
+		ctrlFn := opts.ServiceCtrlFn
+		if ctrlFn == nil {
+			ctrlFn = defaultServiceCtrl
+		}
+		for _, u := range stoppedUnits {
+			_ = ctrlFn(ctx, u)
+		}
+	}
+	failWithRollback := func(err error) (RestoreReport, error) {
+		rb.restoreAll(ctx, st, paths.PanelDB, savedBackupCfgRaw, logf)
+		restartStoppedOnRollback()
+		return report, err
+	}
+
+	// 2.0 覆盖 DB/Session 前先停相关服务
+	if want[ModSites] {
+		stopUnit("php8.3-fpm.service")
+		stopUnit("caddy.service")
+	}
+	if want[ModDrive] {
+		stopUnit("openlist.service")
+		stopUnit("aria2.service")
+		stopUnit("rclone-webdav.service")
+		stopUnit("teldrive.service")
+	}
+
 	// 2.1 SSL 证书与 DNS 凭证
 	if want[ModCerts] {
 		logf("正在恢复 SSL 证书与 acme.sh 凭证...")
@@ -196,25 +430,31 @@ func ExecuteRestore(ctx context.Context, paths Paths, st *store.Store, opts Rest
 	}
 
 	// 2.2 面板配置与安全（保存当前备份目标配置以免回滚后丢失新机配置）
-	var savedBackupCfgRaw string
 	if want[ModPanel] {
 		logf("正在恢复面板数据库与自签 TLS 证书...")
-		if st != nil {
-			savedBackupCfgRaw, _, _ = st.GetSetting(ctx, SettingKeyConfig)
-		}
 		if err := restorePanelDB(ctx, st, filepath.Join(tmpDir, "modules/panel/vpshub.db"), paths.PanelDB, savedBackupCfgRaw); err != nil {
-			return report, fmt.Errorf("恢复面板数据库失败: %w", err)
+			return failWithRollback(fmt.Errorf("恢复面板数据库失败: %w", err))
 		}
-		if err := copyDirContents(filepath.Join(tmpDir, "modules/panel/tls"), paths.PanelTLSDir, 0); err != nil {
+		if err := copyDirContents(filepath.Join(tmpDir, "modules/panel/tls"), paths.PanelTLSDir, 0o700); err != nil {
 			report.Warnings = append(report.Warnings, "恢复面板自签证书出现警告: "+err.Error())
 		}
+		report.PanelRestartRequired = true
+		report.Warnings = append(report.Warnings, "已恢复面板数据库或 TLS 证书，请执行 vps_restart 或 systemctl restart vpshub.service 以使内存配置、端口与证书彻底生效。")
 	}
 
-	// 2.3 网站文件与 SQLite 数据库
+	// 2.3 网站文件与 SQLite 数据库（清理目标站点库残留 WAL/SHM/Journal）
 	if want[ModSites] {
 		logf("正在恢复网站文件、SQLite 热备快照、Caddyfile 与 PHP 8.3 配置...")
-		if err := copyDirContents(filepath.Join(tmpDir, "modules/sites/www"), paths.WebRoot, 0); err != nil {
-			return report, fmt.Errorf("恢复网站文件失败: %w", err)
+		srcWWW := filepath.Join(tmpDir, "modules/sites/www")
+		if sqlites, _ := ScanSQLiteFiles(srcWWW, map[string]bool{"_acme": true}); len(sqlites) > 0 {
+			for _, sf := range sqlites {
+				if rel, rerr := filepath.Rel(srcWWW, sf); rerr == nil {
+					removeSQLiteSidecars(filepath.Join(paths.WebRoot, rel))
+				}
+			}
+		}
+		if err := copyDirContents(srcWWW, paths.WebRoot, 0); err != nil {
+			return failWithRollback(fmt.Errorf("恢复网站文件失败: %w", err))
 		}
 		if src := filepath.Join(tmpDir, "modules/sites/Caddyfile"); fileExists(src) {
 			if err := atomicWriteFile(paths.Caddyfile, src, 0o644); err != nil {
@@ -229,27 +469,36 @@ func ExecuteRestore(ctx context.Context, paths Paths, st *store.Store, opts Rest
 	// 2.4 TG 网盘与离线下载
 	var driveMeta DriveBackupMeta
 	if want[ModDrive] {
-		logf("正在恢复 TG 网盘（Teldrive 2.0 密钥/配置、Rclone、OpenList 与 Aria2）...")
+		logf("正在恢复 TG 网盘（Teldrive 2.0 密钥/配置、Rclone/htpasswd、OpenList 与 Aria2）...")
 		if b, err := os.ReadFile(filepath.Join(tmpDir, "modules/drive/drive-meta.json")); err == nil {
 			_ = json.Unmarshal(b, &driveMeta)
 		}
 		copyPairs := []struct {
-			src  string
-			dst  string
-			perm os.FileMode
+			src      string
+			dst      string
+			perm     os.FileMode
+			critical bool
+			sqliteDB bool
 		}{
-			{"modules/drive/teldrive/config.toml", paths.TeldriveConfig, 0o600},
-			{"modules/drive/rclone/rclone.conf", paths.RcloneConfig, 0o600},
-			{"modules/drive/rclone/webdav.env", paths.WebDAVEnv, 0o600},
-			{"modules/drive/openlist/config.json", paths.OpenListConfig, 0o600},
-			{"modules/drive/openlist/data.db", paths.OpenListDB, 0o600},
-			{"modules/drive/aria2/aria2.conf", paths.Aria2Config, 0o600},
-			{"modules/drive/aria2/aria2.session", paths.Aria2Session, 0o600},
+			{"modules/drive/teldrive/config.toml", paths.TeldriveConfig, 0o600, false, false},
+			{"modules/drive/rclone/rclone.conf", paths.RcloneConfig, 0o600, false, false},
+			{"modules/drive/rclone/webdav.env", paths.WebDAVEnv, 0o600, false, false},
+			{"modules/drive/rclone/webdav.htpasswd", paths.WebDAVHtpasswd, 0o600, false, false},
+			{"modules/drive/openlist/config.json", paths.OpenListConfig, 0o600, false, false},
+			{"modules/drive/openlist/data.db", paths.OpenListDB, 0o600, true, true},
+			{"modules/drive/aria2/aria2.conf", paths.Aria2Config, 0o600, false, false},
+			{"modules/drive/aria2/aria2.session", paths.Aria2Session, 0o600, false, false},
 		}
 		for _, pair := range copyPairs {
 			src := filepath.Join(tmpDir, pair.src)
 			if fileExists(src) {
+				if pair.sqliteDB {
+					removeSQLiteSidecars(pair.dst)
+				}
 				if err := atomicWriteFile(pair.dst, src, pair.perm); err != nil {
+					if pair.critical {
+						return failWithRollback(fmt.Errorf("恢复关键文件 %s 失败: %w", pair.dst, err))
+					}
 					report.Warnings = append(report.Warnings, fmt.Sprintf("恢复 %s 失败: %v", pair.dst, err))
 				}
 			}
@@ -270,25 +519,30 @@ func ExecuteRestore(ctx context.Context, paths Paths, st *store.Store, opts Rest
 		}
 	}
 
-	// 2.5 网站保活隔离区
+	// 2.5 网站保活隔离区与自定义模板
 	if want[ModKeepalive] {
-		logf("正在恢复去缓存后的保活浏览器隔离区（含 Cookie 与 identity.json）...")
+		logf("正在恢复去缓存后的保活浏览器隔离区（含 Cookie、identity.json 与自定义模板）...")
 		if err := copyDirContents(filepath.Join(tmpDir, "modules/keepalive/profiles"), paths.KeepaliveRoot, 0o700); err != nil {
 			report.Warnings = append(report.Warnings, "恢复保活隔离区出现警告: "+err.Error())
+		}
+		if err := copyDirContents(filepath.Join(tmpDir, "modules/keepalive/templates"), paths.KeepalivePluginsDir, 0o755); err != nil {
+			report.Warnings = append(report.Warnings, "恢复自定义保活模板出现警告: "+err.Error())
 		}
 	}
 
 	// 2.6 代理服务（Xray / Hysteria 2）
 	if want[ModProxy] {
-		logf("正在恢复 Xray 443 与 Hysteria 2 配置...")
+		logf("正在恢复 Xray 443 与 Hysteria 2 配置（锁定 Hy2 0600 权限）...")
 		if src := filepath.Join(tmpDir, "modules/proxy/xray-config.json"); fileExists(src) {
 			if err := atomicWriteFile(paths.XrayConfig, src, 0o644); err != nil {
 				report.Warnings = append(report.Warnings, "恢复 Xray 配置失败: "+err.Error())
 			}
 		}
 		if src := filepath.Join(tmpDir, "modules/proxy/hysteria-config.yaml"); fileExists(src) {
-			if err := atomicWriteFile(paths.HysteriaConfig, src, 0o640); err != nil {
+			if err := atomicWriteFile(paths.HysteriaConfig, src, 0o600); err != nil {
 				report.Warnings = append(report.Warnings, "恢复 Hysteria 2 配置失败: "+err.Error())
+			} else {
+				_ = os.Chmod(paths.HysteriaConfig, 0o600)
 			}
 		}
 		if src := filepath.Join(tmpDir, "modules/proxy/hysteria_porthopping.nft"); fileExists(src) {
@@ -298,18 +552,18 @@ func ExecuteRestore(ctx context.Context, paths Paths, st *store.Store, opts Rest
 		}
 	}
 
-	// 2.7 dae 透明分流（严格 0600 权限）
+	// 2.7 dae 透明分流（严格目录 0700、配置 0600 权限）
 	if want[ModRouting] {
-		logf("正在恢复 dae 透明分流配置并锁定 0600 权限...")
+		logf("正在恢复 dae 透明分流配置并锁定目录 0700 / 文件 0600 权限...")
 		if src := filepath.Join(tmpDir, "modules/routing/config.dae"); fileExists(src) {
-			if err := atomicWriteFile(paths.DaeConfig, src, 0o600); err != nil {
+			if err := atomicWriteFileWithDirPerm(paths.DaeConfig, src, 0o600, 0o700); err != nil {
 				report.Warnings = append(report.Warnings, "恢复 dae 配置失败: "+err.Error())
 			} else {
 				_ = os.Chmod(paths.DaeConfig, 0o600)
 			}
 		}
 		if src := filepath.Join(tmpDir, "modules/routing/cdn.dat"); fileExists(src) {
-			if err := atomicWriteFile(paths.DaeCDNDat, src, 0o644); err != nil {
+			if err := atomicWriteFileWithDirPerm(paths.DaeCDNDat, src, 0o644, 0o700); err != nil {
 				report.Warnings = append(report.Warnings, "恢复 cdn.dat 失败: "+err.Error())
 			}
 		}
@@ -371,8 +625,15 @@ func ExecuteRestore(ctx context.Context, paths Paths, st *store.Store, opts Rest
 		}
 	}
 
-	// 4. 依次启动/重载相关服务并输出逐项自检报告
+	// 4. 先 daemon-reload 再依次启动/重载相关服务并输出逐项自检报告
 	if opts.StartServices {
+		reloadFn := opts.DaemonReloadFn
+		if reloadFn == nil {
+			reloadFn = defaultDaemonReload
+		}
+		if err := reloadFn(ctx); err != nil {
+			report.Warnings = append(report.Warnings, "执行 systemctl daemon-reload 警告："+err.Error())
+		}
 		ctrlFn := opts.ServiceCtrlFn
 		if ctrlFn == nil {
 			ctrlFn = defaultServiceCtrl
@@ -440,7 +701,7 @@ func unitsForModules(want map[string]bool) []string {
 		add("postgresql.service")
 	}
 	if want[ModSites] {
-		add("php-fpm.service")
+		add("php8.3-fpm.service")
 		add("caddy.service")
 	}
 	if want[ModProxy] {
@@ -575,9 +836,10 @@ func restorePanelDB(ctx context.Context, liveStore *store.Store, srcDBPath, dstD
 	if !fileExists(srcDBPath) {
 		return nil
 	}
-	// 如果没有 liveStore（例如 CLI 离线还原），直接原子替换文件
+	// 如果没有 liveStore（例如 CLI 离线还原），先清理旧 WAL/SHM/Journal 再原子替换文件
 	if liveStore == nil {
-		return atomicWriteFile(dstDBPath, srcDBPath, 0o600)
+		removeSQLiteSidecars(dstDBPath)
+		return atomicWriteFileWithDirPerm(dstDBPath, srcDBPath, 0o600, 0o700)
 	}
 	srcStore, err := store.Open(srcDBPath)
 	if err != nil {
@@ -606,21 +868,31 @@ func restorePanelDB(ctx context.Context, liveStore *store.Store, srcDBPath, dstD
 		}
 	}
 
-	// 2. 合并业务表（sites / certificates / dns_credentials / firewall_rules / keepalive_tasks）
+	// 2. 合并业务表（sites / certificates / dns_credentials / firewall_rules / keepalive_tasks / recovery_codes / traffic_cycles）
 	mergeTables := []struct {
-		table string
-		cols  string
+		table        string
+		cols         string
+		fallbackCols string
 	}{
-		{"dns_credentials", "id, root_domain, provider, label, secrets_json, created_at, updated_at"},
-		{"certificates", "id, domain, alt_domains, root_domain, method, dns_provider, dns_credential_id, key_type, cert_path, key_path, status, last_log, last_issued_at, last_renewed_at, created_at, updated_at"},
-		{"sites", "id, domain, mode, enabled, root_dir, cert_domain, cert_path, key_path, rewrite_template, rewrite_custom, php_upload_mb, php_timeout_sec, proxy_template, proxy_upstream, proxy_insecure_skip_verify, proxy_flush_interval, proxy_read_timeout_sec, proxy_write_timeout_sec, proxy_max_body_mb, proxy_headers_json, is_panel, notes, created_at, updated_at"},
-		{"firewall_rules", "id, protocol, port_spec, action, comment, created_at"},
-		{"keepalive_tasks", "id, name, template_id, enabled, schedule_mode, schedule_days_json, window_start, window_end, credentials_json, steps_override_json, check_url_override, last_run_at, last_status, last_message, last_reused_session, next_run_at, defer_count, created_at, updated_at"},
+		{"dns_credentials", "id, root_domain, provider, label, secrets_json, created_at, updated_at", ""},
+		{"certificates", "id, domain, alt_domains, root_domain, method, dns_provider, dns_credential_id, key_type, cert_path, key_path, status, last_log, last_issued_at, last_renewed_at, created_at, updated_at", ""},
+		{"sites", "id, domain, mode, enabled, root_dir, cert_domain, cert_path, key_path, rewrite_template, rewrite_custom, php_upload_mb, php_timeout_sec, proxy_template, proxy_upstream, proxy_insecure_skip_verify, proxy_flush_interval, proxy_read_timeout_sec, proxy_write_timeout_sec, proxy_max_body_mb, proxy_headers_json, is_panel, notes, created_at, updated_at", ""},
+		{"firewall_rules", "id, protocol, port_spec, action, comment, created_at", ""},
+		{"recovery_codes", "id, code_hash, used_at", ""},
+		{"traffic_cycles", "cycle_key, iface, accumulated_tx_bytes, last_kernel_tx_bytes, last_sampled_at, alerted_thresholds, guard_triggered, guard_action, updated_at", ""},
+		{
+			"keepalive_tasks",
+			"id, name, template_id, enabled, schedule_mode, schedule_days_json, interval_days, day_of_month, window_start, window_end, credentials_json, steps_override_json, check_url_override, last_run_at, last_status, last_message, last_reused_session, next_run_at, defer_count, created_at, updated_at",
+			"id, name, template_id, enabled, schedule_mode, schedule_days_json, window_start, window_end, credentials_json, steps_override_json, check_url_override, last_run_at, last_status, last_message, last_reused_session, next_run_at, defer_count, created_at, updated_at",
+		},
 	}
 
 	for _, mt := range mergeTables {
 		if err := copySQLiteTable(ctx, srcStore.DB(), liveStore.DB(), mt.table, mt.cols); err != nil {
-			// 旧备份可能没有新表（如 keepalive_tasks），忽略缺表错误
+			if mt.fallbackCols != "" {
+				_ = copySQLiteTable(ctx, srcStore.DB(), liveStore.DB(), mt.table, mt.fallbackCols)
+			}
+			// 旧备份可能没有新表（如 keepalive_tasks / traffic_cycles / recovery_codes），忽略缺表错误
 			continue
 		}
 	}

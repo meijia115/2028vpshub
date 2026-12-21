@@ -78,8 +78,8 @@ var AllModules = []ModuleMeta{
 	{ID: ModCerts, Label: "SSL 证书与 DNS 凭证", Description: "acme.sh（含根域名 DNS API 凭证与续签信息）及 /etc/ssl/vpshub 证书目录", DefaultOn: true},
 	{ID: ModPanel, Label: "面板配置与安全", Description: "原生热备后的 vpshub.db（站点、证书记录、代理/分流元数据、保活任务、防火墙与安全设置）与自签 tls/", DefaultOn: true},
 	{ID: ModSites, Label: "网站文件与 SQLite", Description: "/var/www 全部站点（排除 _acme，所有 .db/.sqlite/.sqlite3 先做原生热备）、Caddyfile、PHP 8.3 配置", DefaultOn: true},
-	{ID: ModDrive, Label: "TG 网盘与离线下载", Description: "Teldrive config.toml（含 signing-key/data-key）、PG 快照或外部连接串、rclone.conf、webdav.env、OpenList 配置与热备 data.db、Aria2 配置", DefaultOn: true},
-	{ID: ModKeepalive, Label: "网站保活隔离区", Description: "去缓存后的独立浏览器隔离区（保留 Cookie、LocalStorage 与 identity.json 固定设备指纹）", DefaultOn: true},
+	{ID: ModDrive, Label: "TG 网盘与离线下载", Description: "Teldrive config.toml（含 signing-key/data-key）、PG 快照或外部连接串、rclone.conf、webdav.env、webdav.htpasswd、OpenList 配置与热备 data.db、Aria2 配置", DefaultOn: true},
+	{ID: ModKeepalive, Label: "网站保活隔离区", Description: "去缓存后的独立浏览器隔离区（保留 Cookie、LocalStorage、identity.json 与自定义保活模板 /etc/vpshub/keepalive-templates）", DefaultOn: true},
 	{ID: ModProxy, Label: "代理服务（Xray / Hy2）", Description: "Xray 443 配置、Hysteria 2 配置与端口跳跃 nftables 表", DefaultOn: true},
 	{ID: ModRouting, Label: "dae 透明分流", Description: "/etc/dae/config.dae（还原自动锁定 0600）与 cdn.dat", DefaultOn: true},
 	{ID: ModFirewall, Label: "防火墙规则", Description: "/etc/nftables.d/vpshub.nft（还原时强制重新锁定新机 SSH 与面板端口防锁死）", DefaultOn: true},
@@ -480,15 +480,19 @@ type DNSChecklistItem struct {
 
 // RestoreReport 为新机搬家或模块回滚完成后返回的完整报告。
 type RestoreReport struct {
-	ArchiveName     string             `json:"archive_name"`
-	OldIP           string             `json:"old_ip"`
-	NewIP           string             `json:"new_ip"`
-	IPReplaced      bool               `json:"ip_replaced"`
-	RestoredModules []string           `json:"restored_modules"`
-	InstalledApps   []string           `json:"installed_apps"`
-	SkippedApps     []string           `json:"skipped_apps,omitempty"`
-	ServiceChecks   []ServiceCheckItem `json:"service_checks"`
-	DNSChecklist    []DNSChecklistItem `json:"dns_checklist"`
-	Warnings        []string           `json:"warnings,omitempty"`
-	CompletedAt     string             `json:"completed_at"`
+	ArchiveName          string             `json:"archive_name"`
+	OldIP                string             `json:"old_ip"`
+	NewIP                string             `json:"new_ip"`
+	IPReplaced           bool               `json:"ip_replaced"`
+	SourceArch           string             `json:"source_arch,omitempty"`
+	TargetArch           string             `json:"target_arch,omitempty"`
+	CrossArch            bool               `json:"cross_arch,omitempty"`
+	PanelRestartRequired bool               `json:"panel_restart_required,omitempty"`
+	RestoredModules      []string           `json:"restored_modules"`
+	InstalledApps        []string           `json:"installed_apps"`
+	SkippedApps          []string           `json:"skipped_apps,omitempty"`
+	ServiceChecks        []ServiceCheckItem `json:"service_checks"`
+	DNSChecklist         []DNSChecklistItem `json:"dns_checklist"`
+	Warnings             []string           `json:"warnings,omitempty"`
+	CompletedAt          string             `json:"completed_at"`
 }
