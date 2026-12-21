@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -1049,6 +1050,167 @@ func TestAsyncJobsSubmitConcurrencyAndPolling(t *testing.T) {
 		}
 		if final.State != "succeeded" || final.Kind != "uninstall" {
 			t.Fatalf("expected uninstall succeeded, got %+v", final)
+		}
+	})
+}
+
+func TestChromiumDetectionConsistency(t *testing.T) {
+	spec, ok := LookupApp("chromium")
+	if !ok {
+		t.Fatal("chromium spec missing")
+	}
+
+	// 1. aptQueryPatterns 必须只检查 chromium 主包，不能把 libnss3/libgbm1/fonts-noto-cjk 算作已安装
+	if pats := aptQueryPatterns(spec); len(pats) != 1 || pats[0] != "chromium" {
+		t.Fatalf("expected aptQueryPatterns(chromium) = [chromium], got %v", pats)
+	}
+
+	// 2. 复现 pro2028 现场：仅系统共享库 libnss3 已安装，无 chromium 主包也无可执行文件 -> 必须判定 Installed=false
+	t.Run("OnlySharedLibInstalled_NotInstalled", func(t *testing.T) {
+		st, aud := newTestStoreAndAudit(t)
+		svc := NewService(st, aud, nil)
+		svc.RootDir = t.TempDir()
+		svc.SysRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "dpkg-query" {
+				return []byte("libnss3\tinstalled\n"), nil
+			}
+			return []byte(""), nil
+		}
+		view := svc.inspectApp(context.Background(), spec, HostFacts{})
+		if view.Installed {
+			t.Fatalf("expected Installed=false when only libnss3 is installed, got %+v", view)
+		}
+	})
+
+	// 3. /usr/bin/chromium 存在但无执行权限 -> 必须判定未安装
+	t.Run("NonExecutableFile_Skipped", func(t *testing.T) {
+		st, aud := newTestStoreAndAudit(t)
+		svc := NewService(st, aud, nil)
+		svc.RootDir = t.TempDir()
+		bin := svc.targetPath("/usr/bin/chromium")
+		if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bin, []byte("\x7fELF-not-exec"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := DetectChromiumBinaryInRoot(svc.RootDir); got != "" {
+			t.Fatalf("expected non-executable file skipped, got %q", got)
+		}
+		if view := svc.inspectApp(context.Background(), spec, HostFacts{}); view.Installed {
+			t.Fatalf("expected Installed=false for non-executable file")
+		}
+	})
+
+	// 4. Snap 包装脚本或指向 /snap/ 的软链 -> 必须跳过
+	t.Run("SnapWrapperAndSymlink_Skipped", func(t *testing.T) {
+		root := t.TempDir()
+		bin := filepath.Join(root, "usr/bin/chromium")
+		if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := DetectChromiumBinaryInRoot(root); got != "" {
+			t.Fatalf("expected snap wrapper skipped, got %q", got)
+		}
+
+		_ = os.Remove(bin)
+		snapTarget := filepath.Join(root, "snap/bin/chromium")
+		if err := os.MkdirAll(filepath.Dir(snapTarget), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(snapTarget, []byte("\x7fELF-snap-bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(snapTarget, bin); err != nil {
+			t.Fatal(err)
+		}
+		if got := DetectChromiumBinaryInRoot(root); got != "" {
+			t.Fatalf("expected symlink to /snap/ skipped, got %q", got)
+		}
+	})
+
+	// 5. 原生 /usr/bin/chromium-browser 即使 dpkg-query 不含 chromium 也应与保活模块一致判定 Installed=true
+	t.Run("AlternateCandidatePath_Installed", func(t *testing.T) {
+		st, aud := newTestStoreAndAudit(t)
+		svc := NewService(st, aud, nil)
+		svc.RootDir = t.TempDir()
+		svc.SysRunner = func(_ context.Context, name string, _ ...string) ([]byte, error) {
+			if name == "dpkg-query" {
+				return []byte("dpkg-query: no packages found matching chromium\n"), errors.New("exit 1")
+			}
+			return []byte(""), nil
+		}
+		alt := svc.targetPath("/usr/bin/chromium-browser")
+		if err := os.MkdirAll(filepath.Dir(alt), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(alt, []byte("\x7fELF-native-browser"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := DetectChromiumBinaryInRoot(svc.RootDir); got != alt {
+			t.Fatalf("expected %q, got %q", alt, got)
+		}
+		if view := svc.inspectApp(context.Background(), spec, HostFacts{}); !view.Installed {
+			t.Fatalf("expected Installed=true for native /usr/bin/chromium-browser")
+		}
+	})
+
+	// 6. LookPath 回退应跳过 Snap 包装脚本并选中可用的原生浏览器
+	t.Run("LookPathFallback_SkipSnapAndPickNative", func(t *testing.T) {
+		tmp := t.TempDir()
+		snapBin := filepath.Join(tmp, "chromium-snap")
+		nativeChrome := filepath.Join(tmp, "google-chrome")
+		if err := os.WriteFile(snapBin, []byte("#!/bin/sh\nsnap run chromium\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(nativeChrome, []byte("\x7fELF-native-chrome"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// 若宿主机本身装有 /usr/bin/chromium 等候选路径，只直接验证 isValidNativeChromiumBinary 与 LookPath 分支
+		if isValidNativeChromiumBinary(snapBin, "") {
+			t.Fatalf("expected snap wrapper rejected by isValidNativeChromiumBinary")
+		}
+		if !isValidNativeChromiumBinary(nativeChrome, "") {
+			t.Fatalf("expected native chrome accepted by isValidNativeChromiumBinary")
+		}
+		if DetectChromiumBinary() == "" {
+			got := detectChromiumBinaryWithLookPath("", func(name string) (string, error) {
+				switch name {
+				case "chromium":
+					return snapBin, nil
+				case "google-chrome":
+					return nativeChrome, nil
+				default:
+					return "", exec.ErrNotFound
+				}
+			})
+			if got != nativeChrome {
+				t.Fatalf("expected LookPath fallback to pick %q, got %q", nativeChrome, got)
+			}
+		}
+	})
+
+	// 7. 卸载残留复核只看 chromium 主包，不会因 libnss3 仍在而被误报 UNINSTALL_FAILED
+	t.Run("UninstallVerification_IgnoresSharedLib", func(t *testing.T) {
+		st, aud := newTestStoreAndAudit(t)
+		svc := NewService(st, aud, nil)
+		svc.RootDir = t.TempDir()
+		svc.SysRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "dpkg-query" {
+				for _, a := range args {
+					if a == "libnss3" {
+						return []byte("libnss3\tinstalled\n"), nil
+					}
+				}
+				return []byte("dpkg-query: no packages found matching chromium\n"), errors.New("exit 1")
+			}
+			return []byte("ok"), nil
+		}
+		if err := svc.UninstallApp(context.Background(), "chromium", false, "admin", "127.0.0.1"); err != nil {
+			t.Fatalf("expected chromium uninstall to succeed when only libnss3 remains, got %v", err)
 		}
 	})
 }

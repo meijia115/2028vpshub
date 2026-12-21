@@ -2,8 +2,6 @@ package keepalive
 
 import (
 	"fmt"
-	"os"
-	"os/exec"
 	"strings"
 
 	"github.com/meijia115/2028vpshub/internal/modules/appstore"
@@ -44,25 +42,10 @@ type EnvCheckResult struct {
 	Items             []EnvCheckItem `json:"items"`
 }
 
-// DetectChromiumBinary 按常见路径与 PATH 探测本地 Chromium 可执行文件。
+// DetectChromiumBinary 复用 appstore 的统一原生 Chromium 探测逻辑，
+// 确保「软件商城 → 保活环境」与「网站自动保活」的检测口径完全一致。
 func DetectChromiumBinary() string {
-	candidates := []string{
-		"/usr/bin/chromium",
-		"/usr/bin/chromium-browser",
-		"/usr/local/bin/chromium",
-		"/snap/bin/chromium",
-	}
-	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p
-		}
-	}
-	for _, name := range []string{"chromium", "chromium-browser", "google-chrome"} {
-		if p, err := exec.LookPath(name); err == nil && strings.TrimSpace(p) != "" {
-			return p
-		}
-	}
-	return ""
+	return appstore.DetectChromiumBinary()
 }
 
 // EvaluateEnvironment 综合物理内存、Swap、磁盘剩余空间与 Chromium 安装状态给出门禁结论。

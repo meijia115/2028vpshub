@@ -491,19 +491,22 @@ func (s *Service) PrecheckApp(id string) (AppSpec, PrecheckResult, HostFacts, er
 }
 
 func (s *Service) inspectApp(ctx context.Context, spec AppSpec, facts HostFacts) AppView {
-	binPath := s.targetPath(spec.BinaryPath)
-	_, statErr := os.Stat(binPath)
-	installed := statErr == nil
+	var detectedChromiumPath string
+	installed := false
+	if spec.ID == "chromium" {
+		// 与 keepalive.DetectChromiumBinary() 共享同一套原生 Chromium 探测口径，
+		// 避免把 libnss3/libgbm1/fonts-noto-cjk 等系统常见共享库误判为 Chromium 已安装。
+		detectedChromiumPath = DetectChromiumBinaryInRoot(s.RootDir)
+		installed = detectedChromiumPath != ""
+	} else {
+		binPath := s.targetPath(spec.BinaryPath)
+		_, statErr := os.Stat(binPath)
+		installed = statErr == nil
 
-	if installed {
 		if spec.InstallKind == InstallKindAPT && (s.SysRunner != nil || s.RootDir == "") {
 			if known, aptInst := s.isAPTInstalled(ctx, spec); known {
 				installed = aptInst
 			}
-		}
-	} else if spec.InstallKind == InstallKindAPT && (s.SysRunner != nil || s.RootDir == "") {
-		if known, aptInst := s.isAPTInstalled(ctx, spec); known {
-			installed = aptInst
 		}
 	}
 
@@ -515,7 +518,11 @@ func (s *Service) inspectApp(ctx context.Context, spec AppSpec, facts HostFacts)
 	}
 
 	if installed {
-		view.InstalledVersion = s.readInstalledVersion(ctx, spec)
+		if spec.ID == "chromium" {
+			view.InstalledVersion = s.readInstalledVersionForPath(ctx, spec, detectedChromiumPath)
+		} else {
+			view.InstalledVersion = s.readInstalledVersion(ctx, spec)
+		}
 		if len(spec.ConfigPaths) > 0 {
 			allExist := true
 			for _, cp := range spec.ConfigPaths {
@@ -548,6 +555,10 @@ func (s *Service) inspectApp(ctx context.Context, spec AppSpec, facts HostFacts)
 }
 
 func (s *Service) readInstalledVersion(ctx context.Context, spec AppSpec) string {
+	return s.readInstalledVersionForPath(ctx, spec, s.targetPath(spec.BinaryPath))
+}
+
+func (s *Service) readInstalledVersionForPath(ctx context.Context, spec AppSpec, binPath string) string {
 	// 优先读取面板维护的版本标记文件（快、零子进程开销、免 root 可测）
 	if s.Store != nil {
 		if ver, ok, err := s.Store.GetSetting(ctx, "appstore.version."+spec.ID); err == nil && ok && strings.TrimSpace(ver) != "" {
@@ -557,7 +568,7 @@ func (s *Service) readInstalledVersion(ctx context.Context, spec AppSpec) string
 	if s.RootDir != "" {
 		return ""
 	}
-	return probeBinaryVersion(ctx, spec, s.targetPath(spec.BinaryPath))
+	return probeBinaryVersion(ctx, spec, binPath)
 }
 
 var versionTokenRe = regexp.MustCompile(`v?\d+\.\d+(?:\.\d+)?[A-Za-z0-9._-]*`)
@@ -565,10 +576,15 @@ var pgVersionRe = regexp.MustCompile(`PostgreSQL\)\s+(\d+\.\d+(?:\.\d+)?)`)
 
 // aptQueryPatterns 返回用于 dpkg-query 判定 APT 软件是否仍处于 installed 状态的包名/通配列表。
 func aptQueryPatterns(spec AppSpec) []string {
-	if spec.ID == "postgresql" {
+	switch spec.ID {
+	case "postgresql":
 		return []string{"postgresql", "postgresql-[0-9]*"}
+	case "chromium":
+		// 仅检查 chromium 主包，防止 libnss3/libgbm1/fonts-noto-cjk 等常见系统共享库造成误判。
+		return []string{"chromium"}
+	default:
+		return spec.APTPackages
 	}
-	return spec.APTPackages
 }
 
 // aptPurgePatterns 返回卸载 APT 软件时用于动态发现已安装关联包的通配列表。
@@ -913,19 +929,12 @@ func (s *Service) verifyNativeChromiumBinary() error {
 	if fi.IsDir() {
 		return fmt.Errorf("%s 异常为目录而非可执行文件", chromiumBinPath)
 	}
-	f, err := os.Open(p)
+	isSnap, err := isSnapChromiumWrapper(p, s.RootDir)
 	if err != nil {
 		return fmt.Errorf("无法读取 %s 以校验是否为 Snap 包装脚本：%w", chromiumBinPath, err)
 	}
-	defer f.Close()
-	buf := make([]byte, 1024)
-	n, _ := f.Read(buf)
-	head := string(buf[:n])
-	if strings.HasPrefix(head, "#!") {
-		lower := strings.ToLower(head)
-		if strings.Contains(lower, "/snap/") || strings.Contains(lower, "snap run") || strings.Contains(lower, "snap install") || strings.Contains(lower, "requires the chromium snap") {
-			return fmt.Errorf("检测到 %s 为 Snap 包装脚本而非原生 .deb 二进制，已拦截（Snap 沙盒会阻断保活隔离区访问）", chromiumBinPath)
-		}
+	if isSnap {
+		return fmt.Errorf("检测到 %s 为 Snap 包装脚本而非原生 .deb 二进制，已拦截（Snap 沙盒会阻断保活隔离区访问）", chromiumBinPath)
 	}
 	return nil
 }

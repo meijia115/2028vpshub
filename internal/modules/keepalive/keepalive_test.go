@@ -792,3 +792,9 @@ func TestDwellValidationMigrationAndRunnerLogging(t *testing.T) {
 		t.Fatalf("expected canceled dwell to fail promptly, got %+v", cancelOut)
 	}
 }
+
+func TestDetectChromiumMatchesAppstore(t *testing.T) {
+	if got, want := DetectChromiumBinary(), appstore.DetectChromiumBinary(); got != want {
+		t.Fatalf("keepalive.DetectChromiumBinary() = %q != appstore.DetectChromiumBinary() = %q", got, want)
+	}
+}
