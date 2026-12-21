@@ -113,8 +113,8 @@ func TestAcmeNotInstalledGuidance(t *testing.T) {
 	if snap.AcmeInstalled {
 		t.Fatalf("expected AcmeInstalled=false when acme.sh missing")
 	}
-	if len(snap.Providers) != 5 {
-		t.Fatalf("expected 5 built-in DNS providers, got %d", len(snap.Providers))
+	if len(snap.Providers) != 6 {
+		t.Fatalf("expected 6 built-in DNS providers (including dns_gcloud), got %d", len(snap.Providers))
 	}
 	_, err = mgr.Issue(context.Background(), IssueRequest{Domain: "blog.example.com", Method: MethodWebroot})
 	if err == nil || !strings.Contains(err.Error(), "软件商城") {
@@ -343,5 +343,157 @@ func TestDNSWildcardCredentialVaultMaskAndSubdomainReuse(t *testing.T) {
 	b, _ := json.Marshal(matched)
 	if strings.Contains(string(b), secretVal) {
 		t.Fatalf("CredentialView JSON leaked secret")
+	}
+}
+
+func TestGoogleCloudDNSCredentialMaskEnvAndMissingCLI(t *testing.T) {
+	mgr, st, runner, _ := newTestCertEnv(t, true)
+	now := mgr.Now()
+	certPEM, keyPEM := generateTestCertPEM(t, "*.gcp.example.com", []string{"gcp.example.com", "*.gcp.example.com"}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+
+	fakePrivKey := "-----BEGIN PRIVATE KEY-----\nMIIEvTESTSECRETKEY1234567890\n-----END PRIVATE KEY-----\n"
+	saJSONBytes, _ := json.Marshal(map[string]string{
+		"type":         "service_account",
+		"project_id":   "demo-gcp-proj",
+		"client_email": "dns-bot@demo-gcp-proj.iam.gserviceaccount.com",
+		"private_key":  fakePrivKey,
+	})
+	saJSON := string(saJSONBytes)
+
+	// 1. 非法 JSON 必须拦截
+	if _, err := mgr.SaveCredential(context.Background(), "gcp.example.com", ProviderGCloud, "bad", map[string]string{
+		GCloudSAKeyJSONKey: "{not-json",
+	}, "admin", "127.0.0.1"); err == nil {
+		t.Fatalf("expected invalid SA JSON to be rejected")
+	}
+
+	// 2. 保存带 Service Account JSON 的凭证：应以 0600 落盘到 acmeHome，DB/API 严禁回显私钥原文
+	saved, err := mgr.SaveCredential(context.Background(), "gcp.example.com", ProviderGCloud, "GCP 免费机", map[string]string{
+		GCloudProjectKey:   "demo-gcp-proj",
+		GCloudSAKeyJSONKey: saJSON,
+	}, "admin", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("SaveCredential dns_gcloud failed: %v", err)
+	}
+	if saved.RootDomain != "example.com" {
+		t.Fatalf("expected root domain normalized to example.com, got %s", saved.RootDomain)
+	}
+	expectedKeyPath := filepath.Join(mgr.acmeHome(), "gcloud-sa-example.com.json")
+	fi, err := os.Stat(expectedKeyPath)
+	if err != nil {
+		t.Fatalf("expected SA key file at %s: %v", expectedKeyPath, err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected SA key file mode 0600, got %o", fi.Mode().Perm())
+	}
+
+	// 脱敏检查：CredentialView 与 SQLite 记录均不得包含完整私钥 JSON
+	viewBytes, _ := json.Marshal(saved)
+	if strings.Contains(string(viewBytes), "MIIEvTESTSECRETKEY") || strings.Contains(string(viewBytes), "BEGIN PRIVATE KEY") {
+		t.Fatalf("CredentialView leaked private key: %s", string(viewBytes))
+	}
+	dbCred, err := st.GetDNSCredential(context.Background(), saved.ID)
+	if err != nil {
+		t.Fatalf("GetDNSCredential: %v", err)
+	}
+	if _, hasRaw := dbCred.Secrets[GCloudSAKeyJSONKey]; hasRaw {
+		t.Fatalf("raw GCLOUD_SA_KEY_JSON must NOT be persisted in SQLite")
+	}
+	if dbCred.Secrets[GCloudAuthFileOverrideKey] != expectedKeyPath || dbCred.Secrets[GCloudADCEnvKey] != expectedKeyPath {
+		t.Fatalf("expected credential file env keys pointing to %s, got %+v", expectedKeyPath, dbCred.Secrets)
+	}
+
+	// 检查默认 CLOUDSDK_ACTIVE_CONFIG_NAME 展示为 default（默认）
+	var sawDefaultCfg, sawMaskedSA bool
+	for _, f := range saved.Fields {
+		if f.EnvKey == GCloudActiveConfigKey && f.Configured && strings.Contains(f.MaskedValue, "default") {
+			sawDefaultCfg = true
+		}
+		if f.EnvKey == GCloudSAKeyJSONKey && f.Configured && strings.Contains(f.MaskedValue, "0600") && !strings.Contains(f.MaskedValue, "dns-bot@") {
+			sawMaskedSA = true
+		}
+	}
+	if !sawDefaultCfg || !sawMaskedSA {
+		t.Fatalf("unexpected masked fields for dns_gcloud: %+v", saved.Fields)
+	}
+
+	// 3. 缺失 gcloud CLI 时必须给出清晰中文错误
+	mgr.LookPath = func(file string) (string, error) {
+		return "", os.ErrNotExist
+	}
+	_, err = mgr.Issue(context.Background(), IssueRequest{
+		Domain:          "*.gcp.example.com",
+		Method:          MethodDNS,
+		DNSCredentialID: saved.ID,
+		Actor:           "admin",
+	})
+	if err == nil || !strings.Contains(err.Error(), "gcloud CLI") {
+		t.Fatalf("expected clear missing gcloud CLI error, got: %v", err)
+	}
+
+	// 4. 模拟 gcloud CLI 存在：应注入 CLOUDSDK_ACTIVE_CONFIG_NAME=default、CLOUDSDK_CORE_PROJECT、两个凭据文件路径
+	mgr.LookPath = func(file string) (string, error) {
+		return "/usr/bin/gcloud", nil
+	}
+	var sawIssueEnv []string
+	runner.onCall = func(c recordedCall) CmdResult {
+		args := stripHomeArgs(c.args)
+		if len(args) > 0 && args[0] == "--issue" {
+			sawIssueEnv = append([]string(nil), c.env...)
+			return CmdResult{Output: "gcloud dns ok " + fakePrivKey}
+		}
+		if len(args) > 0 && args[0] == "--install-cert" {
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--fullchain-file" {
+					_ = os.WriteFile(args[i+1], certPEM, 0o644)
+				}
+				if args[i] == "--key-file" {
+					_ = os.WriteFile(args[i+1], keyPEM, 0o600)
+				}
+			}
+			return CmdResult{Output: "installed"}
+		}
+		return CmdResult{Output: "v3.1.8"}
+	}
+
+	issued, err := mgr.Issue(context.Background(), IssueRequest{
+		Domain:          "*.gcp.example.com",
+		IncludeRoot:     true,
+		Method:          MethodDNS,
+		DNSCredentialID: saved.ID,
+		Actor:           "admin",
+	})
+	if err != nil {
+		t.Fatalf("Issue with dns_gcloud failed: %v", err)
+	}
+	envJoined := strings.Join(sawIssueEnv, "\n")
+	for _, want := range []string{
+		"CLOUDSDK_ACTIVE_CONFIG_NAME=default",
+		"CLOUDSDK_CORE_PROJECT=demo-gcp-proj",
+		"CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=" + expectedKeyPath,
+		"GOOGLE_APPLICATION_CREDENTIALS=" + expectedKeyPath,
+	} {
+		if !strings.Contains(envJoined, want) {
+			t.Fatalf("expected env %q in acme.sh call, got:\n%s", want, envJoined)
+		}
+	}
+	// 日志必须脱敏私钥块
+	_, logText, _ := mgr.GetCertificateLog(context.Background(), issued.ID)
+	if strings.Contains(logText, "MIIEvTESTSECRETKEY") || strings.Contains(logText, "BEGIN PRIVATE KEY") {
+		t.Fatalf("private key leaked in cert log: %s", logText)
+	}
+
+	// 5. 模拟 gcloud 缺失时的续签拦截
+	mgr.LookPath = func(file string) (string, error) { return "", os.ErrNotExist }
+	if _, err := mgr.Renew(context.Background(), issued.ID, "admin", "127.0.0.1"); err == nil || !strings.Contains(err.Error(), "gcloud CLI") {
+		t.Fatalf("expected clear gcloud CLI error on renew, got: %v", err)
+	}
+
+	// 6. 删除凭证后清理托管的 SA JSON 文件
+	if err := mgr.DeleteCredential(context.Background(), saved.ID, "admin", "127.0.0.1"); err != nil {
+		t.Fatalf("DeleteCredential failed: %v", err)
+	}
+	if _, err := os.Stat(expectedKeyPath); !os.IsNotExist(err) {
+		t.Fatalf("expected managed SA key file removed after DeleteCredential")
 	}
 }

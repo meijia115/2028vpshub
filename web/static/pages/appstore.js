@@ -77,6 +77,269 @@ export function renderAppstorePage(container, { navigate } = {}) {
   let disposed = false;
   let storeData = null;
   let activeCategory = "all";
+  const runningJobs = new Map(); // appId -> { taskId, kind, startedAtMs, task, pollErrors, appName, hasService, sourceOverride, confirmRisk }
+  let pollTimer = null;
+  let tickTimer = null;
+  let pollingBusy = false;
+
+  function taskKindText(kind) {
+    if (kind === "upgrade") return "升级";
+    if (kind === "uninstall") return "卸载";
+    return "安装";
+  }
+
+  function isJobDoneState(state) {
+    return state === "succeeded" || state === "done";
+  }
+
+  function getElapsedSeconds(job) {
+    const serverSec = Number(job?.task?.elapsed_seconds) || 0;
+    const localSec = job?.startedAtMs ? Math.max(0, Math.floor((Date.now() - job.startedAtMs) / 1000)) : 0;
+    return Math.max(serverSec, localSec);
+  }
+
+  function ensureTimers() {
+    if (disposed || runningJobs.size === 0) {
+      stopTimers();
+      return;
+    }
+    if (!tickTimer) {
+      tickTimer = window.setInterval(() => {
+        if (disposed || runningJobs.size === 0) {
+          stopTimers();
+          return;
+        }
+        runningJobs.forEach((job, appId) => {
+          const el = container.querySelector(`[data-job-elapsed="${appId}"]`);
+          if (el) el.textContent = String(getElapsedSeconds(job));
+        });
+      }, 1000);
+    }
+    if (!pollTimer) {
+      pollTimer = window.setInterval(() => {
+        pollRunningJobs();
+      }, 2500);
+    }
+  }
+
+  function stopTimers() {
+    if (pollTimer) {
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (tickTimer) {
+      window.clearInterval(tickTimer);
+      tickTimer = null;
+    }
+  }
+
+  function registerRunningJob(app, task, extra = {}) {
+    if (!app || !task || !task.id) return;
+    const serverSec = Number(task.elapsed_seconds) || 0;
+    runningJobs.set(app.id, {
+      taskId: task.id,
+      kind: task.kind || extra.kind || "install",
+      appName: app.name || task.app_name || app.id,
+      hasService: Boolean(app.has_service),
+      startedAtMs: Date.now() - serverSec * 1000,
+      task,
+      pollErrors: 0,
+      sourceOverride: extra.sourceOverride || "",
+      confirmRisk: Boolean(extra.confirmRisk),
+    });
+    renderAll();
+    ensureTimers();
+  }
+
+  function hydrateRunningJobs(apps) {
+    (apps || []).forEach((app) => {
+      const at = app.active_task;
+      if (at && at.id && at.state === "running") {
+        if (!runningJobs.has(app.id)) {
+          const serverSec = Number(at.elapsed_seconds) || 0;
+          runningJobs.set(app.id, {
+            taskId: at.id,
+            kind: at.kind || "install",
+            appName: app.name || at.app_name || app.id,
+            hasService: Boolean(app.has_service),
+            startedAtMs: Date.now() - serverSec * 1000,
+            task: at,
+            pollErrors: 0,
+            sourceOverride: "",
+            confirmRisk: false,
+          });
+        } else {
+          const cur = runningJobs.get(app.id);
+          if (cur.taskId === at.id) {
+            cur.task = at;
+          }
+        }
+      }
+    });
+    ensureTimers();
+  }
+
+  function updateJobCardUI(appId, job) {
+    const box = container.querySelector(`[data-job-box="${appId}"]`);
+    if (!box) {
+      renderAll();
+      return;
+    }
+    const kindText = taskKindText(job.kind);
+    const pct = Math.max(5, Math.min(99, Number(job.task?.progress) || 8));
+    const stepText = job.task?.step || `正在${kindText}`;
+    const logText = job.task?.log_tail || job.task?.message || "正在后台执行中，请耐心等待...";
+    const elapsed = getElapsedSeconds(job);
+
+    const titleEl = box.querySelector("[data-job-title]");
+    if (titleEl) {
+      titleEl.innerHTML = `正在${esc(kindText)}中（已耗时 <span data-job-elapsed="${esc(appId)}">${elapsed}</span>s）…`;
+    }
+    const barEl = box.querySelector("[data-job-bar]");
+    if (barEl) barEl.style.width = `${pct}%`;
+    const msgEl = box.querySelector("[data-job-msg]");
+    if (msgEl) msgEl.textContent = `${stepText} · ${logText}`;
+    const retryEl = box.querySelector("[data-job-retry]");
+    if (retryEl) {
+      if (job.pollErrors > 0) {
+        retryEl.textContent = `网络短暂波动，正在自动重试查询进度（第 ${job.pollErrors} 次）…`;
+        retryEl.classList.remove("hidden");
+      } else {
+        retryEl.textContent = "";
+        retryEl.classList.add("hidden");
+      }
+    }
+  }
+
+  async function pollRunningJobs() {
+    if (disposed || pollingBusy || runningJobs.size === 0) return;
+    pollingBusy = true;
+    try {
+      const entries = [...runningJobs.entries()];
+      for (const [appId, job] of entries) {
+        if (disposed || !runningJobs.has(appId)) continue;
+        try {
+          const res = await apiGet(`/api/appstore/jobs/${encodeURIComponent(job.taskId)}`);
+          if (disposed) return;
+          const task = res?.task;
+          if (!task) continue;
+          job.pollErrors = 0;
+          job.task = task;
+          const serverSec = Number(task.elapsed_seconds) || 0;
+          const derivedStart = Date.now() - serverSec * 1000;
+          if (derivedStart < job.startedAtMs) {
+            job.startedAtMs = derivedStart;
+          }
+          if (task.state === "running") {
+            updateJobCardUI(appId, job);
+          } else if (isJobDoneState(task.state)) {
+            runningJobs.delete(appId);
+            await loadApps(false);
+            handleJobSucceeded(job, task);
+          } else if (task.state === "failed") {
+            runningJobs.delete(appId);
+            await loadApps(false);
+            handleJobFailed(job, task);
+          }
+        } catch (err) {
+          if (disposed) return;
+          // 404 表示任务记录已消失（如面板重启），刷新列表核对真实安装状态
+          if (err && err.status === 404) {
+            runningJobs.delete(appId);
+            await loadApps(false);
+            toast(`${job.appName} 后台任务记录已结束（可能面板曾重启），已刷新列表核对当前状态`, "warn", 5000);
+            continue;
+          }
+          // 401 已由 api.js 统一触发跳转登录
+          if (err && err.status === 401) {
+            stopTimers();
+            return;
+          }
+          // 偶发网络抖动/超时/5xx：仅递增重试计数并保持 running 展示，绝不误报安装失败
+          job.pollErrors = (job.pollErrors || 0) + 1;
+          updateJobCardUI(appId, job);
+        }
+      }
+    } finally {
+      pollingBusy = false;
+      ensureTimers();
+    }
+  }
+
+  function handleJobSucceeded(job, task) {
+    const appName = job.appName || task.app_name || task.app_id;
+    const kindText = taskKindText(job.kind);
+    if (job.kind === "uninstall") {
+      toast(task.message || `已卸载 ${appName}`, "ok", 4000);
+      return;
+    }
+    openModal({
+      title: `${appName} ${kindText}完成`,
+      bodyHTML: `
+        <div class="alert ok">${esc(task.message || `${kindText}成功`)}</div>
+        ${renderVerifySummary(task)}
+      `,
+      footerButtons: [{ label: "完成", className: "btn-primary", onClick: (close) => close() }],
+    });
+  }
+
+  function handleJobFailed(job, task) {
+    const appName = job.appName || task.app_name || task.app_id;
+    const app = findApp(task.app_id) || { id: task.app_id, name: appName, has_service: job.hasService };
+    const kindText = taskKindText(job.kind);
+
+    if (task.error_code === "SOURCE_UNREACHABLE" && task.suggested_fallback) {
+      askSwitchSourceModal({
+        title: `${kindText} ${appName} 失败：是否临时切源？`,
+        failedSource: task.failed_source || job.sourceOverride || storeData?.preferred_source,
+        suggestedFallback: task.suggested_fallback,
+        reason: task.detail || task.message,
+        onConfirm: (fallbackSrc) => {
+          if (job.kind === "upgrade") {
+            runUpgradeFlow(app, fallbackSrc);
+          } else {
+            startInstall(app, { sourceOverride: fallbackSrc, confirmRisk: job.confirmRisk });
+          }
+        },
+      });
+      return;
+    }
+
+    if (job.kind === "upgrade") {
+      openModal({
+        title: task.rolled_back ? `${appName} 升级失败（已自动回滚）` : `${appName} 升级失败`,
+        bodyHTML: `
+          <div class="alert danger">${esc(task.message || "升级失败")}</div>
+          ${task.rolled_back ? `<div class="alert ok" style="margin-bottom:0">已自动还原旧版本程序并重新拉起服务，请查看日志排查原因。</div>` : ""}
+        `,
+        footerButtons: [
+          ...(app.has_service ? [{ label: "查看日志", onClick: (close) => { close(); openLogsDrawer(app); } }] : []),
+          { label: "关闭", onClick: (close) => close() },
+        ],
+      });
+      return;
+    }
+
+    if (job.kind === "uninstall") {
+      toast(`卸载 ${appName} 失败：${task.message || "请查看系统日志"}`, "danger", 6000);
+      return;
+    }
+
+    const cls = task.error_code === "SECURITY_VERIFY_FAILED" ? "danger" : "warn";
+    openModal({
+      title: `${appName} 安装未完成`,
+      bodyHTML: `
+        <div class="alert ${cls}">${esc(task.message || "安装未完成")}</div>
+        ${task.detail ? `<p class="field-hint" style="margin:0">${esc(task.detail)}</p>` : ""}
+      `,
+      footerButtons: [
+        ...(task.action_target === "dashboard"
+          ? [{ label: task.action_label || "去首页开 Swap", className: "btn-accent", onClick: (close) => { close(); navigate?.("dashboard"); } }]
+          : []),
+        { label: "关闭", onClick: (close) => close() },
+      ],
+    });
+  }
 
   container.innerHTML = `
     <div class="page-header">
@@ -108,6 +371,7 @@ export function renderAppstorePage(container, { navigate } = {}) {
       const res = await apiGet("/api/appstore/apps");
       if (disposed) return;
       storeData = res;
+      hydrateRunningJobs(res.apps || []);
       renderAll();
       if (showToast) toast("已刷新软件商城与环境自检状态", "ok", 2200);
     } catch (err) {
@@ -206,29 +470,64 @@ export function renderAppstorePage(container, { navigate } = {}) {
     if (app.install_kind === "apt") flags.push(`<span class="badge">系统 APT</span>`);
     if (app.upgrade_allowed) flags.push(`<span class="badge ok">允许受控升级</span>`);
 
-    const canInstall = !app.installed && pre.status !== "block";
-    const installDisabledTitle = pre.status === "block" ? `title="${esc(pre.summary)}"` : "";
+    const job = runningJobs.get(app.id);
+    const isBusy = Boolean(job);
+    const canInstall = !app.installed && pre.status !== "block" && !isBusy;
+    const installDisabledTitle = isBusy
+      ? `title="后台任务执行中，请勿重复点击"`
+      : pre.status === "block"
+        ? `title="${esc(pre.summary)}"`
+        : "";
 
     const actions = [];
     if (!app.installed) {
-      actions.push(`<button type="button" class="btn btn-sm btn-primary" data-act="install" data-id="${esc(app.id)}" ${canInstall ? "" : "disabled"} ${installDisabledTitle}>一键安装</button>`);
+      const lbl = isBusy && job.kind === "install" ? "安装中…" : "一键安装";
+      actions.push(`<button type="button" class="btn btn-sm btn-primary" data-act="install" data-id="${esc(app.id)}" ${canInstall ? "" : "disabled"} ${installDisabledTitle}>${lbl}</button>`);
     } else {
       if (app.has_service) {
         if (app.running) {
-          actions.push(`<button type="button" class="btn btn-sm" data-act="service" data-op="restart" data-id="${esc(app.id)}">重启</button>`);
-          actions.push(`<button type="button" class="btn btn-sm" data-act="service" data-op="stop" data-id="${esc(app.id)}">停止</button>`);
+          actions.push(`<button type="button" class="btn btn-sm" data-act="service" data-op="restart" data-id="${esc(app.id)}" ${isBusy ? "disabled" : ""}>重启</button>`);
+          actions.push(`<button type="button" class="btn btn-sm" data-act="service" data-op="stop" data-id="${esc(app.id)}" ${isBusy ? "disabled" : ""}>停止</button>`);
         } else {
-          actions.push(`<button type="button" class="btn btn-sm btn-primary" data-act="service" data-op="start" data-id="${esc(app.id)}">启动</button>`);
+          actions.push(`<button type="button" class="btn btn-sm btn-primary" data-act="service" data-op="start" data-id="${esc(app.id)}" ${isBusy ? "disabled" : ""}>启动</button>`);
         }
         actions.push(`<button type="button" class="btn btn-sm" data-act="logs" data-id="${esc(app.id)}">查看日志</button>`);
       }
       if (app.upgrade_allowed) {
-        actions.push(`<button type="button" class="btn btn-sm btn-accent" data-act="check-upgrade" data-id="${esc(app.id)}">检查升级</button>`);
+        const upLbl = isBusy && job.kind === "upgrade" ? "升级中…" : "检查升级";
+        actions.push(`<button type="button" class="btn btn-sm btn-accent" data-act="check-upgrade" data-id="${esc(app.id)}" ${isBusy ? "disabled" : ""}>${upLbl}</button>`);
       }
       if (!app.is_base) {
-        actions.push(`<button type="button" class="btn btn-sm btn-danger" data-act="uninstall" data-id="${esc(app.id)}">卸载</button>`);
+        const unLbl = isBusy && job.kind === "uninstall" ? "卸载中…" : "卸载";
+        actions.push(`<button type="button" class="btn btn-sm btn-danger" data-act="uninstall" data-id="${esc(app.id)}" ${isBusy ? "disabled" : ""}>${unLbl}</button>`);
       }
     }
+
+    let jobBoxHTML = "";
+    if (job) {
+      const kindText = taskKindText(job.kind);
+      const pct = Math.max(5, Math.min(99, Number(job.task?.progress) || 8));
+      const stepText = job.task?.step || `正在${kindText}`;
+      const logText = job.task?.log_tail || job.task?.message || "正在后台执行中，请耐心等待...";
+      const elapsed = getElapsedSeconds(job);
+      jobBoxHTML = `
+        <div class="as-precheck alert info" data-job-box="${esc(app.id)}">
+          <div class="as-precheck-head" style="justify-content:space-between">
+            <strong data-job-title>正在${esc(kindText)}中（已耗时 <span data-job-elapsed="${esc(app.id)}">${elapsed}</span>s）…</strong>
+            <span class="mono" style="font-size:11.5px;opacity:.85">${pct}%</span>
+          </div>
+          <div class="progress" style="height:6px;margin:8px 0 6px">
+            <i data-job-bar style="width:${pct}%"></i>
+          </div>
+          <div class="field-hint" data-job-msg style="margin:0;word-break:break-word">${esc(stepText)} · ${esc(logText)}</div>
+          <div class="field-hint ${job.pollErrors > 0 ? "" : "hidden"}" data-job-retry style="margin:4px 0 0;color:var(--warn)">${job.pollErrors > 0 ? `网络短暂波动，正在自动重试查询进度（第 ${job.pollErrors} 次）…` : ""}</div>
+        </div>
+      `;
+    }
+
+    const statusBadgeHTML = isBusy
+      ? `<span class="badge accent"><i class="dot"></i>正在${esc(taskKindText(job.kind))}中</span>`
+      : appStatusBadge(app);
 
     const precheckAlertClass = pre.status === "block" ? "danger" : pre.status === "warn" ? "warn" : "ok";
     const jumpSwapBtn =
@@ -244,7 +543,7 @@ export function renderAppstorePage(container, { navigate } = {}) {
             <div class="as-card-ver mono">${app.installed ? "当前" : "目标"}：${esc(verDisplay)}</div>
           </div>
           <div class="as-status-stack">
-            ${appStatusBadge(app)}
+            ${statusBadgeHTML}
             ${rssText}
           </div>
         </div>
@@ -254,8 +553,10 @@ export function renderAppstorePage(container, { navigate } = {}) {
         <p class="as-desc">${esc(app.description)}</p>
         <p class="as-tip">${esc(app.plain_tip)}</p>
 
+        ${jobBoxHTML}
+
         ${
-          showPrecheckBox
+          showPrecheckBox && !job
             ? `<div class="as-precheck alert ${precheckAlertClass}">
                 <div class="as-precheck-head">${precheckBadge(pre.status)} <strong>前置环境检测</strong></div>
                 <div>${esc(pre.summary)}</div>
@@ -388,6 +689,10 @@ export function renderAppstorePage(container, { navigate } = {}) {
   }
 
   async function startInstall(app, { sourceOverride, confirmRisk }) {
+    if (runningJobs.has(app.id)) {
+      toast(`${app.name} 当前正在后台执行任务，请等待完成`, "warn", 3000);
+      return;
+    }
     // 若前置自检为低配警告且尚未确认风险，先弹大白话确认框
     if (app.precheck?.status === "warn" && app.precheck?.needs_confirm && !confirmRisk) {
       const go = await confirmDialog({
@@ -399,35 +704,26 @@ export function renderAppstorePage(container, { navigate } = {}) {
       confirmRisk = true;
     }
 
-    const activeLabel = sourceOverride
-      ? `临时源：${sourceLabel(sourceOverride)}`
-      : app.install_kind === "apt"
-        ? "系统 APT 官方源"
-        : `默认源：${sourceLabel(storeData?.preferred_source)}`;
-    showProgressModal(
-      `正在安装 ${app.name}`,
-      `正在连接 ${activeLabel} 并执行安全校验与部署...`,
-      38,
-      `<p class="field-hint" style="margin:0">过程需要拉取软件包并校验 Ed25519 签名与 SHA-256，请勿关闭当前页面。</p>`
-    );
-
     try {
       const res = await apiPost(`/api/appstore/apps/${encodeURIComponent(app.id)}/install`, {
         source_override: sourceOverride || "",
         confirm_risk: Boolean(confirmRisk),
       });
-      const task = res.task || {};
-      openModal({
-        title: `${app.name} 安装完成`,
-        bodyHTML: `
-          <div class="alert ok">${esc(res.message || task.message || "安装成功")}</div>
-          ${renderVerifySummary(task)}
-        `,
-        footerButtons: [{ label: "完成并刷新", className: "btn-primary", onClick: (close) => close() }],
-      });
-      await loadApps(false);
+      const task = res.task || { id: res.task_id, state: res.state || "running", kind: "install", app_id: app.id, app_name: app.name, message: res.message };
+      if (isJobDoneState(task.state)) {
+        await loadApps(false);
+        handleJobSucceeded({ kind: "install", appName: app.name, hasService: app.has_service }, task);
+        return;
+      }
+      registerRunningJob(app, task, { kind: "install", sourceOverride, confirmRisk });
+      toast(`已提交 ${app.name} 后台安装任务，进度将在卡片内自动刷新`, "ok", 3000);
     } catch (err) {
       const data = err.data || {};
+      if (data.code === "TASK_ALREADY_RUNNING" && data.task?.id) {
+        registerRunningJob(app, data.task, { kind: data.task.kind || "install", sourceOverride, confirmRisk });
+        toast(`${app.name} 已有任务正在后台运行，已自动接续进度`, "warn", 3500);
+        return;
+      }
       if (data.code === "SOURCE_UNREACHABLE" && data.suggested_fallback) {
         askSwitchSourceModal({
           title: `安装 ${app.name} 失败：是否临时切源？`,
@@ -506,28 +802,29 @@ export function renderAppstorePage(container, { navigate } = {}) {
   }
 
   async function runUpgradeFlow(app, sourceOverride) {
-    showProgressModal(
-      `正在受控升级 ${app.name}`,
-      "正在验签下载、备份旧二进制、原子替换并验收重启...",
-      55,
-      `<p class="field-hint" style="margin:0">如新版本启动异常，后台会自动回滚并拉起旧版本。</p>`
-    );
+    if (runningJobs.has(app.id)) {
+      toast(`${app.name} 当前正在后台执行任务，请等待完成`, "warn", 3000);
+      return;
+    }
     try {
       const res = await apiPost(`/api/appstore/apps/${encodeURIComponent(app.id)}/upgrade`, {
         source_override: sourceOverride || "",
       });
-      const task = res.task || {};
-      openModal({
-        title: `${app.name} 升级成功`,
-        bodyHTML: `
-          <div class="alert ok">${esc(res.message || task.message)}</div>
-          ${renderVerifySummary(task)}
-        `,
-        footerButtons: [{ label: "完成", className: "btn-primary", onClick: (close) => close() }],
-      });
-      await loadApps(false);
+      const task = res.task || { id: res.task_id, state: res.state || "running", kind: "upgrade", app_id: app.id, app_name: app.name, message: res.message };
+      if (isJobDoneState(task.state)) {
+        await loadApps(false);
+        handleJobSucceeded({ kind: "upgrade", appName: app.name, hasService: app.has_service }, task);
+        return;
+      }
+      registerRunningJob(app, task, { kind: "upgrade", sourceOverride });
+      toast(`已提交 ${app.name} 后台升级任务，进度将在卡片内自动刷新`, "ok", 3000);
     } catch (err) {
       const data = err.data || {};
+      if (data.code === "TASK_ALREADY_RUNNING" && data.task?.id) {
+        registerRunningJob(app, data.task, { kind: data.task.kind || "upgrade", sourceOverride });
+        toast(`${app.name} 已有任务正在后台运行，已自动接续进度`, "warn", 3500);
+        return;
+      }
       if (data.code === "SOURCE_UNREACHABLE" && data.suggested_fallback) {
         askSwitchSourceModal({
           title: `升级 ${app.name} 失败：是否临时切源？`,
@@ -554,6 +851,10 @@ export function renderAppstorePage(container, { navigate } = {}) {
   }
 
   function openUninstallModal(app) {
+    if (runningJobs.has(app.id)) {
+      toast(`${app.name} 当前正在后台执行任务，请等待完成`, "warn", 3000);
+      return;
+    }
     const box = openModal({
       title: `卸载 ${app.name}`,
       bodyHTML: `
@@ -573,9 +874,21 @@ export function renderAppstorePage(container, { navigate } = {}) {
             close();
             try {
               const res = await apiPost(`/api/appstore/apps/${encodeURIComponent(app.id)}/uninstall`, { keep_data: keepData });
-              toast(res.message || `已卸载 ${app.name}`, "ok");
-              await loadApps(false);
+              const task = res.task || { id: res.task_id, state: res.state || "running", kind: "uninstall", app_id: app.id, app_name: app.name, message: res.message };
+              if (isJobDoneState(task.state) || !task.id) {
+                toast(res.message || task.message || `已卸载 ${app.name}`, "ok");
+                await loadApps(false);
+                return;
+              }
+              registerRunningJob(app, task, { kind: "uninstall" });
+              toast(`已提交 ${app.name} 后台卸载任务，进度将在卡片内自动刷新`, "ok", 3000);
             } catch (err) {
+              const data = err.data || {};
+              if (data.code === "TASK_ALREADY_RUNNING" && data.task?.id) {
+                registerRunningJob(app, data.task, { kind: data.task.kind || "uninstall" });
+                toast(`${app.name} 已有任务正在后台运行，已自动接续进度`, "warn", 3500);
+                return;
+              }
               toast(`卸载失败：${err.message}`, "danger", 5000);
             }
           },
@@ -646,6 +959,7 @@ export function renderAppstorePage(container, { navigate } = {}) {
 
   return () => {
     disposed = true;
+    stopTimers();
     closeModal();
     const drawer = document.getElementById("as-drawer-root");
     if (drawer) drawer.innerHTML = "";

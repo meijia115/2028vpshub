@@ -63,7 +63,7 @@ func (h *Handler) HandlePrecheck(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// HandleInstall 安装指定应用（支持显式传 source_override 临时切源，绝不静默切源）。
+// HandleInstall 异步启动安装任务并立即返回 HTTP 202（防低配机触发 WriteTimeout）。
 func (h *Handler) HandleInstall(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	var req struct {
@@ -77,7 +77,7 @@ func (h *Handler) HandleInstall(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	actor, ip := h.actorAndIP(r)
-	task, err := h.Service.InstallApp(r.Context(), id, InstallOptions{
+	task, err := h.Service.StartInstall(r.Context(), id, InstallOptions{
 		SourceOverride: req.SourceOverride,
 		ConfirmRisk:    req.ConfirmRisk,
 		Actor:          actor,
@@ -87,19 +87,35 @@ func (h *Handler) HandleInstall(w http.ResponseWriter, r *http.Request) {
 		writeAppErrorWithTask(w, err, task)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeJSON(w, http.StatusAccepted, map[string]any{
 		"ok":      true,
+		"task_id": task.ID,
+		"state":   task.State,
 		"task":    task,
 		"message": task.Message,
 	})
 }
 
-// HandleGetTask 查询指定安装/升级任务进度。
+// HandleGetTask 查询指定安装/升级/卸载任务进度。
 func (h *Handler) HandleGetTask(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	task, ok := h.Service.GetTask(id)
 	if !ok {
 		writeError(w, http.StatusNotFound, "未找到该任务记录")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"task": task,
+	})
+}
+
+// HandleGetAppJob 查询指定应用当前正在运行或最近一次后台任务。
+func (h *Handler) HandleGetAppJob(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	task, ok := h.Service.GetLatestTaskForApp(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "该应用暂无后台任务记录")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -156,7 +172,7 @@ func (h *Handler) HandleLogs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// HandleUninstall 卸载指定应用（默认保留数据）。
+// HandleUninstall 异步卸载指定应用（默认保留数据）并立即返回 HTTP 202。
 func (h *Handler) HandleUninstall(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	req := struct {
@@ -173,19 +189,19 @@ func (h *Handler) HandleUninstall(w http.ResponseWriter, r *http.Request) {
 		keepData = *req.KeepData
 	}
 	actor, ip := h.actorAndIP(r)
-	if err := h.Service.UninstallApp(r.Context(), id, keepData, actor, ip); err != nil {
-		writeAppError(w, err)
+	task, err := h.Service.StartUninstall(r.Context(), id, keepData, actor, ip)
+	if err != nil {
+		writeAppErrorWithTask(w, err, task)
 		return
 	}
-	msg := "已卸载并保留配置与数据"
-	if !keepData {
-		msg = "已卸载并清理自有配置与数据"
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeJSON(w, http.StatusAccepted, map[string]any{
 		"ok":        true,
+		"task_id":   task.ID,
+		"state":     task.State,
+		"task":      task,
 		"app_id":    id,
 		"keep_data": keepData,
-		"message":   msg,
+		"message":   task.Message,
 	})
 }
 
@@ -212,7 +228,7 @@ func (h *Handler) HandleCheckUpgrade(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// HandleUpgrade 执行受控升级（仅 xray / hysteria / acme，失败自动回滚）。
+// HandleUpgrade 异步执行受控升级（仅 xray / hysteria / acme，失败自动回滚）并立即返回 HTTP 202。
 func (h *Handler) HandleUpgrade(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	var req struct {
@@ -225,7 +241,7 @@ func (h *Handler) HandleUpgrade(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	actor, ip := h.actorAndIP(r)
-	task, err := h.Service.UpgradeApp(r.Context(), id, InstallOptions{
+	task, err := h.Service.StartUpgrade(r.Context(), id, InstallOptions{
 		SourceOverride: req.SourceOverride,
 		Actor:          actor,
 		ClientIP:       ip,
@@ -234,8 +250,10 @@ func (h *Handler) HandleUpgrade(w http.ResponseWriter, r *http.Request) {
 		writeAppErrorWithTask(w, err, task)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeJSON(w, http.StatusAccepted, map[string]any{
 		"ok":      true,
+		"task_id": task.ID,
+		"state":   task.State,
 		"task":    task,
 		"message": task.Message,
 	})

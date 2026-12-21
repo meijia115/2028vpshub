@@ -276,6 +276,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/appstore/apps/{id}/precheck", s.requireAuth(http.HandlerFunc(s.appstore.HandlePrecheck)))
 	s.mux.Handle("POST /api/appstore/apps/{id}/install", s.requireAuth(http.HandlerFunc(s.appstore.HandleInstall)))
 	s.mux.Handle("GET /api/appstore/tasks/{id}", s.requireAuth(http.HandlerFunc(s.appstore.HandleGetTask)))
+	s.mux.Handle("GET /api/appstore/jobs/{id}", s.requireAuth(http.HandlerFunc(s.appstore.HandleGetTask)))
+	s.mux.Handle("GET /api/appstore/apps/{id}/job", s.requireAuth(http.HandlerFunc(s.appstore.HandleGetAppJob)))
 	s.mux.Handle("POST /api/appstore/apps/{id}/action", s.requireAuth(http.HandlerFunc(s.appstore.HandleAction)))
 	s.mux.Handle("GET /api/appstore/apps/{id}/logs", s.requireAuth(http.HandlerFunc(s.appstore.HandleLogs)))
 	s.mux.Handle("POST /api/appstore/apps/{id}/uninstall", s.requireAuth(http.HandlerFunc(s.appstore.HandleUninstall)))

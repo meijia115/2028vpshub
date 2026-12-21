@@ -395,27 +395,106 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
     });
   }
 
-  function providerFieldsHTML(providerId, prefix = "cf-") {
+  function providerFieldsHTML(providerId, prefix = "cf-", { hasExistingSA = false } = {}) {
     const prov = (snap.providers || []).find((p) => p.id === providerId);
     if (!prov) return "";
+    const fieldsHTML = prov.fields
+      .map((f) => {
+        const fid = `${prefix}${esc(f.env_key)}`;
+        if (f.input_type === "textarea") {
+          const uploadRow =
+            f.env_key === "GCLOUD_SA_KEY_JSON"
+              ? `<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+                  <label class="btn btn-sm" style="cursor:pointer;margin:0">
+                    上传 JSON 密钥文件
+                    <input type="file" accept=".json,application/json" data-json-upload="${fid}" style="display:none" />
+                  </label>
+                  <span class="field-hint" data-json-status="${fid}" style="margin:0">${hasExistingSA ? "已存在 0600 密钥文件（留空则保留原密钥）" : "也可直接粘贴 JSON 内容，留空则复用系统 gcloud 认证"}</span>
+                </div>`
+              : "";
+          return `
+            <div class="field">
+              <label for="${fid}">${esc(f.label)} ${f.required ? `<span style="color:var(--danger)">*</span>` : ""}</label>
+              ${uploadRow}
+              <textarea id="${fid}" data-env-key="${esc(f.env_key)}" class="mono" rows="5" autocomplete="off" spellcheck="false" placeholder="${esc(f.placeholder)}" style="font-size:12px;resize:vertical"></textarea>
+              <div class="field-hint">${esc(f.hint)}</div>
+            </div>`;
+        }
+        return `
+          <div class="field">
+            <label for="${fid}">${esc(f.label)} ${f.required ? `<span style="color:var(--danger)">*</span>` : ""}</label>
+            <input id="${fid}" data-env-key="${esc(f.env_key)}" type="${f.secret ? "password" : "text"}" autocomplete="off" placeholder="${esc(f.placeholder)}" />
+            <div class="field-hint">${esc(f.hint)}</div>
+          </div>`;
+      })
+      .join("");
+
+    const gcloudGuide =
+      providerId === "dns_gcloud"
+        ? `<details class="adv-box is-compact" style="margin:8px 0 10px">
+            <summary><span class="adv-summary-label">Google Cloud DNS 使用指引（GCP 免费机直连推荐）</span></summary>
+            <div class="adv-box-body">
+              <p class="field-hint" style="margin:0 0 6px">• <strong>适用场景：</strong>GCP VPC 封锁 CDN 出站时，可直接走 Google Cloud DNS API 完成 DNS-01 验证与自动续签。</p>
+              <p class="field-hint" style="margin:0 0 6px">• <strong>前置要求：</strong>服务器需安装 <code class="mono">gcloud</code> CLI（<code class="mono">google-cloud-cli</code>），项目已启用 Cloud DNS API，账号拥有 <code class="mono">roles/dns.admin</code> 权限。</p>
+              <p class="field-hint" style="margin:0 0 6px">• <strong>认证方式：</strong>若 GCP VM 已自带 <code class="mono">gcloud</code> 登录，所有选填项留空即可（默认使用 <code class="mono">CLOUDSDK_ACTIVE_CONFIG_NAME=default</code>）。</p>
+              <p class="field-hint" style="margin:0">• <strong>密钥安全：</strong>上传或粘贴的 Service Account JSON 将以 <code class="mono">0600</code> 权限落盘至 <code class="mono">~/.acme.sh/</code>（随备份/还原自动同步），界面与日志绝不回显完整私钥。</p>
+            </div>
+          </details>`
+        : "";
+
     return `
       <div class="field-hint" style="margin-bottom:8px">${esc(prov.tip)}</div>
-      ${prov.fields
-        .map(
-          (f) => `
-        <div class="field">
-          <label for="${prefix}${esc(f.env_key)}">${esc(f.label)} ${f.required ? `<span style="color:var(--danger)">*</span>` : ""}</label>
-          <input id="${prefix}${esc(f.env_key)}" data-env-key="${esc(f.env_key)}" type="${f.secret ? "password" : "text"}" autocomplete="off" placeholder="${esc(f.placeholder)}" />
-          <div class="field-hint">${esc(f.hint)}</div>
-        </div>`
-        )
-        .join("")}
+      ${fieldsHTML}
+      ${gcloudGuide}
     `;
+  }
+
+  function bindProviderFieldEvents(scope) {
+    if (!scope) return;
+    scope.querySelectorAll("[data-json-upload]").forEach((fileInp) => {
+      fileInp.addEventListener("change", () => {
+        const targetId = fileInp.dataset.jsonUpload;
+        const targetArea = scope.querySelector(`#${targetId}`);
+        const statusEl = scope.querySelector(`[data-json-status="${targetId}"]`);
+        const file = fileInp.files && fileInp.files[0];
+        if (!file || !targetArea) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          const text = String(reader.result || "").trim();
+          try {
+            const parsed = JSON.parse(text);
+            if (!parsed || parsed.type !== "service_account" || !parsed.private_key || !parsed.client_email) {
+              toast("该 JSON 不是有效的 Service Account 密钥文件", "danger", 4500);
+              if (statusEl) statusEl.textContent = "密钥格式无效：需包含 type=service_account、client_email 与 private_key";
+              fileInp.value = "";
+              return;
+            }
+            targetArea.value = text;
+            if (statusEl) statusEl.textContent = `已读取 ${file.name}（保存时将以 0600 落盘并脱敏展示）`;
+            toast("已读取 Service Account JSON，保存后将自动脱敏", "ok", 2800);
+          } catch {
+            toast("JSON 文件解析失败，请确认文件内容完整", "danger", 4500);
+            if (statusEl) statusEl.textContent = "JSON 解析失败，请重新选择或手动粘贴";
+          }
+          fileInp.value = "";
+        };
+        reader.onerror = () => {
+          toast("读取密钥文件失败", "danger", 4000);
+          fileInp.value = "";
+        };
+        reader.readAsText(file, "utf-8");
+      });
+    });
   }
 
   function openCredentialModal(existing) {
     const providers = (snap && snap.providers) || [];
     const defaultProv = existing ? existing.provider : (providers[0]?.id || "dns_cf");
+    const existingHasSA = Boolean(
+      existing &&
+      existing.provider === "dns_gcloud" &&
+      (existing.fields || []).some((f) => f.env_key === "GCLOUD_SA_KEY_JSON" && f.configured)
+    );
     const box = openModal({
       title: existing ? `更新 DNS API 凭证（${existing.root_domain}）` : "新增根域名 DNS API 凭证",
       bodyHTML: `
@@ -430,11 +509,11 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
             ${providers.map((p) => `<option value="${esc(p.id)}" ${p.id === defaultProv ? "selected" : ""}>${esc(p.name)}（${esc(p.id)}）</option>`).join("")}
           </select>
         </div>
-        <div id="cm-fields">${providerFieldsHTML(defaultProv, "cm-f-")}</div>
+        <div id="cm-fields">${providerFieldsHTML(defaultProv, "cm-f-", { hasExistingSA: existingHasSA })}</div>
         ${existing ? `<div class="field-hint" style="margin-bottom:8px">提示：编辑时留空的密钥字段将保留原值不变。</div>` : ""}
         <div class="field">
           <label for="cm-label">备注名称（选填）</label>
-          <input id="cm-label" type="text" placeholder="例如：主站 Cloudflare" value="${esc(existing ? existing.label : "")}" />
+          <input id="cm-label" type="text" placeholder="例如：主站 Cloudflare / GCP Cloud DNS" value="${esc(existing ? existing.label : "")}" />
         </div>
       `,
       footerButtons: [
@@ -463,8 +542,13 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
       ],
     });
 
+    bindProviderFieldEvents(box.querySelector("#cm-fields"));
     box.querySelector("#cm-prov")?.addEventListener("change", (e) => {
-      box.querySelector("#cm-fields").innerHTML = providerFieldsHTML(e.target.value, "cm-f-");
+      const fieldsRoot = box.querySelector("#cm-fields");
+      fieldsRoot.innerHTML = providerFieldsHTML(e.target.value, "cm-f-", {
+        hasExistingSA: existingHasSA && e.target.value === existing?.provider,
+      });
+      bindProviderFieldEvents(fieldsRoot);
     });
   }
 
@@ -652,8 +736,11 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
       box.querySelector("#im-new-cred-box")?.classList.toggle("hidden", e.target.value !== "new");
     });
 
+    bindProviderFieldEvents(box.querySelector("#im-prov-fields"));
     box.querySelector("#im-prov")?.addEventListener("change", (e) => {
-      box.querySelector("#im-prov-fields").innerHTML = providerFieldsHTML(e.target.value, "im-f-");
+      const fieldsRoot = box.querySelector("#im-prov-fields");
+      fieldsRoot.innerHTML = providerFieldsHTML(e.target.value, "im-f-");
+      bindProviderFieldEvents(fieldsRoot);
     });
 
     box.querySelector("#im-domain")?.addEventListener("input", (e) => {

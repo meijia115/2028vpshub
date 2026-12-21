@@ -38,8 +38,20 @@ const (
 	ErrCodePrecheckBlocked = "PRECHECK_BLOCKED"
 	// ErrCodeUpgradeForbidden 当对策略禁止升级的组件发起升级时返回。
 	ErrCodeUpgradeForbidden = "UPGRADE_FORBIDDEN"
+	// ErrCodeTaskRunning 当同一应用已有正在执行的安装/升级/卸载任务时返回。
+	ErrCodeTaskRunning = "TASK_ALREADY_RUNNING"
 
 	maxExtractedFileBytes = 256 * 1024 * 1024 // 256 MiB 单文件解压安全上限
+
+	// 异步任务与 APT 命令超时上限（适配 e2-micro 等低 CPU 机型，避免被误杀）。
+	taskTimeoutAPT       = 15 * time.Minute
+	taskTimeoutManifest  = 15 * time.Minute
+	taskTimeoutUninstall = 15 * time.Minute
+	aptInstallTimeout    = 15 * time.Minute
+	aptUninstallTimeout  = 15 * time.Minute
+	aptUpdateTimeout     = 5 * time.Minute
+	aptPPADepTimeout     = 10 * time.Minute
+	dpkgConfigureTimeout = 5 * time.Minute
 )
 
 // AppError 表示带结构化错误码的软件商城业务错误。
@@ -59,12 +71,12 @@ func (e *AppError) Error() string {
 	return e.Message
 }
 
-// TaskStatus 表示单个安装/升级任务的实时进度快照。
+// TaskStatus 表示单个安装/升级/卸载任务的实时进度快照。
 type TaskStatus struct {
 	ID                string `json:"id"`
 	AppID             string `json:"app_id"`
 	AppName           string `json:"app_name"`
-	Kind              string `json:"kind"` // install | upgrade
+	Kind              string `json:"kind"`  // install | upgrade | uninstall
 	State             string `json:"state"` // running | succeeded | failed
 	Step              string `json:"step"`
 	Progress          int    `json:"progress"`
@@ -75,12 +87,19 @@ type TaskStatus struct {
 	SHA256            string `json:"sha256,omitempty"`
 	Version           string `json:"version,omitempty"`
 	Message           string `json:"message"`
+	LogTail           string `json:"log_tail,omitempty"`
 	ErrorCode         string `json:"error_code,omitempty"`
+	Detail            string `json:"detail,omitempty"`
+	ActionLabel       string `json:"action_label,omitempty"`
+	ActionTarget      string `json:"action_target,omitempty"`
 	FailedSource      string `json:"failed_source,omitempty"`
 	SuggestedFallback string `json:"suggested_fallback,omitempty"`
 	RolledBack        bool   `json:"rolled_back,omitempty"`
+	KeepData          *bool  `json:"keep_data,omitempty"`
 	StartedAt         string `json:"started_at"`
 	UpdatedAt         string `json:"updated_at"`
+	FinishedAt        string `json:"finished_at,omitempty"`
+	ElapsedSeconds    int64  `json:"elapsed_seconds"`
 }
 
 // AppView 返回给前端的单个应用完整状态。
@@ -94,6 +113,7 @@ type AppView struct {
 	Precheck         PrecheckResult    `json:"precheck"`
 	UpgradeAllowed   bool              `json:"upgrade_allowed"`
 	ConfigReady      bool              `json:"config_ready"`
+	ActiveTask       *TaskStatus       `json:"active_task,omitempty"`
 }
 
 // InstallOptions 描述安装请求的可选显式参数。
@@ -119,9 +139,13 @@ type Service struct {
 	HealthWait  time.Duration
 	HealthTries int
 
-	mu    sync.RWMutex
-	tasks map[string]*TaskStatus
-	order []string
+	mu         sync.RWMutex
+	tasks      map[string]*TaskStatus
+	taskStarts map[string]time.Time
+	taskEnds   map[string]time.Time
+	active     map[string]string // appID -> running taskID
+	lastByApp  map[string]string // appID -> latest taskID
+	order      []string
 }
 
 // NewService 创建默认生产配置的软件商城服务。
@@ -144,6 +168,10 @@ func NewService(st *store.Store, aud *audit.Logger, dl *verify.Downloader) *Serv
 		HealthWait:  1 * time.Second,
 		HealthTries: 3,
 		tasks:       map[string]*TaskStatus{},
+		taskStarts:  map[string]time.Time{},
+		taskEnds:    map[string]time.Time{},
+		active:      map[string]string{},
+		lastByApp:   map[string]string{},
 	}
 }
 
@@ -220,9 +248,78 @@ func (s *Service) resolveSource(ctx context.Context, override string) (active st
 	return ov, ov != pref, nil
 }
 
-func (s *Service) createTask(spec AppSpec, kind, source string, tempSwitched bool) *TaskStatus {
+func (s *Service) ensureTaskMapsLocked() {
+	if s.tasks == nil {
+		s.tasks = map[string]*TaskStatus{}
+	}
+	if s.taskStarts == nil {
+		s.taskStarts = map[string]time.Time{}
+	}
+	if s.taskEnds == nil {
+		s.taskEnds = map[string]time.Time{}
+	}
+	if s.active == nil {
+		s.active = map[string]string{}
+	}
+	if s.lastByApp == nil {
+		s.lastByApp = map[string]string{}
+	}
+}
+
+func (s *Service) snapshotTaskLocked(t *TaskStatus) TaskStatus {
+	cp := *t
+	if t.KeepData != nil {
+		v := *t.KeepData
+		cp.KeepData = &v
+	}
+	if st, ok := s.taskStarts[t.ID]; ok {
+		end := s.now()
+		if et, done := s.taskEnds[t.ID]; done {
+			end = et
+		}
+		secs := int64(end.Sub(st).Seconds())
+		if secs < 0 {
+			secs = 0
+		}
+		cp.ElapsedSeconds = secs
+	}
+	return cp
+}
+
+func (s *Service) tryReserveTask(spec AppSpec, kind, source string, tempSwitched bool, keepData *bool) (TaskStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureTaskMapsLocked()
+
+	if existingID, ok := s.active[spec.ID]; ok {
+		if existing, exists := s.tasks[existingID]; exists && existing.State == "running" {
+			snap := s.snapshotTaskLocked(existing)
+			return snap, &AppError{
+				Code:       ErrCodeTaskRunning,
+				Message:    fmt.Sprintf("%s 当前正在执行%s任务，请等待完成后再操作。", spec.Name, taskKindLabel(existing.Kind)),
+				HTTPStatus: 409,
+			}
+		}
+		delete(s.active, spec.ID)
+	}
+
 	id := randomTaskID()
-	nowStr := s.now().UTC().Format(time.RFC3339)
+	now := s.now()
+	nowStr := now.UTC().Format(time.RFC3339)
+	initMsg := "正在初始化任务..."
+	switch kind {
+	case "install":
+		initMsg = fmt.Sprintf("已提交 %s 安装任务，正在准备环境...", spec.Name)
+	case "upgrade":
+		initMsg = fmt.Sprintf("已提交 %s 升级任务，正在检查更新...", spec.Name)
+	case "uninstall":
+		initMsg = fmt.Sprintf("已提交 %s 卸载任务，正在停止相关服务...", spec.Name)
+	}
+	var kdCopy *bool
+	if keepData != nil {
+		v := *keepData
+		kdCopy = &v
+	}
 	t := &TaskStatus{
 		ID:           id,
 		AppID:        spec.ID,
@@ -233,33 +330,85 @@ func (s *Service) createTask(spec AppSpec, kind, source string, tempSwitched boo
 		Progress:     5,
 		Source:       source,
 		TempSwitched: tempSwitched,
-		Message:      "正在初始化任务...",
+		Message:      initMsg,
+		LogTail:      initMsg,
+		KeepData:     kdCopy,
 		StartedAt:    nowStr,
 		UpdatedAt:    nowStr,
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.tasks[id] = t
+	s.taskStarts[id] = now
+	s.active[spec.ID] = id
+	s.lastByApp[spec.ID] = id
 	s.order = append(s.order, id)
 	if len(s.order) > 100 {
 		old := s.order[0]
 		s.order = s.order[1:]
+		if oldTask, ok := s.tasks[old]; ok {
+			if s.active[oldTask.AppID] == old {
+				// 避免驱逐仍在运行的任务记录
+				s.order = append(s.order, old)
+				return s.snapshotTaskLocked(t), nil
+			}
+			if s.lastByApp[oldTask.AppID] == old {
+				delete(s.lastByApp, oldTask.AppID)
+			}
+		}
 		delete(s.tasks, old)
+		delete(s.taskStarts, old)
+		delete(s.taskEnds, old)
 	}
-	cp := *t
-	return &cp
+	return s.snapshotTaskLocked(t), nil
+}
+
+func taskKindLabel(kind string) string {
+	switch kind {
+	case "install":
+		return "安装"
+	case "upgrade":
+		return "升级"
+	case "uninstall":
+		return "卸载"
+	default:
+		return "后台"
+	}
 }
 
 func (s *Service) updateTask(id string, fn func(t *TaskStatus)) TaskStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureTaskMapsLocked()
 	t, ok := s.tasks[id]
 	if !ok {
 		return TaskStatus{}
 	}
+	prevMsg := t.Message
 	fn(t)
-	t.UpdatedAt = s.now().UTC().Format(time.RFC3339)
-	return *t
+	now := s.now()
+	t.UpdatedAt = now.UTC().Format(time.RFC3339)
+	if t.Message != "" && (t.LogTail == "" || t.Message != prevMsg) {
+		t.LogTail = tailText(t.Message, 500)
+	}
+	if t.State != "running" {
+		if _, done := s.taskEnds[id]; !done {
+			s.taskEnds[id] = now
+		}
+		if t.FinishedAt == "" {
+			t.FinishedAt = now.UTC().Format(time.RFC3339)
+		}
+		if s.active[t.AppID] == id {
+			delete(s.active, t.AppID)
+		}
+	}
+	return s.snapshotTaskLocked(t)
+}
+
+func (s *Service) releaseTaskSlot(appID, taskID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active != nil && s.active[appID] == taskID {
+		delete(s.active, appID)
+	}
 }
 
 // GetTask 查询任务进度快照。
@@ -270,7 +419,40 @@ func (s *Service) GetTask(id string) (TaskStatus, bool) {
 	if !ok {
 		return TaskStatus{}, false
 	}
-	return *t, true
+	return s.snapshotTaskLocked(t), true
+}
+
+// GetActiveTaskForApp 返回指定应用当前正在运行的后台任务（若无则返回 false）。
+func (s *Service) GetActiveTaskForApp(appID string) (TaskStatus, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	tid, ok := s.active[strings.TrimSpace(appID)]
+	if !ok {
+		return TaskStatus{}, false
+	}
+	t, ok := s.tasks[tid]
+	if !ok || t.State != "running" {
+		return TaskStatus{}, false
+	}
+	return s.snapshotTaskLocked(t), true
+}
+
+// GetLatestTaskForApp 返回指定应用最近一次任务（优先返回运行中的任务）。
+func (s *Service) GetLatestTaskForApp(appID string) (TaskStatus, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id := strings.TrimSpace(appID)
+	if tid, ok := s.active[id]; ok {
+		if t, exists := s.tasks[tid]; exists {
+			return s.snapshotTaskLocked(t), true
+		}
+	}
+	if tid, ok := s.lastByApp[id]; ok {
+		if t, exists := s.tasks[tid]; exists {
+			return s.snapshotTaskLocked(t), true
+		}
+	}
+	return TaskStatus{}, false
 }
 
 func randomTaskID() string {
@@ -357,6 +539,10 @@ func (s *Service) inspectApp(ctx context.Context, spec AppSpec, facts HostFacts)
 				view.MemoryRSSMB = readProcessRSSMB(st.MainPID)
 			}
 		}
+	}
+	if activeTask, ok := s.GetActiveTaskForApp(spec.ID); ok {
+		cp := activeTask
+		view.ActiveTask = &cp
 	}
 	return view
 }
@@ -541,12 +727,10 @@ func readProcessRSSMB(pid int) float64 {
 	return 0
 }
 
-// InstallApp 同步执行前置自检、清单验签、下载验哈希、安全解压、1C1G 默认配置与服务部署。
-// 首选源失败绝不静默切源，立即返回 ErrCodeSourceUnreachable 并附带建议备选源。
-func (s *Service) InstallApp(ctx context.Context, id string, opts InstallOptions) (TaskStatus, error) {
+func (s *Service) prepareInstall(ctx context.Context, id string, opts InstallOptions) (spec AppSpec, activeSource string, tempSwitched bool, err error) {
 	spec, ok := LookupApp(id)
 	if !ok {
-		return TaskStatus{}, &AppError{
+		return AppSpec{}, "", false, &AppError{
 			Code:       "APP_NOT_FOUND",
 			Message:    fmt.Sprintf("未找到应用 %q", id),
 			HTTPStatus: 404,
@@ -556,7 +740,7 @@ func (s *Service) InstallApp(ctx context.Context, id string, opts InstallOptions
 	facts := s.hostFacts()
 	pre := EvaluatePrecheck(spec, facts)
 	if pre.Status == PrecheckBlock {
-		return TaskStatus{}, &AppError{
+		return AppSpec{}, "", false, &AppError{
 			Code:         ErrCodePrecheckBlocked,
 			Message:      pre.Summary,
 			HTTPStatus:   409,
@@ -565,7 +749,7 @@ func (s *Service) InstallApp(ctx context.Context, id string, opts InstallOptions
 		}
 	}
 	if pre.Status == PrecheckWarn && pre.NeedsConfirm && !opts.ConfirmRisk {
-		return TaskStatus{}, &AppError{
+		return AppSpec{}, "", false, &AppError{
 			Code:         "PRECHECK_CONFIRM_REQUIRED",
 			Message:      pre.Summary,
 			HTTPStatus:   409,
@@ -574,42 +758,47 @@ func (s *Service) InstallApp(ctx context.Context, id string, opts InstallOptions
 		}
 	}
 
-	activeSource := "apt"
-	tempSwitched := false
+	activeSource = "apt"
 	if spec.InstallKind == InstallKindManifest {
-		var err error
 		activeSource, tempSwitched, err = s.resolveSource(ctx, opts.SourceOverride)
 		if err != nil {
-			return TaskStatus{}, err
+			return AppSpec{}, "", false, err
 		}
 	}
+	return spec, activeSource, tempSwitched, nil
+}
 
-	task := s.createTask(spec, "install", activeSource, tempSwitched)
+func (s *Service) executeInstallTask(ctx context.Context, spec AppSpec, taskID, activeSource string, tempSwitched bool, opts InstallOptions) (TaskStatus, error) {
+	defer s.releaseTaskSlot(spec.ID, taskID)
 
 	var installErr error
 	if spec.InstallKind == InstallKindAPT {
-		installErr = s.installFromAPT(ctx, spec, task.ID)
+		installErr = s.installFromAPT(ctx, spec, taskID)
 	} else {
-		installErr = s.installFromManifest(ctx, spec, task.ID, activeSource)
+		installErr = s.installFromManifest(ctx, spec, taskID, activeSource)
 	}
 
 	if installErr != nil {
 		var appErr *AppError
 		if errors.As(installErr, &appErr) {
-			final := s.updateTask(task.ID, func(t *TaskStatus) {
+			final := s.updateTask(taskID, func(t *TaskStatus) {
 				t.State = "failed"
 				t.Step = "已中止"
 				t.Message = appErr.Message
 				t.ErrorCode = appErr.Code
+				t.Detail = appErr.Detail
+				t.ActionLabel = appErr.ActionLabel
+				t.ActionTarget = appErr.ActionTarget
 				t.FailedSource = appErr.FailedSource
 				t.SuggestedFallback = appErr.SuggestedFallback
 			})
 			return final, appErr
 		}
-		final := s.updateTask(task.ID, func(t *TaskStatus) {
+		final := s.updateTask(taskID, func(t *TaskStatus) {
 			t.State = "failed"
 			t.Step = "安装失败"
 			t.Message = installErr.Error()
+			t.ErrorCode = "INSTALL_FAILED"
 		})
 		return final, &AppError{
 			Code:       "INSTALL_FAILED",
@@ -618,7 +807,7 @@ func (s *Service) InstallApp(ctx context.Context, id string, opts InstallOptions
 		}
 	}
 
-	final, _ := s.GetTask(task.ID)
+	final, _ := s.GetTask(taskID)
 	if s.Audit != nil {
 		detail := fmt.Sprintf("安装 %s（版本：%s，来源：%s，验签：%v，SHA-256：%v）",
 			spec.Name, final.Version, final.Source, final.ManifestVerified, final.SHA256Verified)
@@ -628,6 +817,54 @@ func (s *Service) InstallApp(ctx context.Context, id string, opts InstallOptions
 		_ = s.Audit.Log(ctx, opts.Actor, opts.ClientIP, "appstore", "app_installed", detail)
 	}
 	return final, nil
+}
+
+// StartInstall 校验前置条件并异步启动后台安装任务，立即返回 running 状态（防止低配机触发 HTTP WriteTimeout）。
+func (s *Service) StartInstall(ctx context.Context, id string, opts InstallOptions) (TaskStatus, error) {
+	spec, activeSource, tempSwitched, err := s.prepareInstall(ctx, id, opts)
+	if err != nil {
+		return TaskStatus{}, err
+	}
+	task, err := s.tryReserveTask(spec, "install", activeSource, tempSwitched, nil)
+	if err != nil {
+		return task, err
+	}
+
+	timeout := taskTimeoutManifest
+	if spec.InstallKind == InstallKindAPT {
+		timeout = taskTimeoutAPT
+	}
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.updateTask(task.ID, func(t *TaskStatus) {
+					t.State = "failed"
+					t.Step = "安装异常中断"
+					t.ErrorCode = "INSTALL_PANIC"
+					t.Message = fmt.Sprintf("后台安装任务出现异常：%v", rec)
+				})
+				s.releaseTaskSlot(spec.ID, task.ID)
+			}
+		}()
+		bgCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		_, _ = s.executeInstallTask(bgCtx, spec, task.ID, activeSource, tempSwitched, opts)
+	}()
+	return task, nil
+}
+
+// InstallApp 同步执行前置自检、清单验签、下载验哈希、安全解压、1C1G 默认配置与服务部署。
+// 首选源失败绝不静默切源，立即返回 ErrCodeSourceUnreachable 并附带建议备选源。
+func (s *Service) InstallApp(ctx context.Context, id string, opts InstallOptions) (TaskStatus, error) {
+	spec, activeSource, tempSwitched, err := s.prepareInstall(ctx, id, opts)
+	if err != nil {
+		return TaskStatus{}, err
+	}
+	task, err := s.tryReserveTask(spec, "install", activeSource, tempSwitched, nil)
+	if err != nil {
+		return task, err
+	}
+	return s.executeInstallTask(ctx, spec, task.ID, activeSource, tempSwitched, opts)
 }
 
 const (
@@ -699,7 +936,7 @@ func (s *Service) runDpkgConfigure(ctx context.Context, taskID string) {
 		t.Progress = 12
 		t.Message = "正在执行 dpkg --configure -a 自动兜底修复可能中断的安装状态..."
 	})
-	cfgCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	cfgCtx, cancel := context.WithTimeout(ctx, dpkgConfigureTimeout)
 	defer cancel()
 	_, _ = s.runCmd(cfgCtx, "env", "DEBIAN_FRONTEND=noninteractive", "dpkg", "--configure", "-a")
 }
@@ -711,7 +948,7 @@ func (s *Service) installChromiumUbuntu(ctx context.Context, spec AppSpec, taskI
 		t.Progress = 10
 		t.Message = "检测到 Ubuntu 系统，正在清理可能卡住的 chromium-browser 过渡包..."
 	})
-	rmCtx, cancelRm := context.WithTimeout(ctx, 120*time.Second)
+	rmCtx, cancelRm := context.WithTimeout(ctx, dpkgConfigureTimeout)
 	_, _ = s.runCmd(rmCtx, "env", "DEBIAN_FRONTEND=noninteractive", "dpkg", "--remove", "--force-remove-reinstreq", "chromium-browser")
 	cancelRm()
 
@@ -723,13 +960,13 @@ func (s *Service) installChromiumUbuntu(ctx context.Context, spec AppSpec, taskI
 		t.Progress = 25
 		t.Message = "正在安装 software-properties-common、ca-certificates 与 gnupg..."
 	})
-	up1Ctx, cancelUp1 := context.WithTimeout(ctx, 180*time.Second)
+	up1Ctx, cancelUp1 := context.WithTimeout(ctx, aptUpdateTimeout)
 	out, err := s.runCmd(up1Ctx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y", "-o", "Acquire::Retries=2")
 	cancelUp1()
 	if err != nil {
 		return fmt.Errorf("APT 更新索引失败：%w (%s)", err, tailText(string(out), 300))
 	}
-	depCtx, cancelDep := context.WithTimeout(ctx, 300*time.Second)
+	depCtx, cancelDep := context.WithTimeout(ctx, aptPPADepTimeout)
 	out, err = s.runCmd(depCtx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "-o", "Acquire::Retries=2", "software-properties-common", "ca-certificates", "gnupg")
 	cancelDep()
 	if err != nil {
@@ -742,7 +979,7 @@ func (s *Service) installChromiumUbuntu(ctx context.Context, spec AppSpec, taskI
 		t.Progress = 42
 		t.Message = "正在添加原生 .deb 软件源 ppa:xtradeb/apps（绕开 Ubuntu Snap 沙盒）..."
 	})
-	ppaCtx, cancelPPA := context.WithTimeout(ctx, 180*time.Second)
+	ppaCtx, cancelPPA := context.WithTimeout(ctx, aptUpdateTimeout)
 	out, err = s.runCmd(ppaCtx, "env", "DEBIAN_FRONTEND=noninteractive", "add-apt-repository", "-y", "ppa:xtradeb/apps")
 	cancelPPA()
 	if err != nil {
@@ -773,7 +1010,7 @@ func (s *Service) installChromiumUbuntu(ctx context.Context, spec AppSpec, taskI
 		t.Progress = 62
 		t.Message = "正在刷新 APT 软件索引以拉取原生 .deb 版 Chromium..."
 	})
-	up2Ctx, cancelUp2 := context.WithTimeout(ctx, 180*time.Second)
+	up2Ctx, cancelUp2 := context.WithTimeout(ctx, aptUpdateTimeout)
 	out, err = s.runCmd(up2Ctx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y", "-o", "Acquire::Retries=2")
 	cancelUp2()
 	if err != nil {
@@ -786,7 +1023,7 @@ func (s *Service) installChromiumUbuntu(ctx context.Context, spec AppSpec, taskI
 		t.Message = fmt.Sprintf("正在安装：%s", strings.Join(spec.APTPackages, " "))
 	})
 	installArgs := append([]string{"DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "-o", "Acquire::Retries=2"}, spec.APTPackages...)
-	instCtx, cancelInst := context.WithTimeout(ctx, 600*time.Second)
+	instCtx, cancelInst := context.WithTimeout(ctx, aptInstallTimeout)
 	out, err = s.runCmd(instCtx, "env", installArgs...)
 	cancelInst()
 	if err != nil {
@@ -819,7 +1056,7 @@ func (s *Service) installFromAPT(ctx context.Context, spec AppSpec, taskID strin
 			t.Progress = 25
 			t.Message = fmt.Sprintf("正在通过系统 APT 官方源准备安装 %s...", spec.Name)
 		})
-		updateCtx, cancel1 := context.WithTimeout(ctx, 180*time.Second)
+		updateCtx, cancel1 := context.WithTimeout(ctx, aptUpdateTimeout)
 		defer cancel1()
 		if out, err := s.runCmd(updateCtx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y", "-o", "Acquire::Retries=2"); err != nil {
 			return fmt.Errorf("APT 更新索引失败：%w (%s)", err, tailText(string(out), 300))
@@ -831,7 +1068,7 @@ func (s *Service) installFromAPT(ctx context.Context, spec AppSpec, taskID strin
 			t.Message = fmt.Sprintf("正在安装：%s", strings.Join(spec.APTPackages, " "))
 		})
 		args := append([]string{"DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "-o", "Acquire::Retries=2"}, spec.APTPackages...)
-		installCtx, cancel2 := context.WithTimeout(ctx, 600*time.Second)
+		installCtx, cancel2 := context.WithTimeout(ctx, aptInstallTimeout)
 		defer cancel2()
 		if out, err := s.runCmd(installCtx, "env", args...); err != nil {
 			return fmt.Errorf("APT 安装 %s 失败：%w (%s)", spec.Name, err, tailText(string(out), 400))
@@ -1333,6 +1570,44 @@ func (s *Service) ControlApp(ctx context.Context, id, action, actor, clientIP st
 	return st, nil
 }
 
+// StartUninstall 校验前置条件并异步启动后台卸载任务，立即返回 running 状态。
+func (s *Service) StartUninstall(ctx context.Context, id string, keepData bool, actor, clientIP string) (TaskStatus, error) {
+	spec, ok := LookupApp(id)
+	if !ok {
+		return TaskStatus{}, &AppError{Code: "APP_NOT_FOUND", Message: fmt.Sprintf("未找到应用 %q", id), HTTPStatus: 404}
+	}
+	if spec.IsBase {
+		return TaskStatus{}, &AppError{Code: "BASE_PROTECTED", Message: fmt.Sprintf("%s 为面板核心底座组件，禁止在软件商城中卸载。", spec.Name), HTTPStatus: 403}
+	}
+	src := "local"
+	if spec.InstallKind == InstallKindAPT {
+		src = "apt"
+	}
+	kd := keepData
+	task, err := s.tryReserveTask(spec, "uninstall", src, false, &kd)
+	if err != nil {
+		return task, err
+	}
+
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.updateTask(task.ID, func(t *TaskStatus) {
+					t.State = "failed"
+					t.Step = "卸载异常中断"
+					t.ErrorCode = "UNINSTALL_PANIC"
+					t.Message = fmt.Sprintf("后台卸载任务出现异常：%v", rec)
+				})
+				s.releaseTaskSlot(spec.ID, task.ID)
+			}
+		}()
+		bgCtx, cancel := context.WithTimeout(context.Background(), taskTimeoutUninstall)
+		defer cancel()
+		_ = s.executeUninstallTask(bgCtx, spec, task.ID, keepData, actor, clientIP)
+	}()
+	return task, nil
+}
+
 // UninstallApp 安全卸载软件商城应用（默认保留配置与数据，严禁卸载底座 Xray/Caddy）。
 func (s *Service) UninstallApp(ctx context.Context, id string, keepData bool, actor, clientIP string) error {
 	spec, ok := LookupApp(id)
@@ -1342,8 +1617,44 @@ func (s *Service) UninstallApp(ctx context.Context, id string, keepData bool, ac
 	if spec.IsBase {
 		return &AppError{Code: "BASE_PROTECTED", Message: fmt.Sprintf("%s 为面板核心底座组件，禁止在软件商城中卸载。", spec.Name), HTTPStatus: 403}
 	}
+	src := "local"
+	if spec.InstallKind == InstallKindAPT {
+		src = "apt"
+	}
+	kd := keepData
+	task, err := s.tryReserveTask(spec, "uninstall", src, false, &kd)
+	if err != nil {
+		return err
+	}
+	return s.executeUninstallTask(ctx, spec, task.ID, keepData, actor, clientIP)
+}
+
+func (s *Service) executeUninstallTask(ctx context.Context, spec AppSpec, taskID string, keepData bool, actor, clientIP string) error {
+	defer s.releaseTaskSlot(spec.ID, taskID)
+
+	failTask := func(err error) error {
+		var appErr *AppError
+		code := "UNINSTALL_FAILED"
+		msg := err.Error()
+		if errors.As(err, &appErr) {
+			code = appErr.Code
+			msg = appErr.Message
+		}
+		s.updateTask(taskID, func(t *TaskStatus) {
+			t.State = "failed"
+			t.Step = "卸载失败"
+			t.ErrorCode = code
+			t.Message = msg
+		})
+		return err
+	}
 
 	if spec.HasService && spec.Unit != "" {
+		s.updateTask(taskID, func(t *TaskStatus) {
+			t.Step = "正在停止服务"
+			t.Progress = 20
+			t.Message = fmt.Sprintf("正在停止并移除服务单元 %s...", spec.Unit)
+		})
 		_ = sysops.ControlUnitWithRunner(ctx, spec.Unit, "stop", s.SysRunner)
 		if s.RootDir == "" {
 			dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -1359,7 +1670,12 @@ func (s *Service) UninstallApp(ctx context.Context, id string, keepData bool, ac
 	}
 
 	if spec.InstallKind == InstallKindAPT {
-		actx, cancel := context.WithTimeout(ctx, 300*time.Second)
+		s.updateTask(taskID, func(t *TaskStatus) {
+			t.Step = "正在卸载系统软件包"
+			t.Progress = 50
+			t.Message = fmt.Sprintf("正在通过 APT 卸载 %s...", spec.Name)
+		})
+		actx, cancel := context.WithTimeout(ctx, aptUninstallTimeout)
 		defer cancel()
 		cmd := "remove"
 		if !keepData {
@@ -1368,25 +1684,35 @@ func (s *Service) UninstallApp(ctx context.Context, id string, keepData bool, ac
 		pkgs := s.resolveAPTUninstallPackages(ctx, spec)
 		args := append([]string{"DEBIAN_FRONTEND=noninteractive", "apt-get", cmd, "-y"}, pkgs...)
 		if out, err := s.runCmd(actx, "env", args...); err != nil {
-			return &AppError{Code: "UNINSTALL_FAILED", Message: fmt.Sprintf("卸载 %s 失败：%s", spec.Name, tailText(string(out), 300)), HTTPStatus: 500}
+			return failTask(&AppError{Code: "UNINSTALL_FAILED", Message: fmt.Sprintf("卸载 %s 失败：%s", spec.Name, tailText(string(out), 300)), HTTPStatus: 500})
 		}
 		if !keepData {
-			arCtx, arCancel := context.WithTimeout(ctx, 300*time.Second)
+			s.updateTask(taskID, func(t *TaskStatus) {
+				t.Step = "正在清理无用依赖"
+				t.Progress = 75
+				t.Message = fmt.Sprintf("正在执行 apt-get autoremove 清理 %s 关联依赖...", spec.Name)
+			})
+			arCtx, arCancel := context.WithTimeout(ctx, aptUninstallTimeout)
 			defer arCancel()
 			if out, err := s.runCmd(arCtx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "autoremove", "--purge", "-y"); err != nil {
-				return &AppError{Code: "UNINSTALL_FAILED", Message: fmt.Sprintf("清理 %s 依赖失败：%s", spec.Name, tailText(string(out), 300)), HTTPStatus: 500}
+				return failTask(&AppError{Code: "UNINSTALL_FAILED", Message: fmt.Sprintf("清理 %s 依赖失败：%s", spec.Name, tailText(string(out), 300)), HTTPStatus: 500})
 			}
 		}
 		if s.SysRunner != nil || s.RootDir == "" {
 			if known, remaining := s.listInstalledAPTPackages(ctx, aptQueryPatterns(spec)); known && len(remaining) > 0 {
-				return &AppError{
+				return failTask(&AppError{
 					Code:       "UNINSTALL_FAILED",
 					Message:    fmt.Sprintf("卸载 %s 未彻底完成，系统中仍残留已安装包：%s", spec.Name, strings.Join(remaining, ", ")),
 					HTTPStatus: 500,
-				}
+				})
 			}
 		}
 	} else {
+		s.updateTask(taskID, func(t *TaskStatus) {
+			t.Step = "正在移除程序文件"
+			t.Progress = 65
+			t.Message = fmt.Sprintf("正在移除 %s 可执行文件...", spec.Name)
+		})
 		if spec.ID == "acme" {
 			if !keepData {
 				_ = os.RemoveAll(s.targetPath(spec.InstallDir))
@@ -1402,6 +1728,11 @@ func (s *Service) UninstallApp(ctx context.Context, id string, keepData bool, ac
 	}
 
 	if !keepData {
+		s.updateTask(taskID, func(t *TaskStatus) {
+			t.Step = "正在清理配置与数据"
+			t.Progress = 90
+			t.Message = fmt.Sprintf("正在清理 %s 自有配置与数据目录...", spec.Name)
+		})
 		for _, dir := range spec.DataDirs {
 			// 安全护栏：绝不误删 /var/www、/var/lib/vpshub 或系统根目录
 			clean := filepath.Clean(dir)
@@ -1419,13 +1750,21 @@ func (s *Service) UninstallApp(ctx context.Context, id string, keepData bool, ac
 	if s.Store != nil {
 		_ = s.Store.SetSetting(ctx, "appstore.version."+spec.ID, "")
 	}
+	msg := fmt.Sprintf("已卸载 %s 并保留配置与数据", spec.Name)
+	mode := "保留数据"
+	if !keepData {
+		msg = fmt.Sprintf("已卸载 %s 并清理自有配置与数据", spec.Name)
+		mode = "清理数据"
+	}
 	if s.Audit != nil {
-		mode := "保留数据"
-		if !keepData {
-			mode = "清理数据"
-		}
 		_ = s.Audit.Log(ctx, actor, clientIP, "appstore", "app_uninstalled", fmt.Sprintf("已卸载 %s（%s）", spec.Name, mode))
 	}
+	s.updateTask(taskID, func(t *TaskStatus) {
+		t.State = "succeeded"
+		t.Step = "卸载完成"
+		t.Progress = 100
+		t.Message = msg
+	})
 	return nil
 }
 
