@@ -850,3 +850,205 @@ func TestPostgreSQLUninstallAndVersionDetection(t *testing.T) {
 		t.Fatalf("expected UNINSTALL_FAILED when package remains installed, got %v", err)
 	}
 }
+
+func TestAsyncJobsSubmitConcurrencyAndPolling(t *testing.T) {
+	t.Run("InstallAsync_202_PreventDuplicate_PollSucceeded", func(t *testing.T) {
+		st, aud := newTestStoreAndAudit(t)
+		svc := NewService(st, aud, nil)
+		svc.RootDir = t.TempDir()
+		svc.OSIDProbe = func() string { return "debian" }
+		svc.HostProbe = func() HostFacts {
+			return HostFacts{MemTotalMB: 2048, SwapTotalMB: 2048, DiskFreeMB: 10240}
+		}
+
+		release := make(chan struct{})
+		started := make(chan struct{}, 1)
+		svc.SysRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			line := name + " " + strings.Join(args, " ")
+			if strings.Contains(line, "apt-get install") {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-release
+				bin := svc.targetPath(chromiumBinPath)
+				_ = os.MkdirAll(filepath.Dir(bin), 0o755)
+				_ = os.WriteFile(bin, []byte("\x7fELF-native-chromium"), 0o755)
+			}
+			return []byte("ok"), nil
+		}
+
+		h := NewHandler(svc, nil)
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /api/appstore/apps/{id}/install", h.HandleInstall)
+		mux.HandleFunc("GET /api/appstore/jobs/{id}", h.HandleGetTask)
+		mux.HandleFunc("GET /api/appstore/apps/{id}/job", h.HandleGetAppJob)
+
+		// 1. 提交安装立即返回 202 running
+		req := httptest.NewRequest(http.MethodPost, "/api/appstore/apps/chromium/install", strings.NewReader(`{}`))
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, req)
+		if rr.Code != http.StatusAccepted {
+			t.Fatalf("expected HTTP 202, got %d body=%s", rr.Code, rr.Body.String())
+		}
+		var submitResp struct {
+			OK     bool       `json:"ok"`
+			TaskID string     `json:"task_id"`
+			State  string     `json:"state"`
+			Task   TaskStatus `json:"task"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &submitResp); err != nil {
+			t.Fatalf("decode 202 response: %v", err)
+		}
+		if !submitResp.OK || submitResp.TaskID == "" || submitResp.State != "running" {
+			t.Fatalf("unexpected 202 payload: %+v", submitResp)
+		}
+
+		// 等待 apt-get install 真正开始运行（处于阻塞状态）
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for async install to reach apt-get install")
+		}
+
+		// 2. 并发重复提交同一应用必须返回 409 TASK_ALREADY_RUNNING 并附带运行中任务
+		dupReq := httptest.NewRequest(http.MethodPost, "/api/appstore/apps/chromium/install", strings.NewReader(`{}`))
+		dupRR := httptest.NewRecorder()
+		mux.ServeHTTP(dupRR, dupReq)
+		if dupRR.Code != http.StatusConflict {
+			t.Fatalf("expected HTTP 409 on duplicate submit, got %d body=%s", dupRR.Code, dupRR.Body.String())
+		}
+		var dupResp struct {
+			Code string     `json:"code"`
+			Task TaskStatus `json:"task"`
+		}
+		if err := json.Unmarshal(dupRR.Body.Bytes(), &dupResp); err != nil {
+			t.Fatalf("decode 409 response: %v", err)
+		}
+		if dupResp.Code != ErrCodeTaskRunning || dupResp.Task.ID != submitResp.TaskID {
+			t.Fatalf("expected TASK_ALREADY_RUNNING with same task ID, got %+v", dupResp)
+		}
+
+		// 3. ListApps 返回 ActiveTask 供刷新页面接续轮询
+		_, _, apps := svc.ListApps(context.Background())
+		var foundActive bool
+		for _, a := range apps {
+			if a.ID == "chromium" && a.ActiveTask != nil && a.ActiveTask.ID == submitResp.TaskID {
+				foundActive = true
+			}
+		}
+		if !foundActive {
+			t.Fatalf("expected ListApps to expose ActiveTask for running chromium install")
+		}
+
+		// 4. 放行任务并轮询 /api/appstore/jobs/{id} 直到 succeeded
+		close(release)
+		var finalTask TaskStatus
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			pReq := httptest.NewRequest(http.MethodGet, "/api/appstore/jobs/"+submitResp.TaskID, nil)
+			pRR := httptest.NewRecorder()
+			mux.ServeHTTP(pRR, pReq)
+			if pRR.Code != http.StatusOK {
+				t.Fatalf("poll job code=%d body=%s", pRR.Code, pRR.Body.String())
+			}
+			var pollResp struct {
+				Task TaskStatus `json:"task"`
+			}
+			if err := json.Unmarshal(pRR.Body.Bytes(), &pollResp); err != nil {
+				t.Fatalf("decode poll response: %v", err)
+			}
+			finalTask = pollResp.Task
+			if finalTask.State != "running" {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if finalTask.State != "succeeded" || finalTask.Progress != 100 || finalTask.FinishedAt == "" {
+			t.Fatalf("expected succeeded task after polling, got %+v", finalTask)
+		}
+
+		// 5. 按 app ID 查询最新任务也返回相同完成状态
+		appJobReq := httptest.NewRequest(http.MethodGet, "/api/appstore/apps/chromium/job", nil)
+		appJobRR := httptest.NewRecorder()
+		mux.ServeHTTP(appJobRR, appJobReq)
+		if appJobRR.Code != http.StatusOK || !strings.Contains(appJobRR.Body.String(), `"succeeded"`) {
+			t.Fatalf("expected /apps/chromium/job to return succeeded, code=%d body=%s", appJobRR.Code, appJobRR.Body.String())
+		}
+	})
+
+	t.Run("InstallAsync_FailureReportedViaPolling", func(t *testing.T) {
+		st, aud := newTestStoreAndAudit(t)
+		svc := NewService(st, aud, nil)
+		svc.RootDir = t.TempDir()
+		svc.OSIDProbe = func() string { return "debian" }
+		svc.HostProbe = func() HostFacts {
+			return HostFacts{MemTotalMB: 2048, SwapTotalMB: 2048, DiskFreeMB: 10240}
+		}
+		svc.SysRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			line := name + " " + strings.Join(args, " ")
+			if strings.Contains(line, "apt-get install") {
+				return []byte("E: Unable to locate package chromium"), errors.New("exit status 100")
+			}
+			return []byte("ok"), nil
+		}
+
+		task, err := svc.StartInstall(context.Background(), "chromium", InstallOptions{Actor: "admin", ClientIP: "127.0.0.1"})
+		if err != nil || task.State != "running" {
+			t.Fatalf("expected StartInstall running, got err=%v task=%+v", err, task)
+		}
+		var final TaskStatus
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			cur, ok := svc.GetTask(task.ID)
+			if !ok {
+				t.Fatalf("task disappeared")
+			}
+			final = cur
+			if final.State != "running" {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if final.State != "failed" || final.ErrorCode != "INSTALL_FAILED" || !strings.Contains(final.Message, "Unable to locate package chromium") {
+			t.Fatalf("expected failed task with apt error detail, got %+v", final)
+		}
+		if _, busy := svc.GetActiveTaskForApp("chromium"); busy {
+			t.Fatalf("expected active slot released after failure")
+		}
+	})
+
+	t.Run("UninstallAsync_202_AndComplete", func(t *testing.T) {
+		st, aud := newTestStoreAndAudit(t)
+		svc := NewService(st, aud, nil)
+		svc.RootDir = t.TempDir()
+		binPath := svc.targetPath("/usr/local/bin/openlist")
+		_ = os.MkdirAll(filepath.Dir(binPath), 0o755)
+		_ = os.WriteFile(binPath, []byte("bin"), 0o755)
+
+		h := NewHandler(svc, nil)
+		req := httptest.NewRequest(http.MethodPost, "/api/appstore/apps/openlist/uninstall", strings.NewReader(`{"keep_data":true}`))
+		req.SetPathValue("id", "openlist")
+		rr := httptest.NewRecorder()
+		h.HandleUninstall(rr, req)
+		if rr.Code != http.StatusAccepted {
+			t.Fatalf("expected HTTP 202 for async uninstall, got %d body=%s", rr.Code, rr.Body.String())
+		}
+		var resp struct {
+			TaskID string `json:"task_id"`
+		}
+		_ = json.Unmarshal(rr.Body.Bytes(), &resp)
+		deadline := time.Now().Add(5 * time.Second)
+		var final TaskStatus
+		for time.Now().Before(deadline) {
+			final, _ = svc.GetTask(resp.TaskID)
+			if final.State != "running" {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if final.State != "succeeded" || final.Kind != "uninstall" {
+			t.Fatalf("expected uninstall succeeded, got %+v", final)
+		}
+	})
+}

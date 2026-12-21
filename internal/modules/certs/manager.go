@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -135,6 +136,7 @@ type Manager struct {
 	Store      *store.Store
 	Audit      *audit.Logger
 	Runner     CmdRunner
+	LookPath   func(file string) (string, error) // 可注入命令探测函数（便于单测验证缺失 gcloud CLI 提示）
 	AcmeScript string
 	WebrootDir string
 	CertDir    string
@@ -171,6 +173,135 @@ func (m *Manager) runner() CmdRunner {
 		return m.Runner
 	}
 	return execCmdRunner{}
+}
+
+func (m *Manager) lookPath(file string) (string, error) {
+	if m.LookPath != nil {
+		return m.LookPath(file)
+	}
+	return exec.LookPath(file)
+}
+
+func (m *Manager) checkGCloudCLI() error {
+	if _, err := m.lookPath("gcloud"); err != nil {
+		return errors.New("未检测到 gcloud CLI（Google Cloud SDK），无法使用 Google Cloud DNS（dns_gcloud）签发或续签证书。请先在服务器安装 google-cloud-cli 并确保 gcloud 在 PATH 中后重试")
+	}
+	return nil
+}
+
+func (m *Manager) writeGCloudSAKeyFile(rootDomain, rawJSON string) (filePath, email string, err error) {
+	info, err := ParseGCloudServiceAccountJSON(rawJSON)
+	if err != nil {
+		return "", "", err
+	}
+	dir := m.acmeHome()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", fmt.Errorf("创建 acme.sh 目录失败: %w", err)
+	}
+	safeName := "gcloud-sa-" + SafeCertBaseName(rootDomain) + ".json"
+	dst := filepath.Join(dir, safeName)
+	tmp, err := os.CreateTemp(dir, ".gcloud-sa-*.tmp")
+	if err != nil {
+		return "", "", fmt.Errorf("创建临时密钥文件失败: %w", err)
+	}
+	tmpPath := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.WriteString(strings.TrimSpace(rawJSON) + "\n"); err != nil {
+		_ = tmp.Close()
+		return "", "", fmt.Errorf("写入 Service Account 密钥失败: %w", err)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", "", fmt.Errorf("设置密钥文件 0600 权限失败: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", "", fmt.Errorf("刷盘 Service Account 密钥失败: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", "", fmt.Errorf("关闭密钥文件失败: %w", err)
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return "", "", fmt.Errorf("保存 Service Account 密钥文件失败: %w", err)
+	}
+	_ = os.Chmod(dst, 0o600)
+	ok = true
+	return dst, info.ClientEmail, nil
+}
+
+func (m *Manager) writeTempGCloudSAKeyFile(rawJSON string) (filePath, privateKey string, err error) {
+	info, err := ParseGCloudServiceAccountJSON(rawJSON)
+	if err != nil {
+		return "", "", err
+	}
+	tmp, err := os.CreateTemp("", "vpshub-gcloud-sa-*.json")
+	if err != nil {
+		return "", "", fmt.Errorf("创建临时 Service Account 密钥文件失败: %w", err)
+	}
+	tmpPath := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.WriteString(strings.TrimSpace(rawJSON) + "\n"); err != nil {
+		_ = tmp.Close()
+		return "", "", err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", "", err
+	}
+	ok = true
+	return tmpPath, info.PrivateKey, nil
+}
+
+func (m *Manager) removeManagedGCloudSAKeyFile(filePath string) {
+	if strings.TrimSpace(filePath) == "" {
+		return
+	}
+	cleanHome := filepath.Clean(m.acmeHome())
+	cleanFile := filepath.Clean(filePath)
+	base := filepath.Base(cleanFile)
+	if filepath.Dir(cleanFile) == cleanHome && strings.HasPrefix(base, "gcloud-sa-") && strings.HasSuffix(base, ".json") {
+		_ = os.Remove(cleanFile)
+	}
+}
+
+func buildProviderEnv(providerID string, secrets map[string]string) []string {
+	keys := make([]string, 0, len(secrets))
+	for k := range secrets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	env := make([]string, 0, len(keys)+1)
+	hasActiveCfg := false
+	for _, k := range keys {
+		if k == GCloudSAKeyJSONKey || k == GCloudSAEmailMetaKey {
+			continue
+		}
+		v := strings.TrimSpace(secrets[k])
+		if v == "" {
+			continue
+		}
+		if k == GCloudActiveConfigKey {
+			hasActiveCfg = true
+		}
+		env = append(env, k+"="+v)
+	}
+	if providerID == ProviderGCloud && !hasActiveCfg {
+		env = append(env, GCloudActiveConfigKey+"=default")
+	}
+	return env
 }
 
 func (m *Manager) acmeScript() string {
@@ -293,11 +424,57 @@ func toCredentialView(c store.DNSCredential) CredentialView {
 	if ok {
 		provName = spec.Name
 		for _, f := range spec.Fields {
-			val := strings.TrimSpace(c.Secrets[f.EnvKey])
-			masked := MaskSecret(val)
-			if !f.Secret && val != "" {
-				masked = MaskSecret(val)
+			if spec.ID == ProviderGCloud && f.EnvKey == GCloudSAKeyJSONKey {
+				keyFile := strings.TrimSpace(c.Secrets[GCloudAuthFileOverrideKey])
+				if keyFile == "" {
+					keyFile = strings.TrimSpace(c.Secrets[GCloudADCEnvKey])
+				}
+				if keyFile != "" {
+					email := strings.TrimSpace(c.Secrets[GCloudSAEmailMetaKey])
+					masked := "已落盘密钥文件（0600）"
+					if email != "" {
+						masked = fmt.Sprintf("已落盘 0600（%s）", MaskEmail(email))
+					}
+					fields = append(fields, MaskedField{
+						EnvKey:      f.EnvKey,
+						Label:       f.Label,
+						MaskedValue: masked,
+						Configured:  true,
+					})
+				} else {
+					fields = append(fields, MaskedField{
+						EnvKey:      f.EnvKey,
+						Label:       f.Label,
+						MaskedValue: "",
+						Configured:  false,
+					})
+				}
+				continue
 			}
+			val := strings.TrimSpace(c.Secrets[f.EnvKey])
+			if spec.ID == ProviderGCloud && f.EnvKey == GCloudActiveConfigKey {
+				disp := val
+				if disp == "" {
+					disp = "default（默认）"
+				}
+				fields = append(fields, MaskedField{
+					EnvKey:      f.EnvKey,
+					Label:       f.Label,
+					MaskedValue: disp,
+					Configured:  true,
+				})
+				continue
+			}
+			if spec.ID == ProviderGCloud && f.EnvKey == GCloudProjectKey {
+				fields = append(fields, MaskedField{
+					EnvKey:      f.EnvKey,
+					Label:       f.Label,
+					MaskedValue: val,
+					Configured:  val != "",
+				})
+				continue
+			}
+			masked := MaskSecret(val)
 			fields = append(fields, MaskedField{
 				EnvKey:      f.EnvKey,
 				Label:       f.Label,
@@ -358,6 +535,29 @@ func (m *Manager) SaveCredential(ctx context.Context, rootDomain, provider, labe
 	if err != nil {
 		return CredentialView{}, err
 	}
+	if spec.ID == ProviderGCloud {
+		if rawJSON := cleaned[GCloudSAKeyJSONKey]; rawJSON != "" {
+			keyFile, email, werr := m.writeGCloudSAKeyFile(normRoot, rawJSON)
+			if werr != nil {
+				return CredentialView{}, werr
+			}
+			cleaned[GCloudAuthFileOverrideKey] = keyFile
+			cleaned[GCloudADCEnvKey] = keyFile
+			cleaned[GCloudSAEmailMetaKey] = email
+		} else {
+			if kf := strings.TrimSpace(merged[GCloudAuthFileOverrideKey]); kf != "" {
+				cleaned[GCloudAuthFileOverrideKey] = kf
+			}
+			if adc := strings.TrimSpace(merged[GCloudADCEnvKey]); adc != "" {
+				cleaned[GCloudADCEnvKey] = adc
+			}
+			if em := strings.TrimSpace(merged[GCloudSAEmailMetaKey]); em != "" {
+				cleaned[GCloudSAEmailMetaKey] = em
+			}
+		}
+		// 严禁把完整私钥 JSON 原文写入 SQLite。
+		delete(cleaned, GCloudSAKeyJSONKey)
+	}
 	saved, err := m.Store.UpsertDNSCredential(ctx, store.DNSCredential{
 		RootDomain: normRoot,
 		Provider:   spec.ID,
@@ -379,6 +579,9 @@ func (m *Manager) DeleteCredential(ctx context.Context, id int64, actor, clientI
 	}
 	if err := m.Store.DeleteDNSCredential(ctx, id); err != nil {
 		return err
+	}
+	if cred.Provider == ProviderGCloud {
+		m.removeManagedGCloudSAKeyFile(cred.Secrets[GCloudAuthFileOverrideKey])
 	}
 	m.audit(ctx, actor, clientIP, "dns_credential_delete", fmt.Sprintf("删除根域名 %s（%s）DNS 凭证", cred.RootDomain, cred.Provider))
 	return nil
@@ -493,6 +696,7 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 		}
 	} else {
 		var secrets map[string]string
+		var extraRedact []string
 		if req.DNSCredentialID > 0 {
 			cred, err := m.Store.GetDNSCredential(ctx, req.DNSCredentialID)
 			if err != nil {
@@ -501,12 +705,53 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 			dnsProvider = cred.Provider
 			secrets = cred.Secrets
 			credID = cred.ID
+			if dnsProvider == ProviderGCloud {
+				if err := m.checkGCloudCLI(); err != nil {
+					return CertView{}, err
+				}
+				if keyFile := strings.TrimSpace(secrets[GCloudAuthFileOverrideKey]); keyFile != "" {
+					if _, statErr := os.Stat(keyFile); statErr != nil {
+						return CertView{}, fmt.Errorf("Google Cloud Service Account 密钥文件缺失（%s），请在「1. DNS 配置」重新上传或粘贴", keyFile)
+					}
+				}
+			}
 		} else {
 			spec, cleaned, err := ValidateProviderSecrets(req.DNSProvider, req.DNSSecrets)
 			if err != nil {
 				return CertView{}, err
 			}
 			dnsProvider = spec.ID
+			if dnsProvider == ProviderGCloud {
+				if err := m.checkGCloudCLI(); err != nil {
+					return CertView{}, err
+				}
+				if rawJSON := cleaned[GCloudSAKeyJSONKey]; rawJSON != "" {
+					if saInfo, perr := ParseGCloudServiceAccountJSON(rawJSON); perr == nil && saInfo.PrivateKey != "" {
+						extraRedact = append(extraRedact, saInfo.PrivateKey, rawJSON)
+					}
+					if req.SaveDNSCredential {
+						keyFile, email, werr := m.writeGCloudSAKeyFile(rootDomain, rawJSON)
+						if werr != nil {
+							return CertView{}, werr
+						}
+						cleaned[GCloudAuthFileOverrideKey] = keyFile
+						cleaned[GCloudADCEnvKey] = keyFile
+						cleaned[GCloudSAEmailMetaKey] = email
+					} else {
+						tmpPath, privKey, werr := m.writeTempGCloudSAKeyFile(rawJSON)
+						if werr != nil {
+							return CertView{}, werr
+						}
+						defer os.Remove(tmpPath)
+						if privKey != "" {
+							extraRedact = append(extraRedact, privKey)
+						}
+						cleaned[GCloudAuthFileOverrideKey] = tmpPath
+						cleaned[GCloudADCEnvKey] = tmpPath
+					}
+					delete(cleaned, GCloudSAKeyJSONKey)
+				}
+			}
 			secrets = cleaned
 			if req.SaveDNSCredential {
 				saved, err := m.Store.UpsertDNSCredential(ctx, store.DNSCredential{
@@ -521,8 +766,11 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 				credID = saved.ID
 			}
 		}
-		for k, v := range secrets {
-			env = append(env, k+"="+v)
+		env = buildProviderEnv(dnsProvider, secrets)
+		if len(extraRedact) > 0 {
+			for _, er := range extraRedact {
+				env = append(env, "__VPSHUB_REDACT__="+er)
+			}
 		}
 	}
 
@@ -556,7 +804,9 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 	}
 
 	certPath, keyPath := m.CertPathsForDomain(domain)
-	issueRes := m.runAcme(ctx, env, issueArgs...)
+	// 传给 acme.sh 的真实环境变量需剔除仅用于日志脱敏的占位键。
+	execEnv := filterExecEnv(env)
+	issueRes := m.runAcme(ctx, execEnv, issueArgs...)
 	logBuf.WriteString(redactSecrets(issueRes.Output, env) + "\n")
 	if issueRes.Err != nil {
 		_, _ = m.Store.UpsertCertificate(ctx, store.CertificateRecord{
@@ -675,12 +925,26 @@ func (m *Manager) Renew(ctx context.Context, id int64, actor, clientIP string) (
 	}
 
 	var env []string
-	if rec.Method == MethodDNS && rec.DNSCredentialID > 0 {
-		if cred, err := m.Store.GetDNSCredential(ctx, rec.DNSCredentialID); err == nil {
-			for k, v := range cred.Secrets {
-				env = append(env, k+"="+v)
+	if rec.Method == MethodDNS {
+		if rec.DNSProvider == ProviderGCloud {
+			if err := m.checkGCloudCLI(); err != nil {
+				return CertView{}, err
 			}
 		}
+		var secrets map[string]string
+		if rec.DNSCredentialID > 0 {
+			if cred, err := m.Store.GetDNSCredential(ctx, rec.DNSCredentialID); err == nil {
+				secrets = cred.Secrets
+				if rec.DNSProvider == ProviderGCloud {
+					if keyFile := strings.TrimSpace(secrets[GCloudAuthFileOverrideKey]); keyFile != "" {
+						if _, statErr := os.Stat(keyFile); statErr != nil {
+							return CertView{}, fmt.Errorf("Google Cloud Service Account 密钥文件缺失（%s），请在「1. DNS 配置」重新上传或粘贴", keyFile)
+						}
+					}
+				}
+			}
+		}
+		env = buildProviderEnv(rec.DNSProvider, secrets)
 	}
 
 	targetDomain := rec.Domain
@@ -840,14 +1104,42 @@ func (m *Manager) audit(ctx context.Context, actor, clientIP, action, detail str
 	}
 }
 
+var (
+	privateKeyBlockRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	privateKeyJSONRe  = regexp.MustCompile(`"private_key"\s*:\s*"[^"]*"`)
+)
+
+func filterExecEnv(env []string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "__VPSHUB_REDACT__=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func redactSecrets(text string, env []string) string {
 	out := text
 	for _, kv := range env {
 		parts := strings.SplitN(kv, "=", 2)
-		if len(parts) == 2 && len(parts[1]) >= 4 {
-			out = strings.ReplaceAll(out, parts[1], "[已脱敏]")
+		if len(parts) != 2 {
+			continue
+		}
+		key, val := parts[0], parts[1]
+		if key == GCloudActiveConfigKey || key == GCloudProjectKey || key == GCloudAuthFileOverrideKey || key == GCloudADCEnvKey {
+			continue
+		}
+		if len(val) >= 4 {
+			out = strings.ReplaceAll(out, val, "[已脱敏]")
 		}
 	}
+	out = privateKeyBlockRe.ReplaceAllString(out, "[已脱敏私钥]")
+	out = privateKeyJSONRe.ReplaceAllString(out, `"private_key":"[已脱敏]"`)
 	return out
 }
 
