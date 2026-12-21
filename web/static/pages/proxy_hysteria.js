@@ -232,6 +232,7 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
 
             <div class="btn-row" style="margin-top:6px">
               <button type="submit" class="btn btn-primary" id="hy-simple-save">一键保存并应用（小白强抗审查模式）</button>
+              <button type="button" class="btn btn-sm btn-jump-adv" id="hy-jump-adv">展开专业配置 ↓</button>
             </div>
           </form>
         </div>
@@ -320,7 +321,7 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
         </div>
       </details>
 
-      <details class="adv-box">
+      <details class="adv-box" id="hy-adv-details">
         <summary>
           <span class="adv-summary-label">专业化配置模式（TLS / 多用户 / 伪装 / Brutal 带宽 / QUIC / Gecko / ECH / mimic / ACL / 流量统计 / 嗅探）</span>
           <span class="badge">进阶</span>
@@ -633,6 +634,13 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
     container.querySelector("#hy-adv-gen-pw")?.addEventListener("click", generatePassword);
     container.querySelector("#hy-goto-certs")?.addEventListener("click", () => {
       if (typeof navigate === "function") navigate("sites/certs");
+    });
+
+    container.querySelector("#hy-jump-adv")?.addEventListener("click", () => {
+      const box = container.querySelector("#hy-adv-details");
+      if (!box) return;
+      box.open = true;
+      box.scrollIntoView({ behavior: "smooth", block: "start" });
     });
 
     // 双向实时同步共享字段（精简表单 <-> 进阶框 <-> 专业表单）

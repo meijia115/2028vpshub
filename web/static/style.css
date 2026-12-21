@@ -832,24 +832,28 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
 /* Unified Collapsible Advanced Box */
 details.adv-box {
-  border: 1px dashed var(--border-strong);
+  display: block;
+  flex-shrink: 0;
+  border: 1px solid rgba(88, 166, 255, 0.36);
   border-radius: var(--radius);
-  background: var(--bg-elevated);
+  background: #1b222c;
   margin-bottom: 14px;
-  overflow: hidden;
-  transition: border-color 0.15s ease, background 0.15s ease;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
 }
 details.adv-box:hover {
   border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.22);
 }
 details.adv-box[open] {
   border-style: solid;
-  border-color: rgba(88, 166, 255, 0.5);
+  border-color: rgba(88, 166, 255, 0.65);
 }
 details.adv-box > summary {
   list-style: none;
   cursor: pointer;
+  min-height: 46px;
   padding: 12px 16px;
+  border-radius: calc(var(--radius) - 1px);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -860,44 +864,79 @@ details.adv-box > summary {
   user-select: none;
   transition: background 0.15s ease, color 0.15s ease;
 }
+details.adv-box > summary:hover {
+  background: rgba(88, 166, 255, 0.1);
+}
 details.adv-box > summary::-webkit-details-marker {
   display: none;
 }
 details.adv-box > summary::before {
   content: "▸";
-  color: var(--text-muted);
-  font-size: 12px;
-  margin-right: 4px;
-  transition: transform 0.15s ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--accent-bg);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  margin-right: 2px;
+  transition: transform 0.15s ease, background 0.15s ease, color 0.15s ease;
   flex-shrink: 0;
 }
 details.adv-box[open] > summary::before {
   content: "▾";
-  color: var(--accent);
+  background: rgba(88, 166, 255, 0.24);
+  color: #fff;
 }
 details.adv-box > summary > .adv-summary-label {
   flex: 1;
   min-width: 0;
 }
 details.adv-box[open] > summary {
-  border-bottom: 1px solid var(--border);
-  background: rgba(88, 166, 255, 0.06);
+  border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
+  border-bottom: 1px solid rgba(88, 166, 255, 0.28);
+  background: rgba(88, 166, 255, 0.08);
   color: var(--accent);
 }
 .adv-box-body {
   padding: 16px 18px;
 }
 details.adv-box.is-compact {
-  background: var(--bg-inset);
+  background: #141a22;
+  border-color: rgba(88, 166, 255, 0.26);
   border-radius: var(--radius-sm);
   margin-bottom: 10px;
 }
 details.adv-box.is-compact > summary {
-  padding: 9px 12px;
+  min-height: 36px;
+  padding: 8px 12px;
+  border-radius: calc(var(--radius-sm) - 1px);
   font-size: 12.5px;
+}
+details.adv-box.is-compact[open] > summary {
+  border-radius: calc(var(--radius-sm) - 1px) calc(var(--radius-sm) - 1px) 0 0;
+}
+details.adv-box.is-compact > summary::before {
+  width: 17px;
+  height: 17px;
+  font-size: 11px;
 }
 details.adv-box.is-compact > .adv-box-body {
   padding: 12px 14px 4px;
+}
+.btn-jump-adv {
+  background: var(--accent-bg);
+  border-color: rgba(88, 166, 255, 0.45);
+  color: var(--accent);
+}
+.btn-jump-adv:hover:not(:disabled) {
+  background: rgba(56, 139, 253, 0.24);
+  border-color: var(--accent);
+  color: #b7d7ff;
 }
 
 /* System wrapper subtle adjustment for Phase 1 */

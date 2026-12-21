@@ -334,6 +334,7 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
               <button type="submit" class="btn btn-primary" id="px-simple-save">
                 ${snap.configured ? "保存并应用配置（1.5s 后平滑重启）" : "一键生成并保存配置（1.5s 后平滑重启）"}
               </button>
+              <button type="button" class="btn btn-sm btn-jump-adv" id="px-jump-adv">展开专业配置 ↓</button>
             </div>
           </form>
         </div>
@@ -366,7 +367,7 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
         </div>
       </div>
 
-      <details class="adv-box" style="margin-top:16px">
+      <details class="adv-box" id="px-adv-details" style="margin-top:16px">
         <summary>
           <span class="adv-summary-label">专业化配置模式（dest / SNI / ShortID / 指纹 / spiderX / flow / xver / sniffing / domainStrategy / 后量子）</span>
           <span class="badge">进阶</span>
@@ -582,6 +583,13 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
   function bindEvents() {
     container.querySelector("#px-goto-sites")?.addEventListener("click", () => {
       if (typeof navigate === "function") navigate("sites/list");
+    });
+
+    container.querySelector("#px-jump-adv")?.addEventListener("click", () => {
+      const box = container.querySelector("#px-adv-details");
+      if (!box) return;
+      box.open = true;
+      box.scrollIntoView({ behavior: "smooth", block: "start" });
     });
 
     container.querySelectorAll("[data-copy-link]").forEach((btn) => {
