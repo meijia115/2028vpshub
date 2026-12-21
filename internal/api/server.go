@@ -297,6 +297,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/certs/credentials/match", s.requireAuth(http.HandlerFunc(s.certs.HandleMatchCredential)))
 	s.mux.Handle("POST /api/certs/credentials", s.requireAuth(http.HandlerFunc(s.certs.HandleSaveCredential)))
 	s.mux.Handle("DELETE /api/certs/credentials/{id}", s.requireAuth(http.HandlerFunc(s.certs.HandleDeleteCredential)))
+	s.mux.Handle("POST /api/certs/ca/google", s.requireAuth(http.HandlerFunc(s.certs.HandleSaveGoogleCA)))
 	s.mux.Handle("POST /api/certs/issue", s.requireAuth(http.HandlerFunc(s.certs.HandleIssue)))
 	s.mux.Handle("POST /api/certs/{id}/renew", s.requireAuth(http.HandlerFunc(s.certs.HandleRenew)))
 	s.mux.Handle("GET /api/certs/{id}/log", s.requireAuth(http.HandlerFunc(s.certs.HandleLog)))

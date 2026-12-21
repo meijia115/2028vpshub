@@ -257,6 +257,7 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
                 .map((c) => {
                   const x = c.x509 || {};
                   const methodText = c.method === "dns" ? `DNS API（${c.provider_name || c.dns_provider}）` : "80 webroot";
+                  const caLabel = c.ca_server === "google" ? "Google Public CA" : (x.issuer || "Let's Encrypt");
                   const alts = (c.alt_domains || []).length ? `<div class="td-muted" style="font-size:11.5px">附加：${esc(c.alt_domains.join(", "))}</div>` : "";
                   const pathInfo = `<div class="td-muted mono" style="font-size:11px;margin-top:2px">${esc(c.cert_path)}</div>`;
                   return `
@@ -268,7 +269,7 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
                       </td>
                       <td>
                         <span class="badge">${esc(methodText)}</span>
-                        <div class="td-muted" style="font-size:11.5px;margin-top:2px">${esc(c.key_type || "ec-384")} · ${esc(x.issuer || "Let's Encrypt")}</div>
+                        <div class="td-muted" style="font-size:11.5px;margin-top:2px">${esc(c.key_type || "ec-384")} · ${esc(caLabel)}</div>
                       </td>
                       <td>${statusBadge(c)}</td>
                       <td class="td-muted" style="white-space:nowrap">${x.not_after ? esc(formatTime(x.not_after)) : "-"}</td>
@@ -325,8 +326,13 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
               <span class="k">DNS API 凭证</span>
               <span class="v">${(snap.credentials || []).length} 组</span>
             </div>
+            <div class="status-kv">
+              <span class="k">Google Public CA</span>
+              <span class="v">${snap.google_ca?.registered ? `<span class="badge ok"><i class="dot"></i>已绑定 Google CA 账户</span>` : `<span class="badge">未绑定</span>`}</span>
+            </div>
           </div>
           <div class="btn-row" style="margin-bottom:12px">
+            <button type="button" class="btn btn-sm" id="cert-cfg-google-ca">${snap.google_ca?.registered ? "查看/更新 Google CA" : "绑定 Google CA"}</button>
             <button type="button" class="btn btn-sm" id="cert-goto-dns">管理 DNS 凭证</button>
             <button type="button" class="btn btn-sm btn-accent" id="cert-goto-sites">下一步：3. 网站管理 →</button>
           </div>
@@ -342,6 +348,9 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
       </div>
     `;
 
+    root.querySelector("#cert-cfg-google-ca")?.addEventListener("click", () => {
+      openGoogleCAModal();
+    });
     root.querySelector("#cert-goto-dns")?.addEventListener("click", () => {
       if (typeof onSwitchTab === "function") onSwitchTab("dns");
     });
@@ -552,22 +561,127 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
     });
   }
 
+  function googleCAFieldsHTML(prefix = "gca-", gca = null) {
+    const reg = Boolean(gca && gca.registered);
+    const cmdsHint = `
+      <div class="alert info" style="margin:8px 0 10px;font-size:12px;line-height:1.6">
+        <div><strong>获取一次性 EAB 密钥（在 GCP Cloud Shell 或已登录 gcloud 的终端执行）：</strong></div>
+        <div class="mono" style="margin-top:4px;user-select:all">gcloud services enable publicca.googleapis.com</div>
+        <div class="mono" style="user-select:all">gcloud publicca external-account-keys create</div>
+      </div>
+    `;
+    const inputsHTML = `
+      ${cmdsHint}
+      <div class="field">
+        <label for="${prefix}email">联系邮箱 <span style="color:var(--danger)">*</span></label>
+        <input id="${prefix}email" type="email" autocomplete="off" placeholder="例如 you@example.com" value="${esc(gca?.email || "")}" />
+        <div class="field-hint">用于向 Google Trust Services 注册 ACME 账户（非必须为 Gmail）。</div>
+      </div>
+      <div class="field">
+        <label for="${prefix}kid">EAB keyId <span style="color:var(--danger)">*</span></label>
+        <input id="${prefix}kid" type="password" autocomplete="off" placeholder="${reg ? `已绑定（${esc(gca?.eab_kid_masked || "****")}），留空免重复填写` : "粘贴 keyId 值"}" />
+      </div>
+      <div class="field">
+        <label for="${prefix}hmac">EAB b64MacKey <span style="color:var(--danger)">*</span></label>
+        <input id="${prefix}hmac" type="password" autocomplete="off" placeholder="${reg ? "已绑定一次性 EAB，仅更换账户时重新填写" : "粘贴 b64MacKey 值"}" />
+        <div class="field-hint">EAB 仅用于首次注册账户（一次性有效），注册成功后界面与日志严禁回显完整密钥。</div>
+      </div>
+    `;
+    if (reg) {
+      return `
+        <div class="alert ok" style="margin:8px 0">
+          <span class="badge ok" style="margin-right:6px"><i class="dot"></i>已绑定 Google CA 账户</span>
+          <span>${esc(gca.email || "")}${gca.eab_kid_masked ? ` · KID ${esc(gca.eab_kid_masked)}` : ""} — 新签与续签证书均免重复填写 EAB。</span>
+        </div>
+        <details class="adv-box is-compact" style="margin-bottom:8px">
+          <summary><span class="adv-summary-label">更换 / 重新注册 Google CA 账户（选填）</span></summary>
+          <div class="adv-box-body">${inputsHTML}</div>
+        </details>
+      `;
+    }
+    return inputsHTML;
+  }
+
+  function openGoogleCAModal() {
+    const gca = (snap && snap.google_ca) || {};
+    const box = openModal({
+      title: "Google Public CA（Google Trust Services）账户配置",
+      closeOnBackdrop: false,
+      bodyHTML: `
+        <p class="field-hint" style="margin:0 0 10px">使用 Google Public CA（<code class="mono">--server google</code>）签发免费证书，支持 80 端口 HTTP 验证或任意 DNS 服务商验证，<strong>无需将域名托管到 Google Cloud DNS</strong>。</p>
+        ${googleCAFieldsHTML("gm-", gca)}
+        <div id="gm-log-wrap" class="hidden" style="margin-top:10px">
+          <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px">注册日志（脱敏输出）：</div>
+          <pre id="gm-log" class="as-log-pre" style="max-height:180px;overflow-y:auto;margin:0"></pre>
+        </div>
+      `,
+      footerButtons: [
+        { label: "关闭", onClick: (close) => close() },
+        {
+          label: gca.registered ? "重新注册绑定" : "保存并注册 Google CA 账户",
+          className: "btn-primary",
+          disabled: Boolean(snap && !snap.acme_installed),
+          onClick: async (close) => {
+            const google_email = box.querySelector("#gm-email")?.value.trim() || "";
+            const google_eab_kid = box.querySelector("#gm-kid")?.value.trim() || "";
+            const google_eab_hmac_key = box.querySelector("#gm-hmac")?.value.trim() || "";
+            const logWrap = box.querySelector("#gm-log-wrap");
+            const logPre = box.querySelector("#gm-log");
+            if (logWrap) logWrap.classList.remove("hidden");
+            if (logPre) logPre.textContent = "[准备中] 正在向 Google Public CA 注册 ACME 账户（EAB 已脱敏）...";
+            try {
+              const res = await apiPost("/api/certs/ca/google", {
+                google_email,
+                google_eab_kid,
+                google_eab_hmac_key,
+                register_now: true,
+              });
+              if (logPre) logPre.textContent = res.log || "[完成] 已成功绑定 Google Public CA 账户。";
+              toast("已绑定 Google Public CA 账户，后续签发免填 EAB", "ok", 4000);
+              await loadData(false);
+              close();
+            } catch (err) {
+              if (logPre) {
+                logPre.textContent = err.data?.log ? `${err.data.log}\n\n[错误] ${err.message}` : `[失败] ${err.message}`;
+              }
+              toast(`绑定失败：${err.message}`, "danger", 6000);
+            }
+          },
+        },
+      ],
+    });
+  }
+
   function openIssueModal() {
     matchedCred = null;
     matchedRoot = "";
     issueMethod = "webroot";
     const providers = (snap && snap.providers) || [];
     const creds = (snap && snap.credentials) || [];
+    const gca = (snap && snap.google_ca) || {};
     let debounceTimer = null;
 
     const box = openModal({
-      title: "申请新的 SSL 证书（Let's Encrypt · ec-384）",
+      title: "申请新的 SSL 证书（ec-384）",
       closeOnBackdrop: false,
       bodyHTML: `
         <div class="field">
           <label for="im-domain">申请域名</label>
           <input id="im-domain" type="text" placeholder="单域名如 blog.example.com；泛域名如 *.example.com（仅限 DNS API）" />
           <div class="field-hint" id="im-match-hint">输入域名后会自动检查是否存在可复用的同根域名 DNS 凭证。</div>
+        </div>
+
+        <div class="field">
+          <label for="im-ca">签发机构（CA）</label>
+          <select id="im-ca">
+            <option value="letsencrypt" selected>Let's Encrypt（默认）</option>
+            <option value="google">Google Public CA（免费 · Google Trust Services）</option>
+          </select>
+          <div class="field-hint">支持搭配 80 端口 HTTP 验证或任意 DNS 服务商使用，无需将域名托管到 Google Cloud DNS。</div>
+        </div>
+
+        <div id="im-google-ca-section" class="hidden">
+          ${googleCAFieldsHTML("im-gca-", gca)}
         </div>
 
         <div class="field">
@@ -646,11 +760,21 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
               toast("请输入要申请的域名", "warn");
               return;
             }
+            const caServer = box.querySelector("#im-ca")?.value || "letsencrypt";
             const payload = {
               domain,
               method: issueMethod,
+              ca_server: caServer,
               include_root: Boolean(box.querySelector("#im-inc-root")?.checked),
             };
+            if (caServer === "google") {
+              const gEmail = box.querySelector("#im-gca-email")?.value.trim() || "";
+              const gKID = box.querySelector("#im-gca-kid")?.value.trim() || "";
+              const gHMAC = box.querySelector("#im-gca-hmac")?.value.trim() || "";
+              if (gEmail) payload.google_email = gEmail;
+              if (gKID) payload.google_eab_kid = gKID;
+              if (gHMAC) payload.google_eab_hmac_key = gHMAC;
+            }
             if (issueMethod === "dns") {
               const sel = box.querySelector("#im-cred-select").value;
               if (sel !== "new") {
@@ -717,13 +841,21 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
     const syncMethodUI = () => {
       const dnsSec = box.querySelector("#im-dns-section");
       dnsSec.classList.toggle("hidden", issueMethod !== "dns");
-      box.querySelectorAll(".m2-radio-card").forEach((card) => {
+      box.querySelector("#im-ca")?.addEventListener("change", (e) => {
+      box.querySelector("#im-google-ca-section")?.classList.toggle("hidden", e.target.value !== "google");
+    });
+
+    box.querySelectorAll(".m2-radio-card").forEach((card) => {
         const active = card.dataset.method === issueMethod;
         card.classList.toggle("active", active);
         const r = card.querySelector("input[type=radio]");
         if (r) r.checked = active;
       });
     };
+
+    box.querySelector("#im-ca")?.addEventListener("change", (e) => {
+      box.querySelector("#im-google-ca-section")?.classList.toggle("hidden", e.target.value !== "google");
+    });
 
     box.querySelectorAll(".m2-radio-card").forEach((card) => {
       card.addEventListener("click", () => {

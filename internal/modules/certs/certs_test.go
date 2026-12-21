@@ -497,3 +497,153 @@ func TestGoogleCloudDNSCredentialMaskEnvAndMissingCLI(t *testing.T) {
 		t.Fatalf("expected managed SA key file removed after DeleteCredential")
 	}
 }
+
+func TestGooglePublicCAAccountRegisterIssueAndRedaction(t *testing.T) {
+	mgr, st, runner, _ := newTestCertEnv(t, true)
+	now := mgr.Now()
+	certPEM, keyPEM := generateTestCertPEM(t, "gts.example.com", []string{"gts.example.com"}, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+
+	secretKID := "eab-kid-super-secret-123456"
+	secretHMAC := "eab-hmac-super-secret-abcdef987654"
+	var regCalls, issueGoogleCalls int
+	var lastIssueArgs string
+
+	runner.onCall = func(c recordedCall) CmdResult {
+		args := stripHomeArgs(c.args)
+		joined := strings.Join(args, " ")
+		if len(args) > 0 && args[0] == "--register-account" {
+			regCalls++
+			if !strings.Contains(joined, "--server google") || !strings.Contains(joined, "-m admin@example.com") ||
+				!strings.Contains(joined, "--eab-kid "+secretKID) || !strings.Contains(joined, "--eab-hmac-key "+secretHMAC) {
+				return CmdResult{Output: "unexpected register args: " + joined, Err: os.ErrInvalid}
+			}
+			// 刻意在输出里回显 EAB 密钥，验证日志/API 脱敏
+			return CmdResult{Output: "registered ok kid=" + secretKID + " hmac=" + secretHMAC}
+		}
+		if len(args) > 0 && args[0] == "--issue" {
+			lastIssueArgs = joined
+			if strings.Contains(joined, "--server google") {
+				issueGoogleCalls++
+			}
+			return CmdResult{Output: "issued google cert ok " + secretHMAC}
+		}
+		if len(args) > 0 && args[0] == "--install-cert" {
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--fullchain-file" {
+					_ = os.WriteFile(args[i+1], certPEM, 0o644)
+				}
+				if args[i] == "--key-file" {
+					_ = os.WriteFile(args[i+1], keyPEM, 0o600)
+				}
+			}
+			return CmdResult{Output: "installed"}
+		}
+		return CmdResult{Output: "v3.1.8"}
+	}
+
+	// 1. 首次使用 Google Public CA 且未提供邮箱/EAB 时，必须返回清晰中文错误
+	_, err := mgr.Issue(context.Background(), IssueRequest{
+		Domain:   "gts.example.com",
+		Method:   MethodWebroot,
+		CAServer: CAGoogle,
+	})
+	if err == nil || !strings.Contains(err.Error(), "联系邮箱") {
+		t.Fatalf("expected clear email guidance when unregistered, got: %v", err)
+	}
+	_, err = mgr.Issue(context.Background(), IssueRequest{
+		Domain:      "gts.example.com",
+		Method:      MethodWebroot,
+		CAServer:    CAGoogle,
+		GoogleEmail: "admin@example.com",
+	})
+	if err == nil || !strings.Contains(err.Error(), "EAB") {
+		t.Fatalf("expected clear EAB guidance when unregistered, got: %v", err)
+	}
+
+	// 2. 首次用 HTTP-01（webroot）+ Google Public CA 签发：应先注册账户，再 --issue --server google --keylength ec-384
+	view, err := mgr.Issue(context.Background(), IssueRequest{
+		Domain:           "gts.example.com",
+		Method:           MethodWebroot,
+		CAServer:         CAGoogle,
+		GoogleEmail:      "admin@example.com",
+		GoogleEABKID:     secretKID,
+		GoogleEABHMACKey: secretHMAC,
+		Actor:            "admin",
+		ClientIP:         "1.2.3.4",
+	})
+	if err != nil {
+		t.Fatalf("Issue webroot with google CA failed: %v", err)
+	}
+	if regCalls != 1 || issueGoogleCalls != 1 {
+		t.Fatalf("expected 1 register + 1 google issue, got reg=%d issue=%d", regCalls, issueGoogleCalls)
+	}
+	if !strings.Contains(lastIssueArgs, "--server google") || !strings.Contains(lastIssueArgs, "--keylength ec-384") {
+		t.Fatalf("unexpected google webroot issue args: %s", lastIssueArgs)
+	}
+	if view.CAServer != CAGoogle {
+		t.Fatalf("expected cert CAServer=google, got %s", view.CAServer)
+	}
+	// 日志不得泄露 EAB 明文
+	if strings.Contains(view.LastLog, secretKID) || strings.Contains(view.LastLog, secretHMAC) {
+		t.Fatalf("EAB secret leaked in cert log: %s", view.LastLog)
+	}
+
+	// 验证数据库不再留存明文 EAB HMAC / KID，且 API 快照严格脱敏
+	if v, _, _ := st.GetSetting(context.Background(), settingGoogleCAHMAC); v != "" {
+		t.Fatalf("expected plaintext EAB HMAC cleared after registration, got %q", v)
+	}
+	if v, _, _ := st.GetSetting(context.Background(), settingGoogleCAKID); v != "" {
+		t.Fatalf("expected plaintext EAB KID cleared after registration, got %q", v)
+	}
+	h := NewHandler(mgr, nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/certs", nil)
+	rr := httptest.NewRecorder()
+	h.HandleStatus(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("HandleStatus code=%d", rr.Code)
+	}
+	if strings.Contains(rr.Body.String(), secretKID) || strings.Contains(rr.Body.String(), secretHMAC) {
+		t.Fatalf("EAB leaked in /api/certs response: %s", rr.Body.String())
+	}
+	var snapResp struct {
+		Data StatusSnapshot `json:"data"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &snapResp)
+	if !snapResp.Data.GoogleCA.Registered || snapResp.Data.GoogleCA.Email != "admin@example.com" || !snapResp.Data.GoogleCA.HMACConfigured {
+		t.Fatalf("unexpected GoogleCA status snapshot: %+v", snapResp.Data.GoogleCA)
+	}
+
+	// 3. 已注册账户后，改用 DNS-01（如 Cloudflare）+ Google Public CA 签发：不再要求填写 EAB，也不重复执行 --register-account
+	_, err = mgr.Issue(context.Background(), IssueRequest{
+		Domain:      "*.cf.example.com",
+		Method:      MethodDNS,
+		CAServer:    CAGoogle,
+		DNSProvider: ProviderCF,
+		DNSSecrets:  map[string]string{"CF_Token": "cf-tok-999999999"},
+	})
+	if err != nil {
+		t.Fatalf("Issue DNS-01 with google CA (already registered) failed: %v", err)
+	}
+	if regCalls != 1 {
+		t.Fatalf("expected NO duplicate --register-account call when already registered, got %d", regCalls)
+	}
+	if issueGoogleCalls != 2 || !strings.Contains(lastIssueArgs, "--server google") || !strings.Contains(lastIssueArgs, "--dns dns_cf") {
+		t.Fatalf("expected google DNS-01 issue args, got count=%d args=%s", issueGoogleCalls, lastIssueArgs)
+	}
+
+	// 4. 注册失败提示（EAB 过期/API 未启用）且输出脱敏
+	runner.onCall = func(c recordedCall) CmdResult {
+		args := stripHomeArgs(c.args)
+		if len(args) > 0 && args[0] == "--register-account" {
+			return CmdResult{Output: "Error: invalid externalAccountBinding hmac=" + secretHMAC, Err: os.ErrInvalid}
+		}
+		return CmdResult{Output: "v3.1.8"}
+	}
+	_, regLog, regErr := mgr.RegisterGoogleAccount(context.Background(), "admin@example.com", secretKID, secretHMAC, "admin", "127.0.0.1")
+	if regErr == nil || !strings.Contains(regErr.Error(), "external-account-keys create") {
+		t.Fatalf("expected helpful Chinese EAB error hint, got: %v", regErr)
+	}
+	if strings.Contains(regLog, secretKID) || strings.Contains(regLog, secretHMAC) || strings.Contains(regErr.Error(), secretHMAC) {
+		t.Fatalf("EAB secret leaked in failure output: err=%v log=%s", regErr, regLog)
+	}
+}

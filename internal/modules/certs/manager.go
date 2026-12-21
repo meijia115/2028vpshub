@@ -26,6 +26,19 @@ const (
 	DefaultCertDir     = "/etc/ssl/vpshub"
 	DefaultKeyLength   = "ec-384"
 	DefaultReloadCmd   = `/bin/sh -c 'chmod 644 /etc/ssl/vpshub/*.fullchain.pem 2>/dev/null || true; if getent group ssl-cert >/dev/null 2>&1; then chgrp ssl-cert /etc/ssl/vpshub/*.key.pem 2>/dev/null || true; fi; chmod 640 /etc/ssl/vpshub/*.key.pem 2>/dev/null || true; systemctl reload caddy 2>/dev/null || true; systemctl is-active --quiet xray && systemctl restart xray 2>/dev/null || true; systemctl is-active --quiet hysteria-server && systemctl restart hysteria-server 2>/dev/null || true'`
+
+	CALetsEncrypt = "letsencrypt"
+	CAGoogle      = "google"
+
+	settingDefaultCA          = "certs.ca.default"
+	settingGoogleCAEmail      = "certs.ca.google.email"
+	settingGoogleCAKID        = "certs.ca.google.eab_kid"
+	settingGoogleCAKIDMasked  = "certs.ca.google.eab_kid_masked"
+	settingGoogleCAHMAC       = "certs.ca.google.eab_hmac"
+	settingGoogleCAHMACReady  = "certs.ca.google.hmac_configured"
+	settingGoogleCARegistered = "certs.ca.google.registered"
+	settingGoogleCARegAt      = "certs.ca.google.registered_at"
+	settingCertCAPrefix       = "certs.cert_ca."
 )
 
 // IssueError 携带脱敏后的完整 acme.sh 执行日志，便于前端弹窗直接展示失败全过程。
@@ -80,9 +93,32 @@ type X509Info struct {
 type CertView struct {
 	store.CertificateRecord
 	ProviderName string   `json:"provider_name,omitempty"`
+	CAServer     string   `json:"ca_server,omitempty"`
 	X509         X509Info `json:"x509"`
 	UsedBySites  int      `json:"used_by_sites"`
 	HasLog       bool     `json:"has_log"`
+}
+
+// GoogleCAView 返回给前端的 Google Public CA（Google Trust Services）脱敏账户状态。
+type GoogleCAView struct {
+	DefaultCA      string `json:"default_ca"` // letsencrypt | google
+	Registered     bool   `json:"registered"`
+	RegisteredAt   string `json:"registered_at,omitempty"`
+	Email          string `json:"email,omitempty"`
+	EABKIDMasked   string `json:"eab_kid_masked,omitempty"`
+	KIDConfigured  bool   `json:"kid_configured"`
+	HMACConfigured bool   `json:"hmac_configured"`
+}
+
+// GoogleCAConfigRequest 保存或注册 Google Public CA 账户请求参数。
+type GoogleCAConfigRequest struct {
+	CAServer         string `json:"ca_server,omitempty"`
+	GoogleEmail      string `json:"google_email"`
+	GoogleEABKID     string `json:"google_eab_kid"`
+	GoogleEABHMACKey string `json:"google_eab_hmac_key"`
+	RegisterNow      bool   `json:"register_now"`
+	Actor            string `json:"-"`
+	ClientIP         string `json:"-"`
 }
 
 // MaskedField 是脱敏后的 DNS 凭证字段展示。
@@ -112,6 +148,7 @@ type StatusSnapshot struct {
 	AcmeVersion   string            `json:"acme_version,omitempty"`
 	WebrootDir    string            `json:"webroot_dir"`
 	CertDir       string            `json:"cert_dir"`
+	GoogleCA      GoogleCAView      `json:"google_ca"`
 	Providers     []DNSProviderSpec `json:"providers"`
 	Credentials   []CredentialView  `json:"credentials"`
 	Certificates  []CertView        `json:"certificates"`
@@ -122,6 +159,10 @@ type IssueRequest struct {
 	Domain             string            `json:"domain"`
 	IncludeRoot        bool              `json:"include_root"`
 	Method             string            `json:"method"` // webroot | dns
+	CAServer           string            `json:"ca_server,omitempty"`
+	GoogleEmail        string            `json:"google_email,omitempty"`
+	GoogleEABKID       string            `json:"google_eab_kid,omitempty"`
+	GoogleEABHMACKey   string            `json:"google_eab_hmac_key,omitempty"`
 	DNSProvider        string            `json:"dns_provider"`
 	DNSCredentialID    int64             `json:"dns_credential_id"`
 	DNSSecrets         map[string]string `json:"dns_secrets"`
@@ -398,10 +439,202 @@ func (m *Manager) Snapshot(ctx context.Context) (StatusSnapshot, error) {
 		AcmeVersion:   ver,
 		WebrootDir:    m.webrootDir(),
 		CertDir:       m.certDir(),
+		GoogleCA:      m.GetGoogleCAView(ctx),
 		Providers:     DNSProviders,
 		Credentials:   creds,
 		Certificates:  certs,
 	}, nil
+}
+
+// NormalizeCAServer 校验并规范化证书签发机构（仅允许 letsencrypt / google）。
+func NormalizeCAServer(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", CALetsEncrypt, "le":
+		return CALetsEncrypt, nil
+	case CAGoogle, "gts":
+		return CAGoogle, nil
+	default:
+		return "", fmt.Errorf("不支持的签发机构（CA）：%q（仅支持 letsencrypt 或 google）", raw)
+	}
+}
+
+func (m *Manager) getSettingStr(ctx context.Context, key string) string {
+	if m.Store == nil {
+		return ""
+	}
+	v, ok, err := m.Store.GetSetting(ctx, key)
+	if err != nil || !ok {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+func (m *Manager) getCertCAServer(ctx context.Context, domain string) string {
+	v := m.getSettingStr(ctx, settingCertCAPrefix+strings.ToLower(strings.TrimSpace(domain)))
+	if v == CAGoogle {
+		return CAGoogle
+	}
+	return CALetsEncrypt
+}
+
+func (m *Manager) setCertCAServer(ctx context.Context, domain, caServer string) {
+	if m.Store == nil {
+		return
+	}
+	_ = m.Store.SetSetting(ctx, settingCertCAPrefix+strings.ToLower(strings.TrimSpace(domain)), caServer)
+}
+
+// GetGoogleCAView 返回 Google Public CA 账户的严格脱敏视图（绝不含明文 EAB KID / HMAC Key）。
+func (m *Manager) GetGoogleCAView(ctx context.Context) GoogleCAView {
+	defCA := m.getSettingStr(ctx, settingDefaultCA)
+	if defCA != CAGoogle {
+		defCA = CALetsEncrypt
+	}
+	email := m.getSettingStr(ctx, settingGoogleCAEmail)
+	kidMasked := m.getSettingStr(ctx, settingGoogleCAKIDMasked)
+	rawKID := m.getSettingStr(ctx, settingGoogleCAKID)
+	if kidMasked == "" && rawKID != "" {
+		kidMasked = MaskSecret(rawKID)
+	}
+	kidOK := kidMasked != "" || rawKID != ""
+	hmacOK := m.getSettingStr(ctx, settingGoogleCAHMACReady) == "true" || m.getSettingStr(ctx, settingGoogleCAHMAC) != ""
+	registered := m.getSettingStr(ctx, settingGoogleCARegistered) == "true"
+	regAt := m.getSettingStr(ctx, settingGoogleCARegAt)
+	return GoogleCAView{
+		DefaultCA:      defCA,
+		Registered:     registered,
+		RegisteredAt:   regAt,
+		Email:          email,
+		EABKIDMasked:   kidMasked,
+		KIDConfigured:  kidOK,
+		HMACConfigured: hmacOK,
+	}
+}
+
+func friendlyGoogleCAError(output string) string {
+	lower := strings.ToLower(output)
+	switch {
+	case strings.Contains(lower, "publicca") && (strings.Contains(lower, "disabled") || strings.Contains(lower, "not been used") || strings.Contains(lower, "403")):
+		return "GCP 项目尚未启用 Public Certificate Authority API，请先执行：gcloud services enable publicca.googleapis.com"
+	case strings.Contains(lower, "externalaccount") || strings.Contains(lower, "eab") || strings.Contains(lower, "already used") || strings.Contains(lower, "expired") || strings.Contains(lower, "invalid mac") || strings.Contains(lower, "hmac"):
+		return "Google EAB 密钥无效、已过期或已被使用（每个 EAB 仅限一次性注册），请重新执行 gcloud publicca external-account-keys create 获取新的 keyId 与 b64MacKey"
+	default:
+		return ""
+	}
+}
+
+// SaveGoogleCAConfig 保存 Google Public CA 账户配置（可选立即向 acme.sh 注册账户），严禁回显明文 EAB。
+func (m *Manager) SaveGoogleCAConfig(ctx context.Context, req GoogleCAConfigRequest) (GoogleCAView, string, error) {
+	if strings.TrimSpace(req.CAServer) != "" {
+		ca, err := NormalizeCAServer(req.CAServer)
+		if err != nil {
+			return GoogleCAView{}, "", err
+		}
+		if err := m.Store.SetSetting(ctx, settingDefaultCA, ca); err != nil {
+			return GoogleCAView{}, "", err
+		}
+	}
+
+	email := strings.TrimSpace(req.GoogleEmail)
+	kid := strings.TrimSpace(req.GoogleEABKID)
+	hmacKey := strings.TrimSpace(req.GoogleEABHMACKey)
+
+	if email != "" {
+		if !strings.Contains(email, "@") || strings.ContainsAny(email, " \t\r\n") {
+			return GoogleCAView{}, "", errors.New("Google Public CA 联系邮箱格式不正确")
+		}
+		if err := m.Store.SetSetting(ctx, settingGoogleCAEmail, email); err != nil {
+			return GoogleCAView{}, "", err
+		}
+	}
+	if kid != "" {
+		if err := m.Store.SetSetting(ctx, settingGoogleCAKID, kid); err != nil {
+			return GoogleCAView{}, "", err
+		}
+		if err := m.Store.SetSetting(ctx, settingGoogleCAKIDMasked, MaskSecret(kid)); err != nil {
+			return GoogleCAView{}, "", err
+		}
+	}
+	if hmacKey != "" {
+		if err := m.Store.SetSetting(ctx, settingGoogleCAHMAC, hmacKey); err != nil {
+			return GoogleCAView{}, "", err
+		}
+		if err := m.Store.SetSetting(ctx, settingGoogleCAHMACReady, "true"); err != nil {
+			return GoogleCAView{}, "", err
+		}
+	}
+
+	if req.RegisterNow {
+		view, regLog, err := m.RegisterGoogleAccount(ctx, email, kid, hmacKey, req.Actor, req.ClientIP)
+		return view, regLog, err
+	}
+	m.audit(ctx, req.Actor, req.ClientIP, "cert_google_ca_save", "更新 Google Public CA 配置（EAB 已脱敏）")
+	return m.GetGoogleCAView(ctx), "", nil
+}
+
+// RegisterGoogleAccount 调用 acme.sh --register-account --server google 完成一次性 EAB 账户绑定。
+func (m *Manager) RegisterGoogleAccount(ctx context.Context, email, kid, hmacKey, actor, clientIP string) (GoogleCAView, string, error) {
+	installed, _ := m.IsAcmeInstalled()
+	if !installed {
+		return m.GetGoogleCAView(ctx), "", errors.New("尚未安装 acme.sh，请先前往「软件商城」一键安装后再绑定 Google Public CA 账户")
+	}
+
+	email = strings.TrimSpace(email)
+	kid = strings.TrimSpace(kid)
+	hmacKey = strings.TrimSpace(hmacKey)
+	if email == "" {
+		email = m.getSettingStr(ctx, settingGoogleCAEmail)
+	}
+	if kid == "" {
+		kid = m.getSettingStr(ctx, settingGoogleCAKID)
+	}
+	if hmacKey == "" {
+		hmacKey = m.getSettingStr(ctx, settingGoogleCAHMAC)
+	}
+	if email == "" || !strings.Contains(email, "@") || strings.ContainsAny(email, " \t\r\n") {
+		return m.GetGoogleCAView(ctx), "", errors.New("请填写有效的 Google Public CA 联系邮箱")
+	}
+	if kid == "" || hmacKey == "" {
+		return m.GetGoogleCAView(ctx), "", errors.New("尚未绑定 Google Public CA 账户，请填写一次性 EAB keyId 与 b64MacKey（可通过 gcloud services enable publicca.googleapis.com 与 gcloud publicca external-account-keys create 获取）")
+	}
+
+	redactEnv := []string{
+		"__VPSHUB_REDACT__=" + kid,
+		"__VPSHUB_REDACT__=" + hmacKey,
+	}
+	args := []string{
+		"--register-account",
+		"-m", email,
+		"--server", CAGoogle,
+		"--eab-kid", kid,
+		"--eab-hmac-key", hmacKey,
+	}
+	res := m.runAcme(ctx, nil, args...)
+	safeOut := redactSecrets(res.Output, redactEnv)
+	logText := fmt.Sprintf("[Google CA 账户注册] acme.sh --register-account -m %s --server google --eab-kid [已脱敏] --eab-hmac-key [已脱敏]\n%s\n", email, safeOut)
+	if res.Err != nil {
+		hint := friendlyGoogleCAError(safeOut)
+		msg := fmt.Sprintf("Google Public CA 账户注册失败：%s", tailString(safeOut, 300))
+		if hint != "" {
+			msg = fmt.Sprintf("Google Public CA 账户注册失败：%s（%s）", hint, tailString(safeOut, 240))
+		}
+		m.audit(ctx, actor, clientIP, "cert_google_ca_register_failed", "Google Public CA 账户注册失败（EAB 已脱敏）")
+		return m.GetGoogleCAView(ctx), logText, &IssueError{Message: msg, Log: logText}
+	}
+
+	nowStr := m.now().UTC().Format(time.RFC3339)
+	_ = m.Store.SetSetting(ctx, settingGoogleCAEmail, email)
+	_ = m.Store.SetSetting(ctx, settingGoogleCAKIDMasked, MaskSecret(kid))
+	_ = m.Store.SetSetting(ctx, settingGoogleCAHMACReady, "true")
+	_ = m.Store.SetSetting(ctx, settingGoogleCARegistered, "true")
+	_ = m.Store.SetSetting(ctx, settingGoogleCARegAt, nowStr)
+	// 注册成功后清除一次性 EAB 明文，防止长期落库留存敏感凭证。
+	_ = m.Store.SetSetting(ctx, settingGoogleCAKID, "")
+	_ = m.Store.SetSetting(ctx, settingGoogleCAHMAC, "")
+
+	m.audit(ctx, actor, clientIP, "cert_google_ca_register", fmt.Sprintf("成功绑定 Google Public CA 账户（%s）", email))
+	return m.GetGoogleCAView(ctx), logText, nil
 }
 
 // ListCredentials 返回脱敏后的 DNS 凭证列表。
@@ -639,6 +872,7 @@ func (m *Manager) ListCertificates(ctx context.Context) ([]CertView, error) {
 		out = append(out, CertView{
 			CertificateRecord: r,
 			ProviderName:      provName,
+			CAServer:          m.getCertCAServer(ctx, r.Domain),
 			X509:              info,
 			UsedBySites:       used,
 			HasLog:            strings.TrimSpace(r.LastLog) != "",
@@ -666,6 +900,10 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 	method := strings.ToLower(strings.TrimSpace(req.Method))
 	if method != MethodWebroot && method != MethodDNS {
 		return CertView{}, fmt.Errorf("不支持的验证方式：%q（仅支持 webroot 或 dns）", req.Method)
+	}
+	caServer, err := NormalizeCAServer(req.CAServer)
+	if err != nil {
+		return CertView{}, err
 	}
 	domain, err := ValidateCertDomain(req.Domain, method == MethodDNS)
 	if err != nil {
@@ -775,32 +1013,60 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 	}
 
 	var logBuf strings.Builder
-	// 1. 强制将 acme.sh 默认 CA 切换为 Let's Encrypt（避免 ZeroSSL 需要额外邮箱注册）。
-	logBuf.WriteString("[步骤 1/3] 初始化默认 CA 为 Let's Encrypt\n")
-	caRes := m.runAcme(ctx, nil, "--set-default-ca", "--server", "letsencrypt")
-	logBuf.WriteString(caRes.Output + "\n")
-	if caRes.Err != nil {
-		return CertView{}, &IssueError{
-			Message: fmt.Sprintf("设置 acme.sh 默认 CA 为 Let's Encrypt 失败: %v（输出：%s）", caRes.Err, tailString(caRes.Output, 300)),
-			Log:     logBuf.String(),
+	// 1. 初始化/确认签发机构（Let's Encrypt 或 Google Public CA）。
+	if caServer == CAGoogle {
+		gView := m.GetGoogleCAView(ctx)
+		hasNewEAB := strings.TrimSpace(req.GoogleEABKID) != "" || strings.TrimSpace(req.GoogleEABHMACKey) != ""
+		if !gView.Registered || hasNewEAB {
+			if strings.TrimSpace(req.GoogleEABKID) != "" {
+				env = append(env, "__VPSHUB_REDACT__="+strings.TrimSpace(req.GoogleEABKID))
+			}
+			if strings.TrimSpace(req.GoogleEABHMACKey) != "" {
+				env = append(env, "__VPSHUB_REDACT__="+strings.TrimSpace(req.GoogleEABHMACKey))
+			}
+			logBuf.WriteString("[步骤 1/3] 正在注册并绑定 Google Public CA 账户（EAB 参数已脱敏）\n")
+			_, regLog, regErr := m.RegisterGoogleAccount(ctx, req.GoogleEmail, req.GoogleEABKID, req.GoogleEABHMACKey, req.Actor, req.ClientIP)
+			logBuf.WriteString(redactSecrets(regLog, env))
+			if regErr != nil {
+				return CertView{}, &IssueError{
+					Message: regErr.Error(),
+					Log:     redactSecrets(logBuf.String(), env),
+				}
+			}
+		} else {
+			logBuf.WriteString(fmt.Sprintf("[步骤 1/3] 检测到已绑定 Google Public CA 账户（%s），免重复填写 EAB\n", gView.Email))
+		}
+	} else {
+		// 强制将 acme.sh 默认 CA 切换为 Let's Encrypt（避免 ZeroSSL 需要额外邮箱注册）。
+		logBuf.WriteString("[步骤 1/3] 初始化默认 CA 为 Let's Encrypt\n")
+		caRes := m.runAcme(ctx, nil, "--set-default-ca", "--server", "letsencrypt")
+		logBuf.WriteString(caRes.Output + "\n")
+		if caRes.Err != nil {
+			return CertView{}, &IssueError{
+				Message: fmt.Sprintf("设置 acme.sh 默认 CA 为 Let's Encrypt 失败: %v（输出：%s）", caRes.Err, tailString(caRes.Output, 300)),
+				Log:     logBuf.String(),
+			}
 		}
 	}
 
 	// 2. 执行证书签发（强制 ec-384，适配 acme.sh 3.1.8+）。
 	issueArgs := []string{"--issue"}
+	if caServer == CAGoogle {
+		issueArgs = append(issueArgs, "--server", CAGoogle)
+	}
 	if method == MethodWebroot {
 		for _, d := range issueDomains {
 			issueArgs = append(issueArgs, "-d", d)
 		}
 		issueArgs = append(issueArgs, "-w", m.webrootDir(), "--keylength", DefaultKeyLength)
-		logBuf.WriteString(fmt.Sprintf("[步骤 2/3] webroot 模式签发证书：%s（目录：%s）\n", strings.Join(issueDomains, ", "), m.webrootDir()))
+		logBuf.WriteString(fmt.Sprintf("[步骤 2/3] webroot 模式签发证书（CA：%s）：%s（目录：%s）\n", caServer, strings.Join(issueDomains, ", "), m.webrootDir()))
 	} else {
 		issueArgs = append(issueArgs, "--dns", dnsProvider)
 		for _, d := range issueDomains {
 			issueArgs = append(issueArgs, "-d", d)
 		}
 		issueArgs = append(issueArgs, "--keylength", DefaultKeyLength)
-		logBuf.WriteString(fmt.Sprintf("[步骤 2/3] DNS API（%s）模式签发证书：%s\n", dnsProvider, strings.Join(issueDomains, ", ")))
+		logBuf.WriteString(fmt.Sprintf("[步骤 2/3] DNS API（%s，CA：%s）模式签发证书：%s\n", dnsProvider, caServer, strings.Join(issueDomains, ", ")))
 	}
 
 	certPath, keyPath := m.CertPathsForDomain(domain)
@@ -896,7 +1162,8 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 	if err != nil {
 		return CertView{}, err
 	}
-	m.audit(ctx, req.Actor, req.ClientIP, "cert_issue", fmt.Sprintf("成功签发并安装证书 %s（方式：%s，路径：%s）", domain, method, certPath))
+	m.setCertCAServer(ctx, saved.Domain, caServer)
+	m.audit(ctx, req.Actor, req.ClientIP, "cert_issue", fmt.Sprintf("成功签发并安装证书 %s（CA：%s，方式：%s，路径：%s）", domain, caServer, method, certPath))
 	used, _ := m.Store.CountSitesUsingCert(ctx, saved.Domain)
 	provName := ""
 	if saved.DNSProvider != "" {
@@ -907,6 +1174,7 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 	return CertView{
 		CertificateRecord: saved,
 		ProviderName:      provName,
+		CAServer:          caServer,
 		X509:              info,
 		UsedBySites:       used,
 		HasLog:            true,
@@ -1002,6 +1270,7 @@ func (m *Manager) Renew(ctx context.Context, id int64, actor, clientIP string) (
 	return CertView{
 		CertificateRecord: updated,
 		ProviderName:      provName,
+		CAServer:          m.getCertCAServer(ctx, updated.Domain),
 		X509:              info,
 		UsedBySites:       used,
 		HasLog:            true,
@@ -1107,6 +1376,7 @@ func (m *Manager) audit(ctx context.Context, actor, clientIP, action, detail str
 var (
 	privateKeyBlockRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	privateKeyJSONRe  = regexp.MustCompile(`"private_key"\s*:\s*"[^"]*"`)
+	eabArgRe          = regexp.MustCompile(`(--eab-(?:kid|hmac-key)(?:\s+|=))([^\s]+)`)
 )
 
 func filterExecEnv(env []string) []string {
@@ -1140,6 +1410,7 @@ func redactSecrets(text string, env []string) string {
 	}
 	out = privateKeyBlockRe.ReplaceAllString(out, "[已脱敏私钥]")
 	out = privateKeyJSONRe.ReplaceAllString(out, `"private_key":"[已脱敏]"`)
+	out = eabArgRe.ReplaceAllString(out, `${1}[已脱敏]`)
 	return out
 }
 

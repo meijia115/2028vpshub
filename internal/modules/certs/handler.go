@@ -106,6 +106,36 @@ func (h *Handler) HandleDeleteCredential(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// HandleSaveGoogleCA 保存或注册 Google Public CA（Google Trust Services）账户参数（严格脱敏返回）。
+func (h *Handler) HandleSaveGoogleCA(w http.ResponseWriter, r *http.Request) {
+	var req GoogleCAConfigRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
+		return
+	}
+	req.Actor, req.ClientIP = h.id(r)
+	view, logText, err := h.Manager.SaveGoogleCAConfig(r.Context(), req)
+	if err != nil {
+		var issueErr *IssueError
+		if errors.As(err, &issueErr) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":        false,
+				"error":     issueErr.Message,
+				"log":       issueErr.Log,
+				"google_ca": view,
+			})
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"google_ca": view,
+		"log":       logText,
+	})
+}
+
 // HandleIssue 签发并安装新证书。
 func (h *Handler) HandleIssue(w http.ResponseWriter, r *http.Request) {
 	var req IssueRequest
