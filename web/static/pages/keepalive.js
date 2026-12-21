@@ -1,5 +1,5 @@
 import { apiDelete, apiGet, apiPost, apiPut } from "../api.js";
-import { closeModal, confirmDialog, copyText, esc, formatBytes, formatTime, openModal, toast } from "../ui.js";
+import { bindAdvPanels, closeModal, confirmDialog, copyText, esc, formatBytes, formatTime, openModal, toast } from "../ui.js";
 
 const WEEKDAYS = [
   { v: 1, label: "周一" },
@@ -247,12 +247,13 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
            </div>`
         : "";
     return `
-      <details class="adv-box" style="margin-top:16px">
-        <summary>
-          <span class="adv-summary-label">模板清单与热插拔插件规范（当前共 ${tpls.length} 个模板）</span>
+      <div class="adv-panel" data-adv-panel style="margin-top:16px">
+        <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false">
+          <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+          <span class="adv-panel-label">模板清单与热插拔插件规范（当前共 ${tpls.length} 个模板）</span>
           <span class="badge">插件规范</span>
-        </summary>
-        <div class="adv-box-body">
+        </button>
+        <div class="adv-panel-body">
           <p class="td-muted" style="margin:0 0 8px;font-size:13px">
             将符合声明式规范的 JSON 文件放入 <code>${esc(snap?.plugins_dir || "/etc/vpshub/keepalive-templates")}</code> 即可热插拔扩展新主机模板（单文件上限 256 KB，禁止覆盖内置模板 <code>id</code>，严禁包含任意脚本）。
           </p>
@@ -271,7 +272,7 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
           </div>
           <pre class="as-log-pre" style="max-height:240px">${esc(PLUGIN_EXAMPLE)}</pre>
         </div>
-      </details>
+      </div>
     `;
   }
 
@@ -326,6 +327,7 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
            </div>`;
 
     root.innerHTML = renderEnvBanner() + summaryCards + taskCardsHTML + renderPluginSpecBox();
+    bindAdvPanels(root);
 
     root.querySelector("#ka-env-action")?.addEventListener("click", () => handleActionTarget(env.action_target));
     root.querySelector("#ka-go-ad")?.addEventListener("click", () => setTab("alwaysdata"));
@@ -359,6 +361,7 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
       ${renderPluginSpecBox()}
     `;
 
+    bindAdvPanels(root);
     root.querySelector("#ka-env-action")?.addEventListener("click", () => handleActionTarget(snap.environment?.action_target));
     root.querySelector("#ka-custom-new")?.addEventListener("click", () => openTaskModal(null, "custom"));
     root.querySelector("#ka-copy-plugin")?.addEventListener("click", () => copyText(PLUGIN_EXAMPLE, "已复制模板插件示例 JSON"));
@@ -474,9 +477,12 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
               </div>
             </div>
 
-            <details class="adv-box is-compact" style="margin-top:8px">
-              <summary><span class="adv-summary-label">专业设置（任务名称 / 随机时间窗口 / 检测页覆盖 / 步骤编辑器）</span></summary>
-              <div class="adv-box-body">
+            <div class="adv-panel is-compact" data-adv-panel style="margin-top:8px">
+              <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false">
+                <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+                <span class="adv-panel-label">专业设置（任务名称 / 随机时间窗口 / 检测页覆盖 / 步骤编辑器）</span>
+              </button>
+              <div class="adv-panel-body">
                 <div class="form-2">
                   <div class="field">
                     <label for="ka-p-name">任务名称</label>
@@ -506,7 +512,7 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
                   <div id="ka-p-steps-list" style="display:grid;gap:8px"></div>
                 </div>
               </div>
-            </details>
+            </div>
 
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;margin:10px 0 12px">
               <input type="checkbox" id="ka-p-enabled" style="width:auto" ${existing ? (existing.enabled ? "checked" : "") : snap?.environment?.can_enable ? "checked" : ""} />
@@ -550,6 +556,7 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
       </div>
     `;
 
+    bindAdvPanels(root);
     root.querySelector("#ka-env-action")?.addEventListener("click", () => handleActionTarget(snap.environment?.action_target));
 
     const modeSel = root.querySelector("#ka-p-mode");

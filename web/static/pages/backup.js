@@ -1,5 +1,5 @@
 import { apiGet, apiPost, apiPut } from "../api.js";
-import { esc, toast } from "../ui.js";
+import { bindAdvPanels, esc, toast } from "../ui.js";
 
 function fmtBytes(n) {
   const v = Number(n || 0);
@@ -522,9 +522,12 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
               </span>
             </div>
 
-            <details class="adv-box is-compact" style="margin-top:10px">
-              <summary><span class="adv-summary-label">选择默认纳入备份的模块（已勾选 ${checkedMods.size} / ${mods.length}）</span></summary>
-              <div class="adv-box-body">
+            <div class="adv-panel is-compact" data-adv-panel style="margin-top:10px">
+              <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false">
+                <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+                <span class="adv-panel-label">选择默认纳入备份的模块（已勾选 ${checkedMods.size} / ${mods.length}）</span>
+              </button>
+              <div class="adv-panel-body">
                 <div style="display:grid;gap:8px;margin-bottom:8px">
                   ${mods.map((m) => `
                     <label style="display:flex;gap:8px;align-items:flex-start;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);cursor:pointer;">
@@ -537,7 +540,7 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
                   `).join("")}
                 </div>
               </div>
-            </details>
+            </div>
 
             <div class="btn-row" style="margin-top:14px">
               <button type="button" class="btn btn-primary" id="bk-save-cfg">保存全部备份与目的地配置</button>
@@ -691,6 +694,7 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
       </div>
     `;
 
+    bindAdvPanels(root);
     if (snap.active_task) updateTaskBanner(snap.active_task);
 
     // 绑定事件

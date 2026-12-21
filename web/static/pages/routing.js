@@ -1,5 +1,5 @@
 import { apiGet, apiPost, apiPut } from "../api.js";
-import { confirmDialog, esc, formatBytes, toast } from "../ui.js";
+import { bindAdvPanels, confirmDialog, esc, formatBytes, toast } from "../ui.js";
 
 function sourceLabel(src) {
   if (src === "alwaysdata") return "Alwaysdata 主源";
@@ -168,12 +168,13 @@ export function mountDaeSection(container, { navigate, onRegisterActions } = {})
         </div>
       </div>
 
-      <details class="adv-box" style="margin-top:16px">
-        <summary>
-          <span class="adv-summary-label">日志级别、防环路白名单、自定义 CIDR 与生效配置预览</span>
+      <div class="adv-panel" data-adv-panel style="margin-top:16px">
+        <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false">
+          <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+          <span class="adv-panel-label">日志级别、防环路白名单、自定义 CIDR 与生效配置预览</span>
           <span class="badge">进阶</span>
-        </summary>
-        <div class="adv-box-body">
+        </button>
+        <div class="adv-panel-body">
           <div class="field" style="max-width:220px">
             <label for="dae-log-level">日志级别</label>
             <select id="dae-log-level" class="input" ${preBlocked ? "disabled" : ""}>
@@ -205,8 +206,10 @@ export function mountDaeSection(container, { navigate, onRegisterActions } = {})
             </div>
           ` : ""}
         </div>
-      </details>
+      </div>
     `;
+
+    bindAdvPanels(container);
 
     container.querySelector("#rt-goto-store")?.addEventListener("click", () => {
       if (typeof navigate === "function") navigate("appstore");

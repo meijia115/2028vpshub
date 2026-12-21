@@ -1,5 +1,5 @@
 import { apiDelete, apiGet, apiPost, apiPut, apiUpload } from "../api.js";
-import { copyText, esc, formatBytes, openModal, toast } from "../ui.js";
+import { bindAdvPanels, copyText, esc, formatBytes, openModal, toast } from "../ui.js";
 import { mountCertsSection } from "./certs.js";
 
 function modeBadge(site) {
@@ -227,18 +227,22 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
             <button type="button" class="btn btn-sm" id="site-side-cf">预览 Caddyfile</button>
             <button type="button" class="btn btn-sm btn-accent" id="site-side-proxy">去代理配置自偷 →</button>
           </div>
-          <details class="adv-box is-compact">
-            <summary><span class="adv-summary-label">端口权责与静态目录规则</span></summary>
-            <div class="adv-box-body">
+          <div class="adv-panel is-compact" data-adv-panel>
+            <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false">
+              <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+              <span class="adv-panel-label">端口权责与静态目录规则</span>
+            </button>
+            <div class="adv-panel-body">
               <p class="field-hint" style="margin:0 0 8px">• 静态与 PHP 站点根目录统一锁定为 <code class="mono">/var/www/&lt;域名&gt;</code>。</p>
               <p class="field-hint" style="margin:0 0 8px">• TCP 80 仅归 Caddy（HTTP 308 跳转 HTTPS + ACME 验证目录），TCP 8443 仅监听本机回环并原生解析 Proxy Protocol。</p>
               <p class="field-hint" style="margin:0 0 8px">• 新建站点绝不强制改写 Xray 443 配置，如需伪装自偷请手动前往「代理与分流」切换。</p>
             </div>
-          </details>
+          </div>
         </div>
       </div>
     `;
 
+    bindAdvPanels(listRoot);
     listRoot.querySelector("#site-side-cf")?.addEventListener("click", () => openCaddyfileDrawer());
     listRoot.querySelector("#site-side-proxy")?.addEventListener("click", () => navigate && navigate("proxy/reality"));
 
@@ -397,9 +401,12 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
         </div>
 
         <div id="sm-web-section">
-          <details class="adv-box is-compact" ${hasCustomRewrite ? "open" : ""}>
-            <summary><span class="adv-summary-label">伪静态规则设置（WordPress / Typecho / Laravel / 自定义）</span></summary>
-            <div class="adv-box-body">
+          <div class="adv-panel is-compact ${hasCustomRewrite ? "is-open" : ""}" data-adv-panel>
+            <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="${hasCustomRewrite ? "true" : "false"}">
+              <span class="adv-panel-arrow" aria-hidden="true">${hasCustomRewrite ? "▾" : "▸"}</span>
+              <span class="adv-panel-label">伪静态规则设置（WordPress / Typecho / Laravel / 自定义）</span>
+            </button>
+            <div class="adv-panel-body">
               <div class="field">
                 <label for="sm-rewrite">伪静态规则模板</label>
                 <select id="sm-rewrite">
@@ -411,7 +418,7 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
                 <textarea id="sm-rewrite-custom" rows="3" class="mono" placeholder="try_files {path} /index.php?{query}">${esc(existing ? existing.rewrite_custom : "")}</textarea>
               </div>
             </div>
-          </details>
+          </div>
         </div>
 
         <div id="sm-php-section" class="hidden">
@@ -442,9 +449,12 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
             <input id="sm-proxy-upstream" class="mono" type="text" placeholder="http://127.0.0.1:8080" value="${esc(existing?.proxy_upstream || "")}" />
           </div>
 
-          <details class="adv-box is-compact" ${hasAdvProxy ? "open" : ""}>
-            <summary><span class="adv-summary-label">高级反代参数（流式超时 / 上传大小 / 自定义请求头）</span></summary>
-            <div class="adv-box-body">
+          <div class="adv-panel is-compact ${hasAdvProxy ? "is-open" : ""}" data-adv-panel>
+            <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="${hasAdvProxy ? "true" : "false"}">
+              <span class="adv-panel-arrow" aria-hidden="true">${hasAdvProxy ? "▾" : "▸"}</span>
+              <span class="adv-panel-label">高级反代参数（流式超时 / 上传大小 / 自定义请求头）</span>
+            </button>
+            <div class="adv-panel-body">
               <div class="form-row">
                 <div class="field">
                   <label for="sm-p-read">流式读取超时（秒）</label>
@@ -474,7 +484,7 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
                 <textarea id="sm-p-headers" rows="3" class="mono" placeholder="X-Custom-Header: value">${esc(headersToText(existing?.proxy_headers))}</textarea>
               </div>
             </div>
-          </details>
+          </div>
         </div>
 
         <label class="as-checkbox-row" style="margin-top:8px">
@@ -545,6 +555,7 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
       });
     };
 
+    bindAdvPanels(box);
     const syncRewrite = () => {
       const val = box.querySelector("#sm-rewrite")?.value;
       box.querySelector("#sm-rewrite-custom-wrap")?.classList.toggle("hidden", val !== "custom");

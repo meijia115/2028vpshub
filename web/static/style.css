@@ -1022,6 +1022,29 @@ details.adv-box.is-compact > .adv-box-body {
 .adv-panel.is-open > .adv-panel-body {
   display: block;
 }
+.adv-panel.is-compact {
+  background: #141a22;
+  border-color: rgba(88, 166, 255, 0.32);
+  border-radius: var(--radius-sm);
+  margin-bottom: 10px;
+}
+.adv-panel.is-compact > .adv-panel-head {
+  min-height: 40px;
+  padding: 9px 12px;
+  border-radius: calc(var(--radius-sm) - 1px);
+  font-size: 12.5px;
+}
+.adv-panel.is-compact.is-open > .adv-panel-head {
+  border-radius: calc(var(--radius-sm) - 1px) calc(var(--radius-sm) - 1px) 0 0;
+}
+.adv-panel.is-compact > .adv-panel-head > .adv-panel-arrow {
+  width: 18px;
+  height: 18px;
+  font-size: 11px;
+}
+.adv-panel.is-compact > .adv-panel-body {
+  padding: 12px 14px;
+}
 
 /* System wrapper subtle adjustment for Phase 1 */
 .sys-subwrap > .page-header {

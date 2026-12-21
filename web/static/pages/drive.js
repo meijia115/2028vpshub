@@ -1,5 +1,5 @@
 import { apiGet, apiPost } from "../api.js";
-import { confirmDialog, copyText, esc, openModal, toast } from "../ui.js";
+import { bindAdvPanels, confirmDialog, copyText, esc, openModal, toast } from "../ui.js";
 
 function randomAlnumPassword(len = 24) {
   const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -227,9 +227,14 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
           <strong>新手提示：</strong>当前已默认填入 Teldrive 官方通用体验凭证（<span class="mono">app-id = 2496</span>），新手上手体验完全够用；<strong>若长期重度存储重要大文件，建议点击下方展开更换为自己申请的专属凭证（my.telegram.org），降低风控限速风险。</strong>
         </div>
 
-        <details class="adv-box is-compact" ${td.using_default_tg ? "" : "open"}>
-          <summary>展开查看/更换 Telegram 凭证与速率高级参数 ${td.using_default_tg ? '<span class="badge">当前使用通用默认</span>' : '<span class="badge ok">已使用专属凭证</span>'}</summary>
-          <div class="grid-2" style="margin-top:12px">
+        <div class="adv-panel is-compact" id="td-tg-panel" data-adv-panel>
+          <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false" aria-controls="td-tg-panel-body">
+            <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+            <span class="adv-panel-label">展开查看/更换 Telegram 凭证与速率高级参数</span>
+            ${td.using_default_tg ? '<span class="badge">当前使用通用默认</span>' : '<span class="badge ok">已使用专属凭证</span>'}
+          </button>
+          <div class="adv-panel-body" id="td-tg-panel-body">
+          <div class="grid-2" style="margin-top:4px">
             <div class="field">
               <label for="td-tg-id">app-id</label>
               <input type="number" id="td-tg-id" value="${esc(String(td.tg_app_id || 2496))}">
@@ -269,7 +274,8 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
             <label><input type="checkbox" id="td-auto-ch" ${td.tg_auto_channel_create !== false ? "checked" : ""}> 自动创建存储频道</label>
             <label><input type="checkbox" id="td-auto-mig" ${td.auto_migrate_legacy !== false ? "checked" : ""}> 自动迁移旧表</label>
           </div>
-        </details>
+          </div>
+        </div>
 
         <!-- 服务监听与允许用户 -->
         <h3 style="margin:18px 0 10px;font-size:14.5px">3. 本机监听与登录限制</h3>
@@ -292,9 +298,13 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
         </div>
 
         <!-- [security] 密钥折叠 -->
-        <details class="adv-box is-compact" style="margin-top:12px">
-          <summary>安全密钥（<span class="mono">[security] signing-key / data-key</span>，保存默认保留不覆盖）</summary>
-          <div class="alert danger" style="margin-top:10px">
+        <div class="adv-panel is-compact" id="td-sec-panel" data-adv-panel style="margin-top:12px">
+          <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false" aria-controls="td-sec-panel-body">
+            <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+            <span class="adv-panel-label">安全密钥（<span class="mono">[security] signing-key / data-key</span>，保存默认保留不覆盖）</span>
+          </button>
+          <div class="adv-panel-body" id="td-sec-panel-body">
+          <div class="alert danger" style="margin-top:2px">
             <strong>重要提醒：</strong><span class="mono">data-key</span> 用于加密数据库中的 Telegram 登录态。<strong>首次新装留空自动生成；若对接已有 Supabase/Neon 云端数据库，请填入原有密钥以解密 Telegram 登录态。一旦丢失或强行更换，原数据库中已保存的 Telegram 会话将无法解密！</strong>后续修改表单留空保存时系统会自动保留原有密钥。
           </div>
           <div class="grid-2" style="margin-top:10px">
@@ -314,7 +324,8 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
             ${revealCache ? `<button type="button" class="btn btn-sm" id="td-copy-keys">复制密钥与连接串</button>` : ""}
             <label style="font-size:12.5px;color:var(--danger, #f85149);margin-left:auto"><input type="checkbox" id="td-rotate-keys"> 强制轮换密钥（慎勾！）</label>
           </div>
-        </details>
+          </div>
+        </div>
 
         <div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
           <button type="button" class="btn btn-primary" id="td-save-btn">保存 Teldrive 配置并重启检测</button>
@@ -337,6 +348,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
     `;
 
     // 恢复上次 DB 测试结果提示
+    bindAdvPanels(root);
     if (lastDbTest) showDbTestOut(lastDbTest);
 
     document.getElementById("td-goto-store")?.addEventListener("click", () => navigate && navigate("appstore"));
@@ -651,9 +663,13 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
           </div>
         </div>
 
-        <details class="adv-box is-compact" style="margin-top:8px">
-          <summary>展开高级选项（<span class="mono">hash_enabled / encrypt_files / channel_id / page_size</span>）</summary>
-          <div class="grid-2" style="margin-top:12px">
+        <div class="adv-panel is-compact" id="rc-adv-panel" data-adv-panel style="margin-top:8px">
+          <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false" aria-controls="rc-adv-panel-body">
+            <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+            <span class="adv-panel-label">展开高级选项（<span class="mono">hash_enabled / encrypt_files / channel_id / page_size</span>）</span>
+          </button>
+          <div class="adv-panel-body" id="rc-adv-panel-body">
+          <div class="grid-2" style="margin-top:4px">
             <div class="field">
               <label for="rc-channel-id">存储频道 ID（<span class="mono">channel_id</span>，填 0 用默认频道）</label>
               <input type="number" id="rc-channel-id" min="0" value="${esc(String(rc.channel_id || 0))}">
@@ -667,7 +683,8 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
             <label><input type="checkbox" id="rc-hash-enabled" ${rc.hash_enabled !== false ? "checked" : ""}> 开启文件完整性校验（hash_enabled，默认推荐）</label>
             <label><input type="checkbox" id="rc-encrypt-files" ${rc.encrypt_files ? "checked" : ""}> 开启分片加密（encrypt_files，按需开启）</label>
           </div>
-        </details>
+          </div>
+        </div>
 
         <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
           <button type="button" class="btn btn-primary" id="rc-save-btn">保存 Rclone 配置（0600）</button>
@@ -728,6 +745,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
       </div>
     `;
 
+    bindAdvPanels(root);
     if (lastRcTest) showRcTestOut(lastRcTest);
 
     document.getElementById("rc-goto-store")?.addEventListener("click", () => navigate && navigate("appstore"));
@@ -1155,9 +1173,13 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
           </div>
         </div>
 
-        <details class="adv-box is-compact" style="margin-top:8px">
-          <summary>展开查看/微调低内存参数（默认已针对 1C1G 优化）</summary>
-          <div class="grid-2" style="margin-top:10px">
+        <div class="adv-panel is-compact" id="ar-adv-panel" data-adv-panel style="margin-top:8px">
+          <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false" aria-controls="ar-adv-panel-body">
+            <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+            <span class="adv-panel-label">展开查看/微调低内存参数（默认已针对 1C1G 优化）</span>
+          </button>
+          <div class="adv-panel-body" id="ar-adv-panel-body">
+          <div class="grid-2" style="margin-top:2px">
             <div class="field">
               <label for="ar-disk-cache">磁盘缓存（<span class="mono">disk-cache</span>）</label>
               <select id="ar-disk-cache">
@@ -1172,7 +1194,8 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
             </div>
           </div>
           <div class="field-hint">已硬锁定安全参数：<span class="mono">rpc-listen-all=false</span>、<span class="mono">rpc-allow-origin-all=false</span>、<span class="mono">file-allocation=none</span>、<span class="mono">seed-ratio=0.1</span>、<span class="mono">seed-time=0</span>（防无限做种挂起）。</div>
-        </details>
+          </div>
+        </div>
 
         <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <button type="button" class="btn btn-primary" id="ar-save-btn">保存并应用 Aria2 配置（0600）</button>
@@ -1250,6 +1273,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
       </div>
     `;
 
+    bindAdvPanels(root);
     if (lastAria2Test) showAria2TestOut(lastAria2Test);
 
     document.getElementById("ar-goto-store")?.addEventListener("click", () => navigate && navigate("appstore"));

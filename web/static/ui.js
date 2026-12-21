@@ -129,3 +129,30 @@ export function formatTime(isoStr) {
   if (Number.isNaN(d.getTime())) return String(isoStr);
   return d.toLocaleString("zh-CN", { hour12: false });
 }
+
+export function setAdvPanelOpen(panel, shouldOpen) {
+  if (!panel) return;
+  const open = Boolean(shouldOpen);
+  panel.classList.toggle("is-open", open);
+  const head = panel.querySelector("[data-adv-toggle]");
+  if (head) head.setAttribute("aria-expanded", String(open));
+  const arrow = panel.querySelector(".adv-panel-arrow");
+  if (arrow) arrow.textContent = open ? "▾" : "▸";
+}
+
+export function bindAdvPanels(root) {
+  if (!root) return;
+  try {
+    root.querySelectorAll("[data-adv-toggle]").forEach((btn) => {
+      if (btn.dataset.advBound === "1") return;
+      btn.dataset.advBound = "1";
+      btn.addEventListener("click", () => {
+        const panel = btn.closest("[data-adv-panel]");
+        if (!panel) return;
+        setAdvPanelOpen(panel, !panel.classList.contains("is-open"));
+      });
+    });
+  } catch (err) {
+    console.error("绑定折叠面板失败：", err);
+  }
+}

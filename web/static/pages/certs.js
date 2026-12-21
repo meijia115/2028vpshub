@@ -1,5 +1,5 @@
 import { apiDelete, apiGet, apiPost } from "../api.js";
-import { confirmDialog, copyText, esc, formatTime, openModal, toast } from "../ui.js";
+import { bindAdvPanels, confirmDialog, copyText, esc, formatTime, openModal, toast } from "../ui.js";
 
 function statusBadge(cert) {
   const x = cert.x509 || {};
@@ -187,19 +187,23 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
             <button type="button" class="btn btn-sm btn-accent" id="dns-goto-certs">下一步：2. 证书管理 →</button>
             ${!snap.acme_installed ? `<button type="button" class="btn btn-sm" id="dns-goto-store">去软件商城装 acme.sh</button>` : ""}
           </div>
-          <details class="adv-box is-compact">
-            <summary><span class="adv-summary-label">支持的 DNS 服务商与密钥说明</span></summary>
-            <div class="adv-box-body">
+          <div class="adv-panel is-compact" data-adv-panel>
+            <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false">
+              <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+              <span class="adv-panel-label">支持的 DNS 服务商与密钥说明</span>
+            </button>
+            <div class="adv-panel-body">
               <ul style="margin:0 0 8px 16px;padding:0;font-size:12px;color:var(--text-muted);line-height:1.6">
                 ${providers.map((p) => `<li><strong>${esc(p.name)}</strong>（<code class="mono">${esc(p.id)}</code>）</li>`).join("") || "<li>暂无服务商列表</li>"}
               </ul>
               <p class="field-hint" style="margin:0 0 8px">凭证加密归档存储于面板数据库，列表与导出均脱敏处理，仅在调用 acme.sh 签发/续签时通过环境变量注入。</p>
             </div>
-          </details>
+          </div>
         </div>
       </div>
     `;
 
+    bindAdvPanels(root);
     root.querySelector("#dns-goto-certs")?.addEventListener("click", () => {
       if (typeof onSwitchTab === "function") onSwitchTab("certs");
     });
@@ -336,18 +340,22 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
             <button type="button" class="btn btn-sm" id="cert-goto-dns">管理 DNS 凭证</button>
             <button type="button" class="btn btn-sm btn-accent" id="cert-goto-sites">下一步：3. 网站管理 →</button>
           </div>
-          <details class="adv-box is-compact">
-            <summary><span class="adv-summary-label">密钥算法与自动续签机制说明</span></summary>
-            <div class="adv-box-body">
+          <div class="adv-panel is-compact" data-adv-panel>
+            <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false">
+              <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+              <span class="adv-panel-label">密钥算法与自动续签机制说明</span>
+            </button>
+            <div class="adv-panel-body">
               <p class="field-hint" style="margin:0 0 8px">• <strong>默认算法：</strong>Let's Encrypt + <code class="mono">ec-384</code> 椭圆曲线证书，安装命令强制携带 <code class="mono">--install-cert --ecc</code>。</p>
               <p class="field-hint" style="margin:0 0 8px">• <strong>目录隔离：</strong>证书统一复制到 <code class="mono">${esc(snap.cert_dir || "/etc/ssl/vpshub")}</code>，严禁让 Caddy/Hy2 直接引用 <code class="mono">~/.acme.sh/</code> 内部路径。</p>
               <p class="field-hint" style="margin:0 0 8px">• <strong>零停机续签：</strong>80 端口由 Caddy 统一开放 <code class="mono">/.well-known/acme-challenge/*</code>，续签完成后自动触发平滑重载。</p>
             </div>
-          </details>
+          </div>
         </div>
       </div>
     `;
 
+    bindAdvPanels(root);
     root.querySelector("#cert-cfg-google-ca")?.addEventListener("click", () => {
       openGoogleCAModal();
     });
@@ -440,15 +448,18 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
 
     const gcloudGuide =
       providerId === "dns_gcloud"
-        ? `<details class="adv-box is-compact" style="margin:8px 0 10px">
-            <summary><span class="adv-summary-label">Google Cloud DNS 使用指引（GCP 免费机直连推荐）</span></summary>
-            <div class="adv-box-body">
+        ? `<div class="adv-panel is-compact" data-adv-panel style="margin:8px 0 10px">
+            <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false">
+              <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+              <span class="adv-panel-label">Google Cloud DNS 使用指引（GCP 免费机直连推荐）</span>
+            </button>
+            <div class="adv-panel-body">
               <p class="field-hint" style="margin:0 0 6px">• <strong>适用场景：</strong>GCP VPC 封锁 CDN 出站时，可直接走 Google Cloud DNS API 完成 DNS-01 验证与自动续签。</p>
               <p class="field-hint" style="margin:0 0 6px">• <strong>前置要求：</strong>服务器需安装 <code class="mono">gcloud</code> CLI（<code class="mono">google-cloud-cli</code>），项目已启用 Cloud DNS API，账号拥有 <code class="mono">roles/dns.admin</code> 权限。</p>
               <p class="field-hint" style="margin:0 0 6px">• <strong>认证方式：</strong>若 GCP VM 已自带 <code class="mono">gcloud</code> 登录，所有选填项留空即可（默认使用 <code class="mono">CLOUDSDK_ACTIVE_CONFIG_NAME=default</code>）。</p>
               <p class="field-hint" style="margin:0">• <strong>密钥安全：</strong>上传或粘贴的 Service Account JSON 将以 <code class="mono">0600</code> 权限落盘至 <code class="mono">~/.acme.sh/</code>（随备份/还原自动同步），界面与日志绝不回显完整私钥。</p>
             </div>
-          </details>`
+          </div>`
         : "";
 
     return `
@@ -460,6 +471,7 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
 
   function bindProviderFieldEvents(scope) {
     if (!scope) return;
+    bindAdvPanels(scope);
     scope.querySelectorAll("[data-json-upload]").forEach((fileInp) => {
       fileInp.addEventListener("change", () => {
         const targetId = fileInp.dataset.jsonUpload;
@@ -593,10 +605,13 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
           <span class="badge ok" style="margin-right:6px"><i class="dot"></i>已绑定 Google CA 账户</span>
           <span>${esc(gca.email || "")}${gca.eab_kid_masked ? ` · KID ${esc(gca.eab_kid_masked)}` : ""} — 新签与续签证书均免重复填写 EAB。</span>
         </div>
-        <details class="adv-box is-compact" style="margin-bottom:8px">
-          <summary><span class="adv-summary-label">更换 / 重新注册 Google CA 账户（选填）</span></summary>
-          <div class="adv-box-body">${inputsHTML}</div>
-        </details>
+        <div class="adv-panel is-compact" data-adv-panel style="margin-bottom:8px">
+          <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false">
+            <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+            <span class="adv-panel-label">更换 / 重新注册 Google CA 账户（选填）</span>
+          </button>
+          <div class="adv-panel-body">${inputsHTML}</div>
+        </div>
       `;
     }
     return inputsHTML;
@@ -650,6 +665,7 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
         },
       ],
     });
+    bindAdvPanels(box);
   }
 
   function openIssueModal() {
@@ -737,12 +753,15 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
           </div>
         </div>
 
-        <details class="adv-box is-compact" style="margin-top:8px">
-          <summary><span class="adv-summary-label">查看安装路径与算法参数说明（ec-384 / --ecc）</span></summary>
-          <div class="adv-box-body">
+        <div class="adv-panel is-compact" data-adv-panel style="margin-top:8px">
+          <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false">
+            <span class="adv-panel-arrow" aria-hidden="true">▸</span>
+            <span class="adv-panel-label">查看安装路径与算法参数说明（ec-384 / --ecc）</span>
+          </button>
+          <div class="adv-panel-body">
             <p class="field-hint" style="margin:0 0 8px">签发后自动执行 <code class="mono">--install-cert --ecc</code> 将证书落盘到 <code class="mono">/etc/ssl/vpshub/</code> 并配置续签后自动平滑重载 Caddy。</p>
           </div>
-        </details>
+        </div>
 
         <div id="im-issue-log-wrap" class="hidden" style="margin-top:12px">
           <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px">签发执行日志（脱敏输出）：</div>
@@ -868,6 +887,7 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
       box.querySelector("#im-new-cred-box")?.classList.toggle("hidden", e.target.value !== "new");
     });
 
+    bindAdvPanels(box);
     bindProviderFieldEvents(box.querySelector("#im-prov-fields"));
     box.querySelector("#im-prov")?.addEventListener("change", (e) => {
       const fieldsRoot = box.querySelector("#im-prov-fields");
