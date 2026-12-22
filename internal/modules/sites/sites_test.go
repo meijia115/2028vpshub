@@ -168,6 +168,10 @@ func TestCaddyfileRedlinesAndMultiSiteCoexistence(t *testing.T) {
 		"php_fastcgi unix//run/php/php8.3-fpm.sock",
 		"env REMOTE_ADDR {client_ip}",
 		"env HTTP_X_FORWARDED_FOR {client_ip}",
+		"read_timeout 120s",
+		"write_timeout 120s",
+		"@blocked_sqlite path *.db *.sqlite *.sqlite3",
+		"respond @blocked_sqlite 403",
 		"flush_interval -1",
 		"reverse_proxy http://127.0.0.1:5244",
 		"reverse_proxy http://127.0.0.1:8080",
@@ -191,6 +195,15 @@ func TestCaddyfileRedlinesAndMultiSiteCoexistence(t *testing.T) {
 	}
 	if strings.Contains(cf, ".acme.sh") {
 		t.Fatalf("Caddyfile must never reference .acme.sh internal paths")
+	}
+	for _, forbidden := range []string{
+		"transport fastcgi",
+		"header_up X-Forwarded-Proto",
+		"header_up X-Forwarded-Host",
+	} {
+		if strings.Contains(cf, forbidden) {
+			t.Fatalf("Caddyfile must NOT contain %q\n---\n%s", forbidden, cf)
+		}
 	}
 
 	// Verify per-site .user.ini generated for PHP site
@@ -393,5 +406,111 @@ func TestSafeExtractArchiveAndSecurityBlocks(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dest8, "index.php"))
 	if err != nil || !strings.Contains(string(data), "txz") {
 		t.Fatalf("expected extracted tar.xz index.php, err=%v data=%q", err, string(data))
+	}
+}
+
+func TestPHPAndPHPSQLiteCaddyfileRendering(t *testing.T) {
+	cases := []struct {
+		name            string
+		site            store.SiteRecord
+		wantTimeoutLine bool
+		wantTimeoutStr  string
+		wantRewrite     string
+	}{
+		{
+			name: "php_default_timeout_zero",
+			site: store.SiteRecord{
+				Domain:          "plain.example.com",
+				Mode:            ModePHP,
+				Enabled:         true,
+				RootDir:         "/var/www/plain.example.com",
+				CertPath:        "/etc/ssl/vpshub/plain.example.com.fullchain.pem",
+				KeyPath:         "/etc/ssl/vpshub/plain.example.com.key.pem",
+				RewriteTemplate: RewriteNone,
+				PHPUploadMB:     32,
+				PHPTimeoutSec:   0,
+			},
+			wantTimeoutLine: false,
+		},
+		{
+			name: "php_sqlite_typecho_with_timeout",
+			site: store.SiteRecord{
+				Domain:          "blog.example.com",
+				Mode:            ModePHP,
+				Enabled:         true,
+				RootDir:         "/var/www/blog.example.com",
+				CertPath:        "/etc/ssl/vpshub/blog.example.com.fullchain.pem",
+				KeyPath:         "/etc/ssl/vpshub/blog.example.com.key.pem",
+				RewriteTemplate: RewriteTypecho,
+				PHPUploadMB:     32,
+				PHPTimeoutSec:   60,
+			},
+			wantTimeoutLine: true,
+			wantTimeoutStr:  "60s",
+			wantRewrite:     "try_files {path} {path}/ /index.php/{path}?{query}",
+		},
+		{
+			name: "php_sqlite_wordpress_custom_timeout",
+			site: store.SiteRecord{
+				Domain:          "wp.example.com",
+				Mode:            ModePHP,
+				Enabled:         true,
+				RootDir:         "/var/www/wp.example.com",
+				CertPath:        "/etc/ssl/vpshub/wp.example.com.fullchain.pem",
+				KeyPath:         "/etc/ssl/vpshub/wp.example.com.key.pem",
+				RewriteTemplate: RewriteWordPress,
+				PHPUploadMB:     64,
+				PHPTimeoutSec:   180,
+			},
+			wantTimeoutLine: true,
+			wantTimeoutStr:  "180s",
+			wantRewrite:     "try_files {path} {path}/ /index.php?{query}",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cf, err := RenderCaddyfile([]store.SiteRecord{tc.site}, RenderOptions{})
+			if err != nil {
+				t.Fatalf("RenderCaddyfile failed: %v", err)
+			}
+			// 绝不能在 php_fastcgi 内嵌套 transport 块或出现多余参数。
+			if strings.Contains(cf, "transport fastcgi") || strings.Contains(cf, "\t\ttransport ") {
+				t.Fatalf("php_fastcgi must not nest transport block:\n%s", cf)
+			}
+			if !strings.Contains(cf, "php_fastcgi unix//run/php/php8.3-fpm.sock {\n") {
+				t.Fatalf("missing expected php_fastcgi opening line:\n%s", cf)
+			}
+			if strings.Count(cf, "php_fastcgi ") != 1 {
+				t.Fatalf("expected exactly 1 php_fastcgi directive, got:\n%s", cf)
+			}
+			if !strings.Contains(cf, "env REMOTE_ADDR {client_ip}") || !strings.Contains(cf, "env HTTP_X_FORWARDED_FOR {client_ip}") {
+				t.Fatalf("missing client IP env pass-through:\n%s", cf)
+			}
+			// 保护 SQLite 数据库及 WAL/SHM/Journal 附属文件不被外网直接下载。
+			for _, ext := range []string{"*.db", "*.sqlite", "*.sqlite3", "*.db-wal", "*.db-shm", "*.db-journal", "*.sqlite-wal", "*.sqlite-shm", "*.sqlite-journal", "*.sqlite3-wal", "*.sqlite3-shm", "*.sqlite3-journal"} {
+				if !strings.Contains(cf, ext) {
+					t.Fatalf("missing sqlite protection pattern %q:\n%s", ext, cf)
+				}
+			}
+			if !strings.Contains(cf, "respond @blocked_sqlite 403") {
+				t.Fatalf("missing 403 respond rule for @blocked_sqlite:\n%s", cf)
+			}
+			if tc.wantRewrite != "" && !strings.Contains(cf, tc.wantRewrite) {
+				t.Fatalf("missing rewrite rule %q:\n%s", tc.wantRewrite, cf)
+			}
+			if tc.wantTimeoutLine {
+				if !strings.Contains(cf, "\t\tread_timeout "+tc.wantTimeoutStr+"\n") {
+					t.Fatalf("missing direct read_timeout %s inside php_fastcgi:\n%s", tc.wantTimeoutStr, cf)
+				}
+				if !strings.Contains(cf, "\t\twrite_timeout "+tc.wantTimeoutStr+"\n") {
+					t.Fatalf("missing direct write_timeout %s inside php_fastcgi:\n%s", tc.wantTimeoutStr, cf)
+				}
+			} else {
+				if strings.Contains(cf, "read_timeout") || strings.Contains(cf, "write_timeout") {
+					t.Fatalf("unexpected timeout directives when PHPTimeoutSec=0:\n%s", cf)
+				}
+			}
+		})
 	}
 }

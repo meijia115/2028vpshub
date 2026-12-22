@@ -127,15 +127,18 @@ func writeSiteBlock(b *strings.Builder, s store.SiteRecord, phpSock string) erro
 			// 为请求体留出表单开销余量（+4MB），避免与 PHP post_max_size 冲突。
 			fmt.Fprintf(b, "\trequest_body {\n\t\tmax_size %dMB\n\t}\n", s.PHPUploadMB+4)
 		}
+		// 禁止外网直接下载站点目录中的 SQLite 数据库及其 WAL/SHM/Journal 附属文件。
+		b.WriteString("\t@blocked_sqlite path *.db *.sqlite *.sqlite3 *.db-wal *.db-shm *.db-journal *.sqlite-wal *.sqlite-shm *.sqlite-journal *.sqlite3-wal *.sqlite3-shm *.sqlite3-journal\n")
+		b.WriteString("\trespond @blocked_sqlite 403\n")
 		writeRewriteLines(b, s.RewriteTemplate, s.RewriteCustom)
 		fmt.Fprintf(b, "\tphp_fastcgi unix/%s {\n", phpSock)
 		b.WriteString("\t\tenv REMOTE_ADDR {client_ip}\n")
 		b.WriteString("\t\tenv HTTP_X_FORWARDED_FOR {client_ip}\n")
 		if s.PHPTimeoutSec > 0 {
-			b.WriteString("\t\ttransport fastcgi {\n")
-			fmt.Fprintf(b, "\t\t\tread_timeout %ds\n", s.PHPTimeoutSec)
-			fmt.Fprintf(b, "\t\t\twrite_timeout %ds\n", s.PHPTimeoutSec)
-			b.WriteString("\t\t}\n")
+			// php_fastcgi 已内置 fastcgi transport，嵌套 transport fastcgi 会触发
+			// "transport already specified" 错误；超时参数须直接写在 php_fastcgi 块内。
+			fmt.Fprintf(b, "\t\tread_timeout %ds\n", s.PHPTimeoutSec)
+			fmt.Fprintf(b, "\t\twrite_timeout %ds\n", s.PHPTimeoutSec)
 		}
 		b.WriteString("\t}\n")
 		b.WriteString("\tfile_server\n")
@@ -157,8 +160,6 @@ func writeSiteBlock(b *strings.Builder, s store.SiteRecord, phpSock string) erro
 		}
 		b.WriteString("\t\theader_up X-Real-IP {client_ip}\n")
 		b.WriteString("\t\theader_up X-Forwarded-For {client_ip}\n")
-		b.WriteString("\t\theader_up X-Forwarded-Proto {scheme}\n")
-		b.WriteString("\t\theader_up X-Forwarded-Host {host}\n")
 		if len(s.ProxyHeaders) > 0 {
 			keys := make([]string, 0, len(s.ProxyHeaders))
 			for k := range s.ProxyHeaders {
