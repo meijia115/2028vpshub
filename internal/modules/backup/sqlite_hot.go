@@ -58,7 +58,9 @@ func IsSQLiteSidecar(path string) bool {
 }
 
 // HotBackupSQLite 使用面板内置纯 Go modernc.org/sqlite 执行在线热备（VACUUM INTO），不依赖外部 sqlite3 CLI。
-func HotBackupSQLite(ctx context.Context, srcPath, dstPath string) error {
+// 若以 root 运行且源库归属其他用户（如 www-data），完成后会核对并对齐原库目录的 -wal/-shm/-journal 属主，
+// 防止因 root 打开导致后续业务进程写库失败。
+func HotBackupSQLite(ctx context.Context, srcPath, dstPath string) (retErr error) {
 	srcAbs, err := filepath.Abs(srcPath)
 	if err != nil {
 		return err
@@ -71,6 +73,16 @@ func HotBackupSQLite(ctx context.Context, srcPath, dstPath string) error {
 		return err
 	}
 	_ = os.Remove(dstAbs)
+
+	srcUID, srcGID, hasSrcOwner := fileUIDGID(srcAbs)
+	if hasSrcOwner {
+		// 注册在外层 defer：db.Close() 先执行完，再核对并对齐 -wal/-shm/-journal 属主。
+		defer func() {
+			if alignErr := syncSQLiteSidecarOwnership(srcAbs, srcUID, srcGID); alignErr != nil && retErr == nil {
+				retErr = alignErr
+			}
+		}()
+	}
 
 	dsn := encodeSQLiteFileURI(srcAbs, "_pragma=busy_timeout(5000)")
 	db, err := sql.Open("sqlite", dsn)
@@ -121,13 +133,19 @@ func VerifySQLiteIntegrity(ctx context.Context, dbPath string) error {
 // ScanSQLiteFiles 递归扫描指定目录下的 SQLite 数据库文件（跳过 _acme 等忽略目录）。
 func ScanSQLiteFiles(rootDir string, skipDirs map[string]bool) ([]string, error) {
 	info, err := os.Stat(rootDir)
-	if err != nil || !info.IsDir() {
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !info.IsDir() {
 		return nil, nil
 	}
 	var found []string
 	err = filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return nil
+			return walkErr
 		}
 		if d.IsDir() {
 			if skipDirs[d.Name()] {

@@ -441,7 +441,11 @@ func BuildEncryptedBackup(ctx context.Context, args BuildEncryptedBackupArgs) (M
 	}
 
 	if want[ModSites] {
-		sqliteFiles, _ := ScanSQLiteFiles(args.Paths.WebRoot, map[string]bool{"_acme": true})
+		sqliteFiles, scanErr := ScanSQLiteFiles(args.Paths.WebRoot, map[string]bool{"_acme": true})
+		if scanErr != nil {
+			logf("警告：扫描网站目录 SQLite 数据库失败 (%s): %v", args.Paths.WebRoot, scanErr)
+			return Manifest{}, 0, "", fmt.Errorf("扫描网站 SQLite 数据库失败: %w", scanErr)
+		}
 		for i, sf := range sqliteFiles {
 			dst := filepath.Join(hotDir, fmt.Sprintf("site-%d.sqlite", i))
 			logf("正在原生热备网站数据库 %s ...", sf)

@@ -442,11 +442,13 @@ func ExecuteRestore(ctx context.Context, paths Paths, st *store.Store, opts Rest
 		report.Warnings = append(report.Warnings, "已恢复面板数据库或 TLS 证书，请执行 vps_restart 或 systemctl restart vpshub.service 以使内存配置、端口与证书彻底生效。")
 	}
 
-	// 2.3 网站文件与 SQLite 数据库（清理目标站点库残留 WAL/SHM/Journal）
+	// 2.3 网站文件与 SQLite 数据库（清理目标站点库残留 WAL/SHM/Journal，并恢复 www-data 属主与权限）
 	if want[ModSites] {
 		logf("正在恢复网站文件、SQLite 热备快照、Caddyfile 与 PHP 8.3 配置...")
 		srcWWW := filepath.Join(tmpDir, "modules/sites/www")
-		if sqlites, _ := ScanSQLiteFiles(srcWWW, map[string]bool{"_acme": true}); len(sqlites) > 0 {
+		if sqlites, scanErr := ScanSQLiteFiles(srcWWW, map[string]bool{"_acme": true}); scanErr != nil {
+			report.Warnings = append(report.Warnings, "扫描待恢复网站 SQLite 数据库失败: "+scanErr.Error())
+		} else if len(sqlites) > 0 {
 			for _, sf := range sqlites {
 				if rel, rerr := filepath.Rel(srcWWW, sf); rerr == nil {
 					removeSQLiteSidecars(filepath.Join(paths.WebRoot, rel))
@@ -455,6 +457,9 @@ func ExecuteRestore(ctx context.Context, paths Paths, st *store.Store, opts Rest
 		}
 		if err := copyDirContents(srcWWW, paths.WebRoot, 0); err != nil {
 			return failWithRollback(fmt.Errorf("恢复网站文件失败: %w", err))
+		}
+		if werr := normalizeRestoredSitesOwnership(srcWWW, paths.WebRoot, logf); werr != nil {
+			report.Warnings = append(report.Warnings, "恢复网站目录属主/权限出现警告: "+werr.Error())
 		}
 		if src := filepath.Join(tmpDir, "modules/sites/Caddyfile"); fileExists(src) {
 			if err := atomicWriteFile(paths.Caddyfile, src, 0o644); err != nil {

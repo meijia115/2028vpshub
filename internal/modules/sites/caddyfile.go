@@ -130,6 +130,9 @@ func writeSiteBlock(b *strings.Builder, s store.SiteRecord, phpSock string) erro
 		// 禁止外网直接下载站点目录中的 SQLite 数据库及其 WAL/SHM/Journal 附属文件。
 		b.WriteString("\t@blocked_sqlite path *.db *.sqlite *.sqlite3 *.db-wal *.db-shm *.db-journal *.sqlite-wal *.sqlite-shm *.sqlite-journal *.sqlite3-wal *.sqlite3-shm *.sqlite3-journal\n")
 		b.WriteString("\trespond @blocked_sqlite 403\n")
+		// Caddy 不解析 .htaccess，显式拦截 PHP 站点敏感目录与配置文件。
+		b.WriteString("\t@blocked_sensitive path /data/* /uploads/_private/* /uploads/backup/* /config.php\n")
+		b.WriteString("\trespond @blocked_sensitive 403\n")
 		writeRewriteLines(b, s.RewriteTemplate, s.RewriteCustom)
 		fmt.Fprintf(b, "\tphp_fastcgi unix/%s {\n", phpSock)
 		b.WriteString("\t\tenv REMOTE_ADDR {client_ip}\n")

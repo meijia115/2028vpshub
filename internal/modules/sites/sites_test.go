@@ -496,6 +496,15 @@ func TestPHPAndPHPSQLiteCaddyfileRendering(t *testing.T) {
 			if !strings.Contains(cf, "respond @blocked_sqlite 403") {
 				t.Fatalf("missing 403 respond rule for @blocked_sqlite:\n%s", cf)
 			}
+			// Caddy 不解析 .htaccess，显式拦截敏感目录与配置文件。
+			for _, pat := range []string{"/data/*", "/uploads/_private/*", "/uploads/backup/*", "/config.php"} {
+				if !strings.Contains(cf, pat) {
+					t.Fatalf("missing sensitive path protection pattern %q:\n%s", pat, cf)
+				}
+			}
+			if !strings.Contains(cf, "@blocked_sensitive path /data/* /uploads/_private/* /uploads/backup/* /config.php") || !strings.Contains(cf, "respond @blocked_sensitive 403") {
+				t.Fatalf("missing 403 respond rule for @blocked_sensitive:\n%s", cf)
+			}
 			if tc.wantRewrite != "" && !strings.Contains(cf, tc.wantRewrite) {
 				t.Fatalf("missing rewrite rule %q:\n%s", tc.wantRewrite, cf)
 			}

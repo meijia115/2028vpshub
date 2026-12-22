@@ -1387,3 +1387,190 @@ func TestRestorePanelDB_KeepaliveDwellCompat(t *testing.T) {
 		t.Fatalf("expected oldest task migrated with default dwell 60-600, got %+v err=%v", gotOldest, err)
 	}
 }
+
+func TestSyncSQLiteSidecarOwnership(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "blog.db")
+	_ = os.WriteFile(dbPath, []byte("stub"), 0o644)
+	_ = os.WriteFile(dbPath+"-wal", []byte("wal"), 0o644)
+	_ = os.WriteFile(dbPath+"-shm", []byte("shm"), 0o644)
+
+	curUID, curGID, ok := fileUIDGID(dbPath)
+	if !ok {
+		t.Fatal("failed to read file uid/gid")
+	}
+
+	// Same uid/gid -> no chown invoked
+	var calls []string
+	err := syncSQLiteSidecarOwnershipWith(dbPath, curUID, curGID, func(path string, uid, gid int) error {
+		calls = append(calls, path)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("expected 0 chown calls when ownership matches, got %v", calls)
+	}
+
+	// Mismatched uid/gid -> chown invoked for existing -wal and -shm only (not absent -journal)
+	wantUID, wantGID := curUID+1000, curGID+1000
+	err = syncSQLiteSidecarOwnershipWith(dbPath, wantUID, wantGID, func(path string, uid, gid int) error {
+		if uid != wantUID || gid != wantGID {
+			t.Fatalf("unexpected uid:gid %d:%d for %s", uid, gid, path)
+		}
+		calls = append(calls, filepath.Base(path))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(calls) != 2 || calls[0] != "blog.db-wal" || calls[1] != "blog.db-shm" {
+		t.Fatalf("expected chown on [blog.db-wal blog.db-shm], got %v", calls)
+	}
+}
+
+func TestNormalizeRestoredSitesOwnership(t *testing.T) {
+	root := t.TempDir()
+	srcWWW := filepath.Join(root, "src-www")
+	webRoot := filepath.Join(root, "www")
+
+	// Prepare archive staging tree (mirrors modules/sites/www)
+	siteName := "www.070227.xyz"
+	for _, rel := range []string{
+		"_acme/challenge",
+		siteName + "/data/blog.db",
+		siteName + "/data/sessions/sess_1",
+		siteName + "/uploads/photo.webp",
+		siteName + "/Thumbs.db",
+		siteName + "/config.php",
+	} {
+		p := filepath.Join(srcWWW, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("placeholder"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Prepare real SQLite database at target (simulating tar restoring 0600 snapshot)
+	targetSite := filepath.Join(webRoot, siteName)
+	targetDB := filepath.Join(targetSite, "data/blog.db")
+	if err := os.MkdirAll(filepath.Dir(targetDB), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(targetSite, "data/sessions"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(targetSite, "uploads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(webRoot, "_acme"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", encodeSQLiteFileURI(targetDB, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE posts (id INTEGER PRIMARY KEY);`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	if err := os.Chmod(targetDB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(targetSite, "data/sessions/sess_1"), []byte("s"), 0o600)
+	_ = os.WriteFile(filepath.Join(targetSite, "uploads/photo.webp"), []byte("img"), 0o644)
+	_ = os.WriteFile(filepath.Join(targetSite, "Thumbs.db"), []byte("not-sqlite"), 0o644)
+	_ = os.WriteFile(filepath.Join(targetSite, "config.php"), []byte("<?php"), 0o640)
+	_ = os.WriteFile(filepath.Join(webRoot, "_acme/challenge"), []byte("tok"), 0o600)
+
+	chowned := make(map[string]bool)
+	err = normalizeRestoredSitesOwnershipWith(srcWWW, webRoot, 33, 33, func(path string, uid, gid int) error {
+		if uid != 33 || gid != 33 {
+			t.Fatalf("expected 33:33, got %d:%d for %s", uid, gid, path)
+		}
+		rel, rerr := filepath.Rel(webRoot, path)
+		if rerr != nil {
+			return rerr
+		}
+		chowned[filepath.ToSlash(rel)] = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("normalizeRestoredSitesOwnershipWith failed: %v", err)
+	}
+
+	// Verify real SQLite DB became 0640 and was chowned
+	if fi, err := os.Stat(targetDB); err != nil || fi.Mode().Perm() != 0o640 {
+		t.Fatalf("expected blog.db perm 0640, got %v err=%v", fi.Mode().Perm(), err)
+	}
+	// Verify fake Thumbs.db kept 0644
+	if fi, err := os.Stat(filepath.Join(targetSite, "Thumbs.db")); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("expected Thumbs.db perm 0644, got %v err=%v", fi.Mode().Perm(), err)
+	}
+	// Verify normal site/data/uploads dirs became 0755
+	for _, relDir := range []string{siteName, siteName + "/data", siteName + "/uploads"} {
+		if fi, err := os.Stat(filepath.Join(webRoot, relDir)); err != nil || fi.Mode().Perm() != 0o755 {
+			t.Fatalf("expected %s perm 0755, got %v err=%v", relDir, fi.Mode().Perm(), err)
+		}
+	}
+	// Verify existing 0750 sessions dir preserved stricter 0750
+	if fi, err := os.Stat(filepath.Join(targetSite, "data/sessions")); err != nil || fi.Mode().Perm() != 0o750 {
+		t.Fatalf("expected data/sessions perm 0750 preserved, got %v err=%v", fi.Mode().Perm(), err)
+	}
+	// Verify expected chowned targets and excluded webRoot/_acme
+	for _, want := range []string{
+		siteName,
+		siteName + "/data",
+		siteName + "/data/blog.db",
+		siteName + "/data/sessions",
+		siteName + "/data/sessions/sess_1",
+		siteName + "/uploads",
+		siteName + "/uploads/photo.webp",
+		siteName + "/Thumbs.db",
+		siteName + "/config.php",
+	} {
+		if !chowned[want] {
+			t.Fatalf("expected %q to be chowned, got %v", want, chowned)
+		}
+	}
+	if chowned["."] || chowned["_acme"] || chowned["_acme/challenge"] {
+		t.Fatalf("must not chown webRoot or _acme, got %v", chowned)
+	}
+}
+
+func TestScanSQLiteFiles_PropagatesUnreadableDirError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses chmod 0000 directory read errors")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	if err := os.MkdirAll(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+
+	if _, err := ScanSQLiteFiles(root, map[string]bool{"_acme": true}); err == nil {
+		t.Fatal("expected ScanSQLiteFiles to return error on unreadable directory")
+	}
+
+	// BuildEncryptedBackup must propagate ScanSQLiteFiles error instead of silently ignoring it
+	paths := DefaultPaths(filepath.Join(root, "vpshub"))
+	paths.WebRoot = root
+	_, _, _, err := BuildEncryptedBackup(context.Background(), BuildEncryptedBackupArgs{
+		Paths:        paths,
+		WorkDir:      t.TempDir(),
+		OutputPath:   filepath.Join(t.TempDir(), "out.tar.gz.vhsb"),
+		Password:     "Str0ng!Backup#2026",
+		Modules:      []string{ModSites},
+		PanelVersion: "test",
+		Arch:         "amd64",
+		PublicIPFn:   func(context.Context) string { return "127.0.0.1" },
+	})
+	if err == nil || !strings.Contains(err.Error(), "扫描网站 SQLite 数据库失败") {
+		t.Fatalf("expected BuildEncryptedBackup to propagate scan error, got: %v", err)
+	}
+}
