@@ -6,8 +6,8 @@
 
 <!-- TRACKERS:START -->
 ```text
-udp://open.stealth.si:80/announce
 udp://tracker.opentrackr.org:1337/announce
+udp://open.stealth.si:80/announce
 udp://tracker.torrent.eu.org:451/announce
 udp://open.demonii.com:1337/announce
 udp://open.tracker.cl:1337/announce
