@@ -270,24 +270,24 @@ func (c *GitHubClient) UploadBackup(ctx context.Context, cfg GitHubConfig, local
 	}
 	uploadURL := uploadBase + "?name=" + url.QueryEscape(assetName)
 
-	f, err := os.Open(localPath)
-	if err != nil {
+	assetFile, openErr := os.Open(localPath)
+	if openErr != nil {
 		c.deleteReleaseAndTag(ctx, cfg, rel.ID, tag)
-		return tag, 0, err
+		return tag, 0, openErr
 	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
+	defer assetFile.Close()
+	assetInfo, statErr := assetFile.Stat()
+	if statErr != nil {
 		c.deleteReleaseAndTag(ctx, cfg, rel.ID, tag)
-		return tag, 0, err
+		return tag, 0, statErr
 	}
 
-	upReq, err := c.newReq(ctx, http.MethodPost, uploadURL, cfg.Token, f)
+	upReq, err := c.newReq(ctx, http.MethodPost, uploadURL, cfg.Token, assetFile)
 	if err != nil {
 		c.deleteReleaseAndTag(ctx, cfg, rel.ID, tag)
 		return tag, 0, err
 	}
-	upReq.ContentLength = fi.Size()
+	upReq.ContentLength = assetInfo.Size()
 	upReq.Header.Set("Content-Type", "application/octet-stream")
 	upResp, err := c.client().Do(upReq)
 	if err != nil {
