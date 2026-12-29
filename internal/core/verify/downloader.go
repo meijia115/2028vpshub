@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 )
 
 const maxManifestSizeBytes = 8 * 1024 * 1024 // 8 MiB 安全上限
+const maxPackageSizeBytes = 512 * 1024 * 1024 // 512 MiB 单包流式下载上限
 
 // SourceError 当选定下载源拉取失败时返回，明确标出失败源与备选源名称。
 // 本下载器绝不静默切源，上层必须向用户展示此原因并等待确认后才可显式重试另一源。
@@ -52,9 +54,7 @@ type Downloader struct {
 // NewDownloader 创建带默认安全超时的下载器。
 func NewDownloader(pub ed25519.PublicKey) *Downloader {
 	return &Downloader{
-		HTTPClient: &http.Client{
-			Timeout: 60 * time.Second,
-		},
+		HTTPClient:        newHardenedHTTPClient(60 * time.Second),
 		PublicKey:         pub,
 		AlwaysdataBaseURL: config.DefaultAlwaysdataBaseURL,
 		GitHubBaseURL:     config.DefaultGitHubBaseURL,
@@ -63,11 +63,26 @@ func NewDownloader(pub ed25519.PublicKey) *Downloader {
 	}
 }
 
+func newHardenedHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("重定向次数过多（超过 10 次）")
+			}
+			if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("安全策略拦截：禁止从 HTTPS 降级重定向至 %s", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+}
+
 func (d *Downloader) client() *http.Client {
 	if d.HTTPClient != nil {
 		return d.HTTPClient
 	}
-	return &http.Client{Timeout: 60 * time.Second}
+	return newHardenedHTTPClient(60 * time.Second)
 }
 
 func (d *Downloader) resolveURL(source, alwaysdataPath, githubPath string) (string, string, error) {
@@ -310,8 +325,12 @@ func (d *Downloader) DownloadAndVerifyFile(
 		}
 	}()
 
+	maxRead := expectedSize
+	if maxRead <= 0 {
+		maxRead = maxPackageSizeBytes
+	}
 	h := sha256.New()
-	written, err := io.Copy(io.MultiWriter(tmp, h), resp.Body)
+	written, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, maxRead+1))
 	if err != nil {
 		_ = tmp.Close()
 		return "", &SourceError{
@@ -329,6 +348,9 @@ func (d *Downloader) DownloadAndVerifyFile(
 		return "", fmt.Errorf("关闭下载文件失败: %w", err)
 	}
 
+	if written > maxRead {
+		return "", fmt.Errorf("下载文件体积超过安全上限 %d 字节（来源 %s）", maxRead, src)
+	}
 	if expectedSize > 0 && written != expectedSize {
 		return "", fmt.Errorf("文件大小校验失败（来源 %s）：预期 %d 字节，实际 %d 字节", src, expectedSize, written)
 	}

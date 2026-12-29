@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -415,10 +417,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 若已开启“关闭原 IP+自签端口公网访问”且确实已通过新域名登录验证：
-	// 仅允许本机回环（供 Caddy 反代）或精确匹配已绑定域名的请求，其余一律 404 不泄露面板。
+	// 仅允许来自本机回环反代（Caddy）且 Host 精确匹配已绑定域名的请求，禁止公网直连伪造 Host 头绕过。
 	if settings.DisableIPAccess && settings.BoundDomain != "" && settings.DomainLoginVerified {
 		reqHost := extractRequestHost(r)
-		if !isLoopbackPeer(r.RemoteAddr) && !strings.EqualFold(reqHost, settings.BoundDomain) {
+		if !isLoopbackPeer(r.RemoteAddr) || !strings.EqualFold(reqHost, settings.BoundDomain) {
 			http.NotFound(w, r)
 			return
 		}
@@ -436,11 +438,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	setSecurityHeaders(w)
+	setSecurityHeaders(w, isHTTPSRequest(r))
+
+	defer func() {
+		if rec := recover(); rec != nil {
+			writeError(w, http.StatusInternalServerError, "面板内部处理异常")
+		}
+	}()
 
 	// 访问入口路径且缺少末尾斜杠时（如 /vpshub），302 补齐斜杠 /vpshub/，确保原生 ES 模块相对路径正常加载。
 	if reqPath == entry && r.Method == http.MethodGet {
-		http.Redirect(w, r, entry+"/", http.StatusFound)
+		target := entry + "/"
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusFound)
 		return
 	}
 
@@ -464,12 +476,37 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func setSecurityHeaders(w http.ResponseWriter) {
+func setSecurityHeaders(w http.ResponseWriter, isHTTPS bool) {
 	h := w.Header()
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' https://challenges.cloudflare.com https://www.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-src https://challenges.cloudflare.com https://www.google.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'")
+	if isHTTPS {
+		h.Set("Strict-Transport-Security", "max-age=31536000")
+	}
+}
+
+func verifySameOriginCSRF(r *http.Request) bool {
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Hostname(), extractRequestHost(r)) {
+			return false
+		}
+	} else if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, err := url.Parse(ref)
+		if err != nil || !strings.EqualFold(u.Hostname(), extractRequestHost(r)) {
+			return false
+		}
+	}
+	if strings.TrimSpace(r.Header.Get("X-VPSHub-Request")) == "1" {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-origin") {
+		return true
+	}
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -491,6 +528,9 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("请求体包含多余数据")
 	}
 	return nil
 }

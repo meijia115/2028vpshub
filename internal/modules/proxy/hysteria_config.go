@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -277,6 +278,24 @@ func ValidateHysteriaConfig(cfg HysteriaConfig, opts ValidateHysteriaOptions) (i
 	// TLS 校验
 	if cfg.TLS == nil || strings.TrimSpace(cfg.TLS.Cert) == "" || strings.TrimSpace(cfg.TLS.Key) == "" {
 		return 0, errors.New("必须配置 tls.cert 与 tls.key 证书路径（建议下拉复用 acme.sh 已签发证书）")
+	}
+	for _, p := range []struct {
+		name string
+		val  string
+	}{
+		{"tls.cert", cfg.TLS.Cert},
+		{"tls.key", cfg.TLS.Key},
+		{"tls.clientCA", cfg.TLS.ClientCA},
+	} {
+		if strings.TrimSpace(p.val) == "" {
+			continue
+		}
+		if strings.ContainsAny(p.val, "\r\n\t\x00") {
+			return 0, fmt.Errorf("%s 路径不能包含换行、制表或空字节", p.name)
+		}
+		if strings.Contains(filepath.ToSlash(p.val), "/.acme.sh/") {
+			return 0, fmt.Errorf("%s 严禁直接引用 acme.sh 内部目录（/.acme.sh/），请填写导出目录 /etc/ssl/vpshub/ 下的证书", p.name)
+		}
 	}
 	if cfg.TLS.SNIGuard != "" && cfg.TLS.SNIGuard != "strict" && cfg.TLS.SNIGuard != "dns-san" && cfg.TLS.SNIGuard != "disable" {
 		return 0, fmt.Errorf("tls.sniGuard 取值不合法：%q（支持 strict / dns-san / disable）", cfg.TLS.SNIGuard)
@@ -554,7 +573,10 @@ func ParseDefaultInterfaceFromProcRoute(content string) string {
 type HysteriaShareLinkInput struct {
 	Host         string
 	Port         int
-	Auth         string // password 或 user:pass
+	Auth         string // 兼容旧单密码参数
+	AuthUsername string
+	AuthPassword string
+	IsUserPass   bool
 	SNI          string
 	ObfsType     string
 	ObfsPassword string
@@ -588,7 +610,11 @@ func BuildHysteriaShareLink(in HysteriaShareLinkInput) string {
 		Path:     "/",
 		RawQuery: q.Encode(),
 	}
-	if strings.Contains(in.Auth, ":") {
+	if in.IsUserPass && in.AuthUsername != "" {
+		u.User = url.UserPassword(in.AuthUsername, in.AuthPassword)
+	} else if in.AuthPassword != "" {
+		u.User = url.User(in.AuthPassword)
+	} else if strings.Contains(in.Auth, ":") {
 		parts := strings.SplitN(in.Auth, ":", 2)
 		u.User = url.UserPassword(parts[0], parts[1])
 	} else if in.Auth != "" {

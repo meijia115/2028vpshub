@@ -75,6 +75,9 @@ func copyFileStream(srcPath, dstPath string, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
 		return err
 	}
+	if lfi, lerr := os.Lstat(dstPath); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("安全拦截：拒绝覆盖符号链接目标 %s", dstPath)
+	}
 	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
 	if err != nil {
 		return err
@@ -134,6 +137,9 @@ func copyDirContents(srcDir, dstDir string, forceDirPerm os.FileMode) error {
 			return err
 		}
 		defer in.Close()
+		if lfi, lerr := os.Lstat(target); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("安全拦截：拒绝覆盖符号链接目标 %s", target)
+		}
 		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fi.Mode().Perm())
 		if err != nil {
 			return err

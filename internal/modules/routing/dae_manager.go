@@ -2,6 +2,7 @@ package routing
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -372,16 +373,7 @@ func (m *DaeManager) SaveAndApply(ctx context.Context, req SaveDaeRequest) (DaeS
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	pre := m.precheck()
-	if pre.Status == appstore.PrecheckBlock {
-		return DaeSnapshot{}, &RoutingError{
-			HTTPStatus: 400,
-			Code:       "PRECHECK_BLOCKED",
-			Message:    pre.Summary,
-		}
-	}
-
-	// 关闭分流开关：保存关闭状态并停用服务（即便未填节点链接也允许安全关闭）。
+	// 关闭分流开关：保存关闭状态并停用服务（即便处于内核/BTF 阻塞或未填节点链接也允许安全关闭）。
 	if !req.Enabled {
 		meta := m.loadMeta(ctx)
 		meta.Enabled = false
@@ -409,6 +401,15 @@ func (m *DaeManager) SaveAndApply(ctx context.Context, req SaveDaeRequest) (DaeS
 		return m.Snapshot(ctx)
 	}
 
+	pre := m.precheck()
+	if pre.Status == appstore.PrecheckBlock {
+		return DaeSnapshot{}, &RoutingError{
+			HTTPStatus: 400,
+			Code:       "PRECHECK_BLOCKED",
+			Message:    pre.Summary,
+		}
+	}
+
 	if !m.isInstalled() {
 		return DaeSnapshot{}, &RoutingError{
 			HTTPStatus: 400,
@@ -422,7 +423,7 @@ func (m *DaeManager) SaveAndApply(ctx context.Context, req SaveDaeRequest) (DaeS
 		return DaeSnapshot{}, err
 	}
 
-	// 每次启用/保存均按当前 IPv4/IPv6 分组规则重编 cdn.dat，确保旧版本升级后立即具备 *_v6 标签。
+	// 每次启用/保存均按当前 IPv4/IPv6 分组规则重编 cdn.dat（备份并在失败时回滚）
 	official := m.loadOfficialGroups(ctx)
 	custom := m.loadCustomCIDRs(ctx)
 	allGroups := mergeCDNGroups(official, custom)
@@ -430,13 +431,41 @@ func (m *DaeManager) SaveAndApply(ctx context.Context, req SaveDaeRequest) (DaeS
 	if err != nil {
 		return DaeSnapshot{}, err
 	}
-	if err := writeFileAtomic(m.cdnDatPath(), datBytes, 0o644); err != nil {
+	datPath := m.cdnDatPath()
+	var (
+		datExisted bool
+		datBackup  string
+	)
+	if _, statErr := os.Stat(datPath); statErr == nil {
+		datExisted = true
+		datBackup, err = backupFileCopy(datPath)
+		if err != nil {
+			return DaeSnapshot{}, fmt.Errorf("备份原 cdn.dat 失败：%w", err)
+		}
+		defer func() {
+			if datBackup != "" {
+				_ = os.Remove(datBackup)
+			}
+		}()
+	}
+	restoreDat := func() {
+		if !datExisted {
+			_ = os.Remove(datPath)
+			return
+		}
+		if datBackup != "" {
+			_ = os.Rename(datBackup, datPath)
+			datBackup = ""
+		}
+	}
+	if err := writeFileAtomic(datPath, datBytes, 0o644); err != nil {
 		return DaeSnapshot{}, fmt.Errorf("写入 cdn.dat 失败：%w", err)
 	}
 
 	hy := m.hysteriaInfo(ctx)
 	cfgText, err := RenderDaeConfig(nodeLink, req.LogLevel, hy, m.directTCPPorts(ctx), activeTags, req.UpstreamSupportsIPv6)
 	if err != nil {
+		restoreDat()
 		return DaeSnapshot{}, err
 	}
 
@@ -471,6 +500,7 @@ func (m *DaeManager) SaveAndApply(ctx context.Context, req SaveDaeRequest) (DaeS
 			return nil
 		},
 		RollbackReload: func() error {
+			restoreDat()
 			if !active {
 				return nil
 			}
@@ -480,6 +510,7 @@ func (m *DaeManager) SaveAndApply(ctx context.Context, req SaveDaeRequest) (DaeS
 			return rerr
 		},
 	}); err != nil {
+		restoreDat()
 		return DaeSnapshot{}, err
 	}
 
@@ -532,6 +563,19 @@ func (m *DaeManager) UpdateCDNLists(ctx context.Context, sourceOverride, actor, 
 	shaRaw, err := m.Downloader.FetchListFile(ctx, src, CDNSHA256FileName)
 	if err != nil {
 		return DaeSnapshot{}, wrapSourceError(err)
+	}
+	if len(m.Downloader.PublicKey) == ed25519.PublicKeySize {
+		sigRaw, serr := m.Downloader.FetchListFile(ctx, src, CDNSHA256FileName+".sig")
+		if serr == nil {
+			if verr := verify.VerifyBytesBase64Sig(m.Downloader.PublicKey, shaRaw, sigRaw); verr != nil {
+				return DaeSnapshot{}, fmt.Errorf("清单校验文件 %s Ed25519 验签失败：%w", CDNSHA256FileName, verr)
+			}
+		} else {
+			var srcErr *verify.SourceError
+			if !errors.As(serr, &srcErr) || srcErr.StatusCode != 404 {
+				return DaeSnapshot{}, wrapSourceError(serr)
+			}
+		}
 	}
 	expectedSHA, err := ParseSHA256FromListsFile(string(shaRaw), CDNListFileName)
 	if err != nil {

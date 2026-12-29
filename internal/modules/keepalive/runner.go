@@ -15,6 +15,8 @@ const (
 	// DefaultDwellMinSec / DefaultDwellMaxSec 定义登录后随机停留的允许范围与默认值（秒）。
 	DefaultDwellMinSec = 60
 	DefaultDwellMaxSec = 600
+	maxCaptchasPerRun  = 3
+	maxCaptchaBudget   = 180 * time.Second
 )
 
 // BrowserDriver 抽象单次浏览器交互能力（生产使用 ChromiumSession，单测可注入替身）。
@@ -193,10 +195,17 @@ type RunOutcome struct {
 // ExecuteKeepaliveRun 执行完整保活流程：优先复用有效登录态 → 仅在过期时登录 → 结束时统一采集落地页 URL、标题与最近 1 张凭证截图。
 func ExecuteKeepaliveRun(ctx context.Context, in RunInput) RunOutcome {
 	var logs []string
+	var extraSecrets []string
+	if tc, ok := in.Solver.(*TwoCaptchaClient); ok && strings.TrimSpace(tc.APIKey) != "" {
+		extraSecrets = append(extraSecrets, tc.APIKey)
+	}
 	logf := func(format string, args ...any) {
 		line := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
-		logs = append(logs, redactSecrets(line, in.Credentials))
+		logs = append(logs, redactSecrets(line, in.Credentials, extraSecrets...))
 	}
+
+	var captchaCount int
+	captchaDeadline := time.Now().Add(maxCaptchaBudget)
 
 	out := RunOutcome{}
 	captureEvidence := func(label string) {
@@ -249,13 +258,16 @@ func ExecuteKeepaliveRun(ctx context.Context, in RunInput) RunOutcome {
 
 	// 1. 优先复用有效登录态（免输密码、省 2Captcha 额度）
 	if checkURL != "" && strings.TrimSpace(in.Template.LoggedInAssert.Action) != "" && len(in.StepsOverride) == 0 {
+		if verr := ValidateConcreteHTTPURL(checkURL); verr != nil {
+			return fail(verr, fmt.Sprintf("登录态检测页 URL 被安全策略拦截：%v", verr))
+		}
 		logf("优先检测登录态：%s", checkURL)
 		if err := in.Driver.Navigate(ctx, checkURL, 15*time.Second); err == nil {
 			if aerr := evalAssert(ctx, in.Driver, in.Template.LoggedInAssert); aerr == nil {
 				out.ReusedSession = true
 				logf("检测到隔离区 Cookie 仍有效，直接复用登录态（跳过输密码与验证码）")
 				for i, st := range in.Template.BrowseSteps {
-					if err := execStep(ctx, in, st, logf); err != nil {
+					if err := execStep(ctx, in, st, logf, &captchaCount, captchaDeadline); err != nil {
 						if st.Optional {
 							logf("轻度浏览可选步骤 %d 跳过：%v", i+1, err)
 							continue
@@ -283,7 +295,7 @@ func ExecuteKeepaliveRun(ctx context.Context, in RunInput) RunOutcome {
 		return fail(errors.New("没有可执行的保活步骤"), "未配置保活步骤")
 	}
 	for i, st := range loginSteps {
-		if err := execStep(ctx, in, st, logf); err != nil {
+		if err := execStep(ctx, in, st, logf, &captchaCount, captchaDeadline); err != nil {
 			if st.Optional {
 				logf("可选步骤 %d (%s) 跳过：%v", i+1, st.Action, err)
 				continue
@@ -303,14 +315,14 @@ func ExecuteKeepaliveRun(ctx context.Context, in RunInput) RunOutcome {
 	return out
 }
 
-func execStep(ctx context.Context, in RunInput, s Step, logf func(string, ...any)) error {
+func execStep(ctx context.Context, in RunInput, s Step, logf func(string, ...any), captchaCount *int, captchaDeadline time.Time) error {
 	act := strings.ToLower(strings.TrimSpace(s.Action))
 	note := strings.TrimSpace(s.Note)
 	switch act {
 	case "goto":
 		target := renderVars(s.URL, in.Credentials)
-		if strings.TrimSpace(target) == "" {
-			return errors.New("目标 URL 为空")
+		if err := ValidateConcreteHTTPURL(target); err != nil {
+			return fmt.Errorf("目标 URL 安全校验失败：%w", err)
 		}
 		logf("步骤 goto: %s %s", target, note)
 		return in.Driver.Navigate(ctx, target, 18*time.Second)
@@ -417,14 +429,23 @@ func execStep(ctx context.Context, in RunInput, s Step, logf func(string, ...any
 		}
 
 	case "solve_captcha":
-		return execSolveCaptcha(ctx, in, s, logf)
+		if captchaCount != nil {
+			*captchaCount++
+			if *captchaCount > maxCaptchasPerRun {
+				return fmt.Errorf("单次保活验证码调用次数超过安全上限（%d 次），已中止以防余额异常消耗", maxCaptchasPerRun)
+			}
+		}
+		if !captchaDeadline.IsZero() && time.Now().After(captchaDeadline) {
+			return errors.New("单次保活验证码累计耗时超过安全上限（180s），已中止")
+		}
+		return execSolveCaptcha(ctx, in, s, logf, captchaDeadline)
 
 	default:
 		return fmt.Errorf("不支持的步骤动作：%s", s.Action)
 	}
 }
 
-func execSolveCaptcha(ctx context.Context, in RunInput, s Step, logf func(string, ...any)) error {
+func execSolveCaptcha(ctx context.Context, in RunInput, s Step, logf func(string, ...any), captchaDeadline time.Time) error {
 	ct := strings.ToLower(strings.TrimSpace(s.CaptchaType))
 	if in.Solver == nil {
 		if s.Optional {
@@ -440,6 +461,14 @@ func execSolveCaptcha(ctx context.Context, in RunInput, s Step, logf func(string
 	}
 	if timeout <= 0 {
 		timeout = defaultCaptchaTimeout
+	}
+	if !captchaDeadline.IsZero() {
+		if rem := time.Until(captchaDeadline); rem < timeout {
+			if rem <= 0 {
+				return errors.New("验证码累计时间预算已耗尽")
+			}
+			timeout = rem
+		}
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -517,7 +546,7 @@ func execSolveCaptcha(ctx context.Context, in RunInput, s Step, logf func(string
 			const tok=%s;
 			document.querySelectorAll('textarea[name="g-recaptcha-response"], #g-recaptcha-response').forEach(el=>{
 				el.value=tok;
-				el.innerHTML=tok;
+				el.textContent=tok;
 				el.dispatchEvent(new Event('input',{bubbles:true}));
 				el.dispatchEvent(new Event('change',{bubbles:true}));
 			});
@@ -626,27 +655,33 @@ func evalAssert(ctx context.Context, drv BrowserDriver, s Step) error {
 }
 
 func renderVars(raw string, creds map[string]string) string {
-	out := raw
+	if len(creds) == 0 || !strings.Contains(raw, "{{") {
+		return raw
+	}
+	pairs := make([]string, 0, len(creds)*2+4)
 	for k, v := range creds {
-		out = strings.ReplaceAll(out, "{{"+k+"}}", v)
+		pairs = append(pairs, "{{"+k+"}}", v)
 	}
-	if creds != nil {
-		if u, ok := creds["username"]; ok && creds["email"] == "" {
-			out = strings.ReplaceAll(out, "{{email}}", u)
-		}
-		if e, ok := creds["email"]; ok && creds["username"] == "" {
-			out = strings.ReplaceAll(out, "{{username}}", e)
-		}
+	if u, ok := creds["username"]; ok && creds["email"] == "" {
+		pairs = append(pairs, "{{email}}", u)
 	}
-	return out
+	if e, ok := creds["email"]; ok && creds["username"] == "" {
+		pairs = append(pairs, "{{username}}", e)
+	}
+	return strings.NewReplacer(pairs...).Replace(raw)
 }
 
-func redactSecrets(text string, creds map[string]string) string {
+func redactSecrets(text string, creds map[string]string, extra ...string) string {
 	out := text
 	for k, v := range creds {
 		lk := strings.ToLower(k)
 		if (strings.Contains(lk, "pass") || strings.Contains(lk, "secret") || strings.Contains(lk, "token") || strings.Contains(lk, "key")) && len(v) >= 2 {
 			out = strings.ReplaceAll(out, v, "******")
+		}
+	}
+	for _, s := range extra {
+		if len(strings.TrimSpace(s)) >= 4 {
+			out = strings.ReplaceAll(out, s, "******")
 		}
 	}
 	return out

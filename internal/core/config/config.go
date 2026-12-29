@@ -131,7 +131,7 @@ func NormalizeEntryPath(raw string) (string, error) {
 	}
 	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
 	for _, seg := range parts {
-		if !entryPathSegmentRe.MatchString(seg) {
+		if seg == "." || !entryPathSegmentRe.MatchString(seg) {
 			return "", fmt.Errorf("入口路径片段 %q 只能包含字母、数字、点、下划线和短横线", seg)
 		}
 	}
@@ -158,13 +158,13 @@ func ValidateUsername(u string) (string, error) {
 	return name, nil
 }
 
-// ValidatePassword 校验管理员密码基本强度。
+// ValidatePassword 校验管理员密码基本强度（适配 bcrypt 72 字节上限）。
 func ValidatePassword(pw string) error {
 	if len(pw) < 8 {
 		return errors.New("密码长度至少 8 位")
 	}
-	if len(pw) > 128 {
-		return errors.New("密码长度不能超过 128 位")
+	if len([]byte(pw)) > 72 {
+		return errors.New("密码长度不能超过 72 字节（bcrypt 上限）")
 	}
 	return nil
 }

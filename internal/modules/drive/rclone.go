@@ -85,12 +85,13 @@ type RcloneView struct {
 	MemoryTip                    string   `json:"memory_tip"`
 }
 
-// WebDAVView 返回给前端的透明化 WebDAV 桥接状态（含可查看核对的内部凭据）。
+// WebDAVView 返回给前端的透明化 WebDAV 桥接状态（密码脱敏展示）。
 type WebDAVView struct {
 	Addr          string `json:"addr"`
 	URL           string `json:"url"`
 	Username      string `json:"username"`
 	Password      string `json:"password"`
+	HasPassword   bool   `json:"has_password"`
 	EnvPath       string `json:"env_path"`
 	EnvExists     bool   `json:"env_exists"`
 	EnvPerm       string `json:"env_perm,omitempty"`
@@ -308,7 +309,8 @@ func (m *Manager) buildWebDAVView(ctx context.Context, cfg WebDAVConfig) WebDAVV
 		Addr:          cfg.Addr,
 		URL:           "http://" + cfg.Addr,
 		Username:      cfg.Username,
-		Password:      cfg.Password,
+		Password:      maskSecret(cfg.Password),
+		HasPassword:   cfg.Password != "",
 		EnvPath:       m.webdavEnvPath(),
 		EnvExists:     fileExists(m.webdavEnvPath()),
 		EnvPerm:       filePerm(m.webdavEnvPath()),
@@ -400,6 +402,9 @@ func ValidateRcloneConf(content string) error {
 
 // SaveRclone 原子写入 /etc/rclone/rclone.conf（0600），api_key 留空则保留原值。
 func (m *Manager) SaveRclone(ctx context.Context, req SaveRcloneRequest) (RcloneView, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	facts := m.hostFacts()
 	cfg := m.loadRcloneConfig(ctx, facts)
 
@@ -617,6 +622,9 @@ func RenderWebDAVUnit(rcloneBin, rcloneConf, envPath, htpasswdPath, addr string,
 
 // SaveWebDAV 保存透明 WebDAV 桥接配置，写入 webdav.env（0600）、webdav.htpasswd（0600）与 rclone-webdav.service 并按需启停。
 func (m *Manager) SaveWebDAV(ctx context.Context, req SaveWebDAVRequest) (WebDAVView, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	cfg := m.loadWebDAVConfig(ctx)
 	addr, err := ValidateLoopbackAddr(req.Addr)
 	if err != nil {
@@ -626,8 +634,8 @@ func (m *Manager) SaveWebDAV(ctx context.Context, req SaveWebDAVRequest) (WebDAV
 	if strings.TrimSpace(req.Username) != "" {
 		cfg.Username = strings.TrimSpace(req.Username)
 	}
-	if strings.TrimSpace(req.Password) != "" {
-		cfg.Password = strings.TrimSpace(req.Password)
+	if pw := strings.TrimSpace(req.Password); pw != "" && pw != maskSecret(cfg.Password) {
+		cfg.Password = pw
 	}
 
 	homeDir := m.rcloneHomeDir()
@@ -648,6 +656,16 @@ func (m *Manager) SaveWebDAV(ctx context.Context, req SaveWebDAVRequest) (WebDAV
 		return WebDAVView{}, err
 	}
 
+	envSnap := takeFileSnapshot(m.webdavEnvPath())
+	htSnap := takeFileSnapshot(m.webdavHtpasswdPath())
+	unitSnap := takeFileSnapshot(m.webdavUnitPath())
+	rollbackAll := func() {
+		restoreFileSnapshot(m.webdavEnvPath(), envSnap)
+		restoreFileSnapshot(m.webdavHtpasswdPath(), htSnap)
+		restoreFileSnapshot(m.webdavUnitPath(), unitSnap)
+		_ = m.daemonReload(ctx)
+	}
+
 	if err := atomic.AtomicWriteAndReload(atomic.WriteOptions{
 		Path:    m.webdavEnvPath(),
 		Content: []byte(envText),
@@ -660,6 +678,7 @@ func (m *Manager) SaveWebDAV(ctx context.Context, req SaveWebDAVRequest) (WebDAV
 		Content: []byte(htpasswdText),
 		Perm:    0o600,
 	}); err != nil {
+		rollbackAll()
 		return WebDAVView{}, fmt.Errorf("写入 WebDAV htpasswd 凭据文件失败: %w", err)
 	}
 	if err := atomic.AtomicWriteAndReload(atomic.WriteOptions{
@@ -667,6 +686,7 @@ func (m *Manager) SaveWebDAV(ctx context.Context, req SaveWebDAVRequest) (WebDAV
 		Content: []byte(unitText),
 		Perm:    0o644,
 	}); err != nil {
+		rollbackAll()
 		return WebDAVView{}, fmt.Errorf("写入 %s 失败: %w", m.webdavUnitPath(), err)
 	}
 	_ = m.daemonReload(ctx)
@@ -676,22 +696,23 @@ func (m *Manager) SaveWebDAV(ctx context.Context, req SaveWebDAVRequest) (WebDAV
 		startSvc = *req.Start
 	}
 	cfg.Enabled = startSvc
-	if m.Store != nil {
-		if b, err := json.Marshal(cfg); err == nil {
-			_ = m.Store.SetSetting(ctx, SettingWebDAVConfig, string(b))
-		}
-	}
-
 	if startSvc && fileExists(m.rcloneBin()) {
 		if !fileExists(m.rcloneConfigPath()) {
 			return WebDAVView{}, errors.New("已保存 WebDAV 桥接配置，但尚未配置 /etc/rclone/rclone.conf，请先保存 Rclone 参数后再启动")
 		}
 		m.enableUnit(ctx, m.webdavUnit())
 		if err := m.controlUnit(ctx, m.webdavUnit(), "restart"); err != nil {
-			return WebDAVView{}, fmt.Errorf("配置已写入，但启动 %s 失败：%w", m.webdavUnit(), err)
+			rollbackAll()
+			return WebDAVView{}, fmt.Errorf("配置已回滚，启动 %s 失败：%w", m.webdavUnit(), err)
 		}
 	} else if !startSvc && fileExists(m.rcloneBin()) {
 		_ = m.controlUnit(ctx, m.webdavUnit(), "stop")
+	}
+
+	if m.Store != nil {
+		if b, err := json.Marshal(cfg); err == nil {
+			_ = m.Store.SetSetting(ctx, SettingWebDAVConfig, string(b))
+		}
 	}
 
 	if m.Audit != nil {

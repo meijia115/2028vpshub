@@ -909,6 +909,12 @@ prompt_security_config() {
       warn "密码长度至少需要 8 位，请重新输入或直接回车自动生成。"
       continue
     fi
+    local pw_bytes
+    pw_bytes="$(printf '%s' "${input_pass}" | wc -c)"
+    if [ "${pw_bytes}" -gt 72 ]; then
+      warn "密码 UTF-8 字节长度不能超过 72 字节（bcrypt 算法上限），请缩短后再试。"
+      continue
+    fi
     ADMIN_PASS="${input_pass}"
     break
   done
@@ -972,6 +978,11 @@ setup_nftables() {
   local panel_port="$1"
   local ssh_ports
   ssh_ports="$(detect_ssh_ports)"
+
+  if [ "${INSTALL_MODE}" = "upgrade" ] && [ -f "${NFT_CONF}" ]; then
+    info "升级模式：保留现有防火墙规则文件 ${NFT_CONF}。"
+    return 0
+  fi
 
   info "正在初始化 nftables 独立防火墙表（table inet vpshub），锁定 SSH(${ssh_ports}) 与面板(${panel_port})..."
   mkdir -p /etc/nftables.d
@@ -1098,7 +1109,7 @@ CADDYFILE
 }
 
 write_systemd_units() {
-  # VPS Hub 面板服务：OOMScoreAdjust=-400，绝不在单元文件中写入明文密码
+  # VPS Hub 面板服务：OOMScoreAdjust=-350，绝不在单元文件中写入明文密码
   cat > "${PANEL_UNIT}" <<EOF
 [Unit]
 Description=VPS Hub Control Panel
@@ -1111,7 +1122,7 @@ Environment="HOME=/root"
 ExecStart=${PANEL_BIN} serve --data-dir ${PANEL_DATA_DIR}
 Restart=always
 RestartSec=5s
-OOMScoreAdjust=-400
+OOMScoreAdjust=-350
 LimitNOFILE=65536
 
 [Install]
@@ -1147,7 +1158,7 @@ Wants=network-online.target
 [Service]
 Type=notify
 RuntimeDirectory=caddy
-ExecStart=${CADDY_BIN} run --environ --config ${CADDY_CONF}
+ExecStart=${CADDY_BIN} run --config ${CADDY_CONF}
 ExecReload=${CADDY_BIN} reload --config ${CADDY_CONF} --force
 TimeoutStopSec=5s
 Restart=on-failure
@@ -1379,6 +1390,13 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --source)
       OVERRIDE_SOURCE="${2:-}"
+      case "${OVERRIDE_SOURCE}" in
+        alwaysdata|github) ;;
+        *)
+          echo "[ERROR] 无效的下载源：${OVERRIDE_SOURCE}（仅支持 alwaysdata 或 github）" >&2
+          exit 1
+          ;;
+      esac
       shift 2
       ;;
     --data-dir)
@@ -1577,8 +1595,9 @@ fetch_manifest_with_confirm() {
   return 0
 }
 
-if ! fetch_manifest_with_confirm "${ACTIVE_SRC}"; then
-  rc=$?
+rc=0
+fetch_manifest_with_confirm "${ACTIVE_SRC}" || rc=$?
+if [ "${rc}" -ne 0 ]; then
   case "${rc}" in
     1) reason="下载 panel-manifest.json 失败" ;;
     2) reason="下载 panel-manifest.sig 失败" ;;
@@ -1636,12 +1655,30 @@ if [ "${LATEST_VER}" = "${CURRENT_VER}" ] && [ "${FORCE_REINSTALL}" -ne 1 ]; the
   exit 0
 fi
 
+if [ "${FORCE_REINSTALL}" -ne 1 ] && [ -n "${CURRENT_VER}" ] && [ "${CURRENT_VER}" != "unknown" ]; then
+  if ! python3 - "${CURRENT_VER}" "${LATEST_VER}" <<'PY'
+import re, sys
+def parse_ver(s):
+    s = s.strip().lower().lstrip('v')
+    core = s.split('-', 1)[0]
+    parts = [int(x) if x.isdigit() else 0 for x in re.split(r'[._]', core) if x != '']
+    return parts
+cur, lat = parse_ver(sys.argv[1]), parse_ver(sys.argv[2])
+if cur and lat and lat < cur:
+    raise SystemExit(1)
+PY
+  then
+    echo "[ERROR] 远端清单版本 (${LATEST_VER}) 低于当前版本 (${CURRENT_VER})，已拦截降级；如需强制安装请加 --force。" >&2
+    exit 1
+  fi
+fi
+
 fetch_binary() {
   local src="$1"
   local url
   url="$(download_asset_url "${src}" "${BIN_AD_PATH}" "${BIN_GH_PATH}")"
   echo "正在下载：${url}"
-  curl -fsSL --connect-timeout 15 --max-time 300 -o "${WORKDIR}/${BIN_NAME}" "${url}"
+  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -o "${WORKDIR}/${BIN_NAME}" "${url}"
 }
 
 if ! fetch_binary "${ACTIVE_SRC}"; then
@@ -1667,8 +1704,15 @@ mv -f "${BIN}.new" "${BIN}"
 
 echo "正在重启 vpshub 服务以应用新版本..."
 systemctl restart vpshub
-sleep 1
-if systemctl is-active --quiet vpshub; then
+UP_OK=0
+for _ in $(seq 1 10); do
+  if systemctl is-active --quiet vpshub; then
+    UP_OK=1
+    break
+  fi
+  sleep 0.5
+done
+if [ "${UP_OK}" -eq 1 ]; then
   echo "[OK] 面板已成功升级至 ${LATEST_VER}，所有数据与配置均已保留。"
   exit 0
 else
@@ -1760,6 +1804,19 @@ case "${choice:-3}" in
       nft delete table inet vpshub >/dev/null 2>&1 || true
     fi
     rm -f /etc/nftables.d/vpshub.nft
+    if [ -f /etc/nftables.conf ]; then
+      python3 - <<'PY'
+from pathlib import Path
+p = Path("/etc/nftables.conf")
+lines = p.read_text(encoding="utf-8", errors="ignore").splitlines(keepends=True)
+filtered = [ln for ln in lines if "/etc/nftables.d/vpshub.nft" not in ln]
+if len(filtered) != len(lines):
+    p.write_text("".join(filtered), encoding="utf-8")
+PY
+      if command -v nft >/dev/null 2>&1; then
+        nft -c -f /etc/nftables.conf >/dev/null 2>&1 || true
+      fi
+    fi
 
     rm -f /usr/local/bin/vpshub /usr/local/bin/xray /usr/local/bin/caddy
     rm -rf /var/lib/vpshub /usr/local/etc/xray /etc/caddy /usr/local/share/xray
@@ -1892,8 +1949,9 @@ main() {
   trap cleanup_all EXIT
 
   # 1. 拉取并 Ed25519 验签 panel-manifest.json
-  if ! fetch_and_verify_manifest "panel" "${ACTIVE_SRC}" "${WORKDIR}"; then
-    local rc=$?
+  local rc=0
+  fetch_and_verify_manifest "panel" "${ACTIVE_SRC}" "${WORKDIR}" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
     if [ "${rc}" -eq 3 ]; then
       die "已拦截不安全的 panel-manifest.json（签名校验失败）。"
     fi
@@ -1907,8 +1965,9 @@ main() {
   ok "panel-manifest.json Ed25519 验签通过。"
 
   # 2. 拉取并 Ed25519 验签 deps-manifest.json
-  if ! fetch_and_verify_manifest "deps" "${ACTIVE_SRC}" "${WORKDIR}"; then
-    local rc=$?
+  rc=0
+  fetch_and_verify_manifest "deps" "${ACTIVE_SRC}" "${WORKDIR}" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
     if [ "${rc}" -eq 3 ]; then
       die "已拦截不安全的 deps-manifest.json（签名校验失败）。"
     fi

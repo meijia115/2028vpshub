@@ -170,12 +170,17 @@ func ParseCPUStat(raw string) (CPUStat, error) {
 	return CPUStat{}, fmt.Errorf("/proc/stat 未找到汇总 cpu 行")
 }
 
-// CalcCPUPercent 根据前后两次采样计算 CPU 使用率（0–100）。
+// CalcCPUPercent 根据前后两次采样计算 CPU 使用率（0–100），防 uint64 下溢回绕。
 func CalcCPUPercent(prev, cur CPUStat) float64 {
-	totalDelta := float64(cur.total() - prev.total())
-	idleDelta := float64(cur.idleTotal() - prev.idleTotal())
-	if totalDelta <= 0 {
+	prevTotal, curTotal := prev.total(), cur.total()
+	if curTotal <= prevTotal {
 		return 0
+	}
+	totalDelta := float64(curTotal - prevTotal)
+	prevIdle, curIdle := prev.idleTotal(), cur.idleTotal()
+	var idleDelta float64
+	if curIdle > prevIdle {
+		idleDelta = float64(curIdle - prevIdle)
 	}
 	pct := (totalDelta - idleDelta) / totalDelta * 100
 	if pct < 0 {

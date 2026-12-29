@@ -1,5 +1,5 @@
 import { apiGet, apiPost } from "../api.js";
-import { copyText, esc, toast } from "../ui.js";
+import { copyText, esc, svgIcon, toast } from "../ui.js";
 
 function splitLines(text) {
   return String(text || "")
@@ -50,13 +50,15 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
   let disposed = false;
   let snap = null;
 
+  let generatingPW = false;
+
   container.innerHTML = `<div class="card"><span class="td-muted">正在加载 Hysteria 2 状态与可用证书...</span></div>`;
 
   function registerActions() {
     if (typeof onRegisterActions !== "function") return;
-    const acts = [{ label: "↻ 刷新状态", onClick: () => load(true) }];
+    const acts = [{ label: "刷新状态", icon: "refresh", onClick: () => load(true) }];
     if (snap && snap.installed) {
-      acts.push({ label: "🎲 随机生成密码", onClick: () => generatePassword() });
+      acts.push({ label: "随机生成密码", icon: "dice", onClick: () => generatePassword() });
     }
     onRegisterActions(acts);
   }
@@ -64,6 +66,10 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
   registerActions();
 
   async function generatePassword() {
+    if (generatingPW) return;
+    generatingPW = true;
+    const genBtns = [container.querySelector("#hy-gen-pw-inline"), container.querySelector("#hy-adv-gen-pw")].filter(Boolean);
+    genBtns.forEach((b) => { b.disabled = true; });
     try {
       const res = await apiPost("/api/proxy/hysteria/generate", {});
       const d = res.data || {};
@@ -78,6 +84,9 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
       toast("已生成新的强随机密码与混淆密码（点击保存后生效）", "ok", 2800);
     } catch (err) {
       toast(`生成密码失败：${err.message}`, "danger");
+    } finally {
+      generatingPW = false;
+      genBtns.forEach((b) => { b.disabled = false; });
     }
   }
 
@@ -173,7 +182,7 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
             <div class="px-link-card">
               <div class="px-link-meta">
                 <div><strong>${esc(item.label)}</strong></div>
-                <button type="button" class="btn btn-sm btn-primary" data-hy-copy="${idx}">复制链接</button>
+                <button type="button" class="btn btn-sm btn-primary" data-hy-copy="${idx}">${svgIcon("copy")} 复制链接</button>
               </div>
               <div class="px-link-row">
                 <div class="mono px-link-text">${esc(item.link)}</div>
@@ -184,7 +193,7 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
             </div>
           `).join("")}
         </div>`
-      : `<div class="empty-box">保存配置后，此处将自动生成客户端分享链接与纯 Go 离线二维码。</div>`;
+      : `<div class="empty-box">保存配置后，此处将自动生成客户端分享链接与离线二维码。</div>`;
 
     container.innerHTML = `
       ${banners.join("")}
@@ -193,10 +202,10 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
         <div class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">小白精简配置（默认 4 项）</h2>
-              <p class="card-sub">默认开启 <span class="mono">ignoreClientBandwidth: true</span> + <span class="mono">congestion: bbr (standard)</span> 与 HTTP/3 严格证书校验。</p>
+              <h2 class="card-title">Hysteria 2 快速配置</h2>
+              <p class="card-sub">UDP 端口传输配置，默认启用 BBR 拥塞控制与严格 SNI 证书校验。</p>
             </div>
-            <button type="button" class="btn btn-sm" id="hy-gen-pw-inline">🎲 生成密码</button>
+            <button type="button" class="btn btn-sm" id="hy-gen-pw-inline">${svgIcon("dice")} 生成密码</button>
           </div>
 
           <form id="hy-simple-form">
@@ -216,12 +225,15 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
                       ${esc(c.domain)}${c.exists ? "" : "（文件缺失）"}
                     </option>`).join("")}
                 </select>
-                <span class="field-hint">来自 acme.sh 独立证书目录。</span>
+                <span class="field-hint">来自独立证书目录，不可直接引用 acme.sh 内部路径。</span>
               </div>
 
               <div class="field">
                 <label for="hy-auth-pw">连接密码（auth.password）</label>
-                <input id="hy-auth-pw" class="input mono" value="${esc(activeAuth.type === "password" ? (activeAuth.password || "") : "")}" placeholder="留空保存时自动生成强密码" />
+                <div class="pwd-wrap">
+                  <input id="hy-auth-pw" class="input mono" type="password" autocomplete="off" value="${esc(activeAuth.type === "password" ? (activeAuth.password || "") : "")}" placeholder="留空保存时自动生成强密码" />
+                  <button type="button" class="pwd-toggle" data-pwd-toggle="hy-auth-pw" aria-label="显示或隐藏密码" title="显示或隐藏">${svgIcon("eye")}</button>
+                </div>
               </div>
 
               <div class="field">
@@ -231,8 +243,7 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
             </div>
 
             <div class="btn-row" style="margin-top:6px">
-              <button type="submit" class="btn btn-primary" id="hy-simple-save">一键保存并应用（小白强抗审查模式）</button>
-              <button type="button" class="btn btn-sm btn-jump-adv" id="hy-jump-adv">展开专业配置 ↓</button>
+              <button type="submit" class="btn btn-primary" id="hy-simple-save">保存并应用配置</button>
             </div>
           </form>
         </div>
@@ -240,12 +251,12 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
         <div class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">运行状态与分享链接</h2>
-              <p class="card-sub">离线二维码不请求任何第三方接口。</p>
+              <h2 class="card-title">服务运行状态</h2>
+              <p class="card-sub">UDP 443 · QUIC / HTTP3</p>
             </div>
             ${statusBadge}
           </div>
-          <div class="status-list" style="margin-bottom:12px">
+          <div class="status-list">
             <div class="status-kv">
               <span class="k">程序版本</span>
               <span class="v">${esc(snap.hysteria_version || "已安装")}</span>
@@ -260,11 +271,20 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
             </div>
             <div class="status-kv">
               <span class="k">配置文件</span>
-              <span class="v" style="font-size:11.5px">${esc(snap.config_path)}</span>
+              <span class="v mono" style="font-size:11.5px">${esc(snap.config_path)}</span>
             </div>
           </div>
-          ${shareHTML}
         </div>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">客户端分享与连接信息</h2>
+            <p class="card-sub">离线生成本地二维码，不请求任何第三方接口。</p>
+          </div>
+        </div>
+        ${shareHTML}
       </div>
 
       <div class="adv-panel" id="hy-extra-details" data-adv-panel>
@@ -293,7 +313,8 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
               <span>开启 Salamander 混淆（默认关闭）</span>
             </label>
             <div class="field-hint">默认关闭以保持完整 HTTP/3 伪装抗主动探测；仅当本地网络专门拦截 QUIC/HTTP3 时再开启混淆（开启后 HTTP/3 伪装会失效）。</div>
-            <input id="hy-obfs-pw" class="input mono" style="margin-top:6px" value="${esc(activeObfsPW)}" placeholder="混淆密码（开启混淆时填写或留空自动生成）" />
+            <input id="hy-obfs-pw" class="input mono" type="password" autocomplete="off" style="margin-top:6px" value="${esc(activeObfsPW)}" placeholder="混淆密码（开启混淆时填写或留空自动生成）" />
+            <div class="field-hint" style="margin-top:4px"><button type="button" class="btn btn-sm" data-pwd-toggle="hy-obfs-pw">显示/隐藏混淆密码</button></div>
           </div>
 
           <div style="padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset);margin-top:10px">
@@ -325,7 +346,7 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
       <div class="adv-panel" id="hy-adv-details" data-adv-panel>
         <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false" aria-controls="hy-adv-details-body">
           <span class="adv-panel-arrow" aria-hidden="true">▸</span>
-          <span class="adv-panel-label">专业化配置模式（TLS / 多用户 / 伪装 / Brutal 带宽 / QUIC / Gecko / ECH / mimic / ACL / 流量统计 / 嗅探）</span>
+          <span class="adv-panel-label">专业参数配置</span>
           <span class="badge">进阶</span>
         </button>
         <div class="adv-panel-body" id="hy-adv-details-body">
@@ -397,9 +418,12 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
             <div class="field" data-hy-auth-pane="password">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
                 <label for="hy-adv-auth-pw" style="margin:0">单密码（auth.password）</label>
-                <button type="button" class="btn btn-sm" id="hy-adv-gen-pw">🎲 随机生成</button>
+                <button type="button" class="btn btn-sm" id="hy-adv-gen-pw">${svgIcon("dice")} 随机生成</button>
               </div>
-              <input id="hy-adv-auth-pw" class="input mono" value="${esc(activeAuth.type === "password" ? (activeAuth.password || "") : "")}" placeholder="留空或点击随机生成" />
+              <div class="pwd-wrap">
+                <input id="hy-adv-auth-pw" class="input mono" type="password" autocomplete="off" value="${esc(activeAuth.type === "password" ? (activeAuth.password || "") : "")}" placeholder="留空或点击随机生成" />
+                <button type="button" class="pwd-toggle" data-pwd-toggle="hy-adv-auth-pw" aria-label="显示或隐藏密码" title="显示或隐藏">${svgIcon("eye")}</button>
+              </div>
             </div>
             <div class="field" data-hy-auth-pane="http">
               <label for="hy-adv-auth-url">HTTP 鉴权地址（auth.http.url）</label>
@@ -424,7 +448,10 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
             </div>
             <div class="field" id="hy-adv-obfs-pw-wrap">
               <label for="hy-adv-obfs-pw">混淆密码（salamander / gecko）</label>
-              <input id="hy-adv-obfs-pw" class="input mono" value="${esc(activeObfsPW)}" placeholder="留空不改变或先点随机生成" />
+              <div class="pwd-wrap">
+                <input id="hy-adv-obfs-pw" class="input mono" type="password" autocomplete="off" value="${esc(activeObfsPW)}" placeholder="留空不改变或先点随机生成" />
+                <button type="button" class="pwd-toggle" data-pwd-toggle="hy-adv-obfs-pw" aria-label="显示或隐藏混淆密码" title="显示或隐藏">${svgIcon("eye")}</button>
+              </div>
             </div>
             <div class="field field-full" id="hy-adv-gecko-wrap">
               <label>Gecko 分片范围（obfs.gecko.min / max，选填）</label>
@@ -575,7 +602,10 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
               <label>TrafficStats 统计监听 / 密钥（选填）</label>
               <div style="display:flex;gap:8px">
                 <input id="hy-adv-ts-listen" class="input mono" value="${esc(activeTraffic.listen || "")}" placeholder="127.0.0.1:9999" />
-                <input id="hy-adv-ts-secret" class="input mono" value="${esc(activeTraffic.secret || "")}" placeholder="secret" />
+                <div class="pwd-wrap" style="flex:1">
+                  <input id="hy-adv-ts-secret" class="input mono" type="password" autocomplete="off" value="${esc(activeTraffic.secret || "")}" placeholder="secret" />
+                  <button type="button" class="pwd-toggle" data-pwd-toggle="hy-adv-ts-secret" aria-label="显示或隐藏密钥" title="显示或隐藏">${svgIcon("eye")}</button>
+                </div>
               </div>
             </div>
             <div class="field">
@@ -748,6 +778,14 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
       });
     });
 
+    container.querySelectorAll("[data-pwd-toggle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const inp = container.querySelector(`#${btn.dataset.pwdToggle}`);
+        if (!inp) return;
+        inp.type = inp.type === "password" ? "text" : "password";
+      });
+    });
+
     // mimic 与端口跳跃前端自动互斥提示
     const mimicBox = container.querySelector("#hy-adv-mimic");
     const hopBox = container.querySelector("#hy-hop-enabled");
@@ -787,7 +825,7 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
         });
         snap = res.data || snap;
         render();
-        toast("Hysteria 2 小白模式配置已保存并应用", "ok", 4000);
+        toast("Hysteria 2 配置已保存并应用", "ok", 4000);
       } catch (err) {
         toast(`保存失败：${err.message}`, "danger", 5500);
       } finally {
@@ -946,9 +984,13 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
     });
 
     // 原始 YAML 校验与保存
+    const rawValBtn = container.querySelector("#hy-raw-validate");
+    const rawSaveBtn = container.querySelector("#hy-raw-save");
     const submitRaw = async (validateOnly) => {
       const cert = selectedCert();
       const hop = hopParams();
+      if (rawValBtn) rawValBtn.disabled = true;
+      if (rawSaveBtn) rawSaveBtn.disabled = true;
       try {
         const res = await apiPost("/api/proxy/hysteria/raw", {
           raw_yaml: container.querySelector("#hy-raw-yaml")?.value || "",
@@ -967,10 +1009,13 @@ export function mountHysteriaSection(container, { navigate, onRegisterActions } 
         toast("原始 YAML 已通过校验并保存应用", "ok", 4000);
       } catch (err) {
         toast(`YAML 校验失败：${err.message}`, "danger", 6000);
+      } finally {
+        if (rawValBtn) rawValBtn.disabled = false;
+        if (rawSaveBtn) rawSaveBtn.disabled = false;
       }
     };
-    container.querySelector("#hy-raw-validate")?.addEventListener("click", () => submitRaw(true));
-    container.querySelector("#hy-raw-save")?.addEventListener("click", () => submitRaw(false));
+    rawValBtn?.addEventListener("click", () => submitRaw(true));
+    rawSaveBtn?.addEventListener("click", () => submitRaw(false));
   }
 
   load(false);

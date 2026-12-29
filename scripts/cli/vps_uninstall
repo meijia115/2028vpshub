@@ -57,6 +57,19 @@ case "${choice:-3}" in
       nft delete table inet vpshub >/dev/null 2>&1 || true
     fi
     rm -f /etc/nftables.d/vpshub.nft
+    if [ -f /etc/nftables.conf ]; then
+      python3 - <<'PY'
+from pathlib import Path
+p = Path("/etc/nftables.conf")
+lines = p.read_text(encoding="utf-8", errors="ignore").splitlines(keepends=True)
+filtered = [ln for ln in lines if "/etc/nftables.d/vpshub.nft" not in ln]
+if len(filtered) != len(lines):
+    p.write_text("".join(filtered), encoding="utf-8")
+PY
+      if command -v nft >/dev/null 2>&1; then
+        nft -c -f /etc/nftables.conf >/dev/null 2>&1 || true
+      fi
+    fi
 
     rm -f /usr/local/bin/vpshub /usr/local/bin/xray /usr/local/bin/caddy
     rm -rf /var/lib/vpshub /usr/local/etc/xray /etc/caddy /usr/local/share/xray

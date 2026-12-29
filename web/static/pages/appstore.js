@@ -1,5 +1,5 @@
 import { apiGet, apiPost } from "../api.js";
-import { closeModal, confirmDialog, copyText, esc, openModal, toast } from "../ui.js";
+import { closeModal, confirmDialog, copyText, esc, openModal, svgIcon, toast } from "../ui.js";
 
 function sourceLabel(src) {
   if (src === "alwaysdata") return "Alwaysdata 官方镜像";
@@ -41,19 +41,19 @@ const STORE_GROUPS = [
   {
     id: "base_web",
     label: "底座与建站",
-    description: "建站与证书核心组件（Caddy 随仓库快照维护、PHP 8.3 静态编译含 WebP、acme.sh 独立申请续签证书）。",
+    description: "建站与证书核心组件（Caddy、PHP 8.3 运行时、acme.sh 证书管理工具）。",
     appIds: ["caddy", "php", "acme"],
   },
   {
     id: "proxy_routing",
     label: "代理与分流",
-    description: "TCP 443 核心代理底座（Xray）、UDP 高速抗审查（Hysteria 2）与固定版 dae 透明分流。",
+    description: "TCP 443 核心代理底座（Xray）、UDP 高速抗审查（Hysteria 2）与 dae 透明分流。",
     appIds: ["xray", "hysteria", "dae"],
   },
   {
     id: "drive_dl",
     label: "网盘与下载",
-    description: "Telegram 网盘底座、专版 Rclone、OpenList 静态版、Aria2 与可选本机轻量 PostgreSQL。",
+    description: "Telegram 网盘底座、专版 Rclone、OpenList、Aria2 与可选本机 PostgreSQL。",
     appIds: ["teldrive", "rclone", "openlist", "aria2", "postgresql"],
   },
   {
@@ -348,7 +348,7 @@ export function renderAppstorePage(container, { navigate } = {}) {
         <p class="page-desc">用什么装什么，保持低内存不臃肿。所有静态安装包均强制通过 Ed25519 验签与 SHA-256 校验，首选源失败绝不静默切换。</p>
       </div>
       <div class="header-actions">
-        <button type="button" class="btn btn-sm" id="as-refresh">↻ 刷新状态</button>
+        <button type="button" class="btn btn-sm" id="as-refresh">${svgIcon("refresh")} 刷新状态</button>
         <button type="button" class="btn btn-sm" id="as-goto-source">更改默认源</button>
       </div>
     </div>
@@ -464,11 +464,11 @@ export function renderAppstorePage(container, { navigate } = {}) {
     const rssText = app.running && app.memory_rss_mb > 0 ? `<span class="badge">内存 ${esc(app.memory_rss_mb.toFixed(1))} MB</span>` : "";
 
     const flags = [];
-    if (app.pinned) flags.push(`<span class="badge accent">锁死版本</span>`);
-    if (app.flavor === "musl") flags.push(`<span class="badge">musl 静态</span>`);
-    if (app.flavor === "spc-musl-static" || app.flavor === "alpine-musl-static") flags.push(`<span class="badge">CI 静态编译</span>`);
+    if (app.pinned) flags.push(`<span class="badge accent">锁定版本</span>`);
+    if (app.flavor === "musl") flags.push(`<span class="badge">静态编译</span>`);
+    if (app.flavor === "spc-musl-static" || app.flavor === "alpine-musl-static") flags.push(`<span class="badge">独立静态版</span>`);
     if (app.install_kind === "apt") flags.push(`<span class="badge">系统 APT</span>`);
-    if (app.upgrade_allowed) flags.push(`<span class="badge ok">允许受控升级</span>`);
+    if (app.upgrade_allowed) flags.push(`<span class="badge ok">支持升级</span>`);
 
     const job = runningJobs.get(app.id);
     const isBusy = Boolean(job);
@@ -617,9 +617,15 @@ export function renderAppstorePage(container, { navigate } = {}) {
     });
 
     root.querySelectorAll("[data-act='check-upgrade']").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const app = findApp(btn.dataset.id);
-        if (app) checkUpgradeFlow(app, "");
+        if (!app) return;
+        btn.disabled = true;
+        try {
+          await checkUpgradeFlow(app, "");
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
+        }
       });
     });
 

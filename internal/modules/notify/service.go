@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/meijia115/2028vpshub/internal/core/audit"
@@ -16,9 +17,13 @@ type SenderFunc func(ctx context.Context, cfg SMTPConfig, subject, body string, 
 
 // Service 管理模块 10.2 SMTP 配置、7 类告警事件开关与对外告警接口。
 type Service struct {
-	Store  *store.Store
-	Audit  *audit.Logger
-	Sender SenderFunc
+	Store         *store.Store
+	Audit         *audit.Logger
+	Sender        SenderFunc
+	AlertCooldown time.Duration
+
+	coolMu   sync.Mutex
+	lastSent map[string]time.Time
 }
 
 // NewService 创建邮件通知服务。
@@ -220,10 +225,38 @@ func (s *Service) SendAlert(ctx context.Context, event, subject, body string, at
 	if strings.TrimSpace(subject) == "" {
 		subject = "[VPS Hub] 系统告警"
 	}
+
+	cooldown := s.AlertCooldown
+	if cooldown <= 0 {
+		cooldown = 5 * time.Minute
+	}
+	coolKey := event + "|" + strings.TrimSpace(subject)
+	now := time.Now()
+	s.coolMu.Lock()
+	if s.lastSent == nil {
+		s.lastSent = map[string]time.Time{}
+	}
+	if prevAt, ok := s.lastSent[coolKey]; ok && now.Sub(prevAt) < cooldown {
+		s.coolMu.Unlock()
+		return nil
+	}
+	s.lastSent[coolKey] = now
+	if len(s.lastSent) > 200 {
+		for k, ts := range s.lastSent {
+			if now.Sub(ts) >= cooldown {
+				delete(s.lastSent, k)
+			}
+		}
+	}
+	s.coolMu.Unlock()
+
 	if err := s.sender()(ctx, cfg, subject, body, attachments, SendOptions{
 		Event:       event,
-		TriggeredAt: time.Now(),
+		TriggeredAt: now,
 	}); err != nil {
+		s.coolMu.Lock()
+		delete(s.lastSent, coolKey)
+		s.coolMu.Unlock()
 		s.audit(ctx, "system", "", "alert_failed", fmt.Sprintf("事件 %s 告警邮件发送失败：%s", event, err.Error()))
 		return err
 	}

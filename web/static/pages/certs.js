@@ -37,12 +37,12 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
     if (typeof onRegisterActions !== "function") return;
     if (mode === "dns") {
       onRegisterActions([
-        { label: "↻ 刷新", onClick: () => loadData(true) },
+        { label: "刷新", onClick: () => loadData(true) },
         { label: "+ 新增 DNS 凭证", className: "btn-primary", onClick: () => openCredentialModal(null) },
       ]);
     } else {
       onRegisterActions([
-        { label: "↻ 刷新", onClick: () => loadData(true) },
+        { label: "刷新", onClick: () => loadData(true) },
         {
           label: "+ 申请新证书",
           className: "btn-primary",
@@ -226,12 +226,14 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
           danger: true,
         });
         if (!ok) return;
+        btn.disabled = true;
         try {
           await apiDelete(`/api/certs/credentials/${id}`);
           toast("已删除 DNS API 凭证", "ok");
           await loadData(false);
         } catch (err) {
           toast(`删除失败：${err.message}`, "danger");
+          btn.disabled = false;
         }
       });
     });
@@ -299,7 +301,7 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
           <div class="card-head">
             <div>
               <h2 class="card-title">已托管 SSL 证书</h2>
-              <p class="card-sub">到期时间与剩余天数由面板直接读取 PEM 文件并通过 Go x509 实时解析。</p>
+              <p class="card-sub">到期时间与剩余天数由面板直接读取证书文件实时解析。</p>
             </div>
             <span class="badge accent">${certs.length} 张</span>
           </div>
@@ -310,7 +312,7 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
           <div class="card-head">
             <div>
               <h2 class="card-title">acme.sh 运行摘要</h2>
-              <p class="card-sub">Caddy 全局关闭 auto_https，证书由 acme.sh 独立申请并安装到独立目录。</p>
+              <p class="card-sub">证书由 acme.sh 独立签发并部署到统一证书目录，自动完成续签与服务重载。</p>
             </div>
           </div>
           <div class="status-list" style="margin-bottom:12px">
@@ -346,9 +348,9 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
               <span class="adv-panel-label">密钥算法与自动续签机制说明</span>
             </button>
             <div class="adv-panel-body">
-              <p class="field-hint" style="margin:0 0 8px">• <strong>默认算法：</strong>Let's Encrypt + <code class="mono">ec-384</code> 椭圆曲线证书，安装命令强制携带 <code class="mono">--install-cert --ecc</code>。</p>
-              <p class="field-hint" style="margin:0 0 8px">• <strong>目录隔离：</strong>证书统一复制到 <code class="mono">${esc(snap.cert_dir || "/etc/ssl/vpshub")}</code>，严禁让 Caddy/Hy2 直接引用 <code class="mono">~/.acme.sh/</code> 内部路径。</p>
-              <p class="field-hint" style="margin:0 0 8px">• <strong>零停机续签：</strong>80 端口由 Caddy 统一开放 <code class="mono">/.well-known/acme-challenge/*</code>，续签完成后自动触发平滑重载。</p>
+              <p class="field-hint" style="margin:0 0 8px">• <strong>默认算法：</strong>使用 EC-384 椭圆曲线密钥签发证书，兼顾安全性与握手性能。</p>
+              <p class="field-hint" style="margin:0 0 8px">• <strong>目录隔离：</strong>证书统一部署至 <code class="mono">${esc(snap.cert_dir || "/etc/ssl/vpshub")}</code>，Web 与代理服务不直接引用 acme.sh 内部目录。</p>
+              <p class="field-hint" style="margin:0 0 8px">• <strong>零停机续签：</strong>80 端口统一承接 HTTP-01 验证请求，续签完成后自动平滑重载关联服务。</p>
             </div>
           </div>
         </div>
@@ -371,14 +373,14 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
         const id = btn.dataset.certRenew;
         const ok = await confirmDialog({
           title: "手动强制续签证书",
-          message: "系统将调用 acme.sh --renew --ecc --force 续签该证书并重新安装到 /etc/ssl/vpshub/，成功后自动重载 Caddy。是否继续？",
+          message: "系统将强制续签该证书并重新部署到统一证书目录，成功后自动重载关联服务。是否继续？",
           confirmLabel: "开始续签",
         });
         if (!ok) return;
         btn.disabled = true;
         try {
-          await apiPost(`/api/certs/${id}/renew`, {});
-          toast("证书续签并安装成功，已触发服务重载", "ok");
+          await apiPost(`/api/certs/${id}/renew`, {}, { timeoutMs: 240000 });
+          toast("证书续签并部署成功，已触发服务重载", "ok");
           await loadData(false);
         } catch (err) {
           toast(`续签失败：${err.message}`, "danger", 5500);
@@ -401,12 +403,14 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
           danger: true,
         });
         if (!ok) return;
+        btn.disabled = true;
         try {
           await apiDelete(`/api/certs/${id}?delete_files=true`);
           toast("已删除证书记录", "ok");
           await loadData(false);
         } catch (err) {
           toast(`删除失败：${err.message}`, "danger", 5000);
+          btn.disabled = false;
         }
       });
     });
@@ -542,7 +546,7 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
         {
           label: "保存凭证",
           className: "btn-primary",
-          onClick: async (close) => {
+          onClick: async (close, submitBtn, btnRefs) => {
             const rootDomain = box.querySelector("#cm-root").value.trim();
             const provider = box.querySelector("#cm-prov").value;
             const label = box.querySelector("#cm-label").value.trim();
@@ -550,6 +554,8 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
             box.querySelectorAll("#cm-fields [data-env-key]").forEach((inp) => {
               if (inp.value.trim()) secrets[inp.dataset.envKey] = inp.value.trim();
             });
+            submitBtn.disabled = true;
+            if (btnRefs?.[0]) btnRefs[0].disabled = true;
             try {
               await apiPost("/api/certs/credentials", { root_domain: rootDomain, provider, label, secrets });
               toast("DNS API 凭证已加密归档保存", "ok");
@@ -557,6 +563,8 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
               await loadData(false);
             } catch (err) {
               toast(`保存失败：${err.message}`, "danger", 5000);
+              submitBtn.disabled = false;
+              if (btnRefs?.[0]) btnRefs[0].disabled = false;
             }
           },
         },
@@ -623,7 +631,7 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
       title: "Google Public CA（Google Trust Services）账户配置",
       closeOnBackdrop: false,
       bodyHTML: `
-        <p class="field-hint" style="margin:0 0 10px">使用 Google Public CA（<code class="mono">--server google</code>）签发免费证书，支持 80 端口 HTTP 验证或任意 DNS 服务商验证，<strong>无需将域名托管到 Google Cloud DNS</strong>。</p>
+        <p class="field-hint" style="margin:0 0 10px">使用 Google Public CA 签发免费证书，支持 80 端口 HTTP 验证或任意 DNS 服务商验证，<strong>无需将域名托管到 Google Cloud DNS</strong>。</p>
         ${googleCAFieldsHTML("gm-", gca)}
         <div id="gm-log-wrap" class="hidden" style="margin-top:10px">
           <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px">注册日志（脱敏输出）：</div>
@@ -636,7 +644,7 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
           label: gca.registered ? "重新注册绑定" : "保存并注册 Google CA 账户",
           className: "btn-primary",
           disabled: Boolean(snap && !snap.acme_installed),
-          onClick: async (close) => {
+          onClick: async (close, submitBtn, btnRefs) => {
             const google_email = box.querySelector("#gm-email")?.value.trim() || "";
             const google_eab_kid = box.querySelector("#gm-kid")?.value.trim() || "";
             const google_eab_hmac_key = box.querySelector("#gm-hmac")?.value.trim() || "";
@@ -644,13 +652,15 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
             const logPre = box.querySelector("#gm-log");
             if (logWrap) logWrap.classList.remove("hidden");
             if (logPre) logPre.textContent = "[准备中] 正在向 Google Public CA 注册 ACME 账户（EAB 已脱敏）...";
+            submitBtn.disabled = true;
+            if (btnRefs?.[0]) btnRefs[0].disabled = true;
             try {
               const res = await apiPost("/api/certs/ca/google", {
                 google_email,
                 google_eab_kid,
                 google_eab_hmac_key,
                 register_now: true,
-              });
+              }, { timeoutMs: 120000 });
               if (logPre) logPre.textContent = res.log || "[完成] 已成功绑定 Google Public CA 账户。";
               toast("已绑定 Google Public CA 账户，后续签发免填 EAB", "ok", 4000);
               await loadData(false);
@@ -660,6 +670,8 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
                 logPre.textContent = err.data?.log ? `${err.data.log}\n\n[错误] ${err.message}` : `[失败] ${err.message}`;
               }
               toast(`绑定失败：${err.message}`, "danger", 6000);
+              submitBtn.disabled = false;
+              if (btnRefs?.[0]) btnRefs[0].disabled = false;
             }
           },
         },
@@ -676,9 +688,11 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
     const creds = (snap && snap.credentials) || [];
     const gca = (snap && snap.google_ca) || {};
     let debounceTimer = null;
+    let matchSeq = 0;
 
     const box = openModal({
-      title: "申请新的 SSL 证书（ec-384）",
+      title: "申请新的 SSL 证书",
+      size: "lg",
       closeOnBackdrop: false,
       bodyHTML: `
         <div class="field">
@@ -706,8 +720,8 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
             <label class="m2-radio-card active" data-method="webroot">
               <input type="radio" name="im-method" value="webroot" checked />
               <div>
-                <strong>80 端口 HTTP 验证（推荐单域名）</strong>
-                <div class="field-hint">写入 /var/www/_acme，不抢 80 端口、零停机续签</div>
+                <strong>80 端口 HTTP 验证 <span class="badge ok">推荐</span></strong>
+                <div class="field-hint">使用 80 端口完成验证，不影响已配置站点</div>
               </div>
             </label>
             <label class="m2-radio-card" data-method="dns">
@@ -756,10 +770,10 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
         <div class="adv-panel is-compact" data-adv-panel style="margin-top:8px">
           <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false">
             <span class="adv-panel-arrow" aria-hidden="true">▸</span>
-            <span class="adv-panel-label">查看安装路径与算法参数说明（ec-384 / --ecc）</span>
+            <span class="adv-panel-label">查看证书部署路径与算法说明</span>
           </button>
           <div class="adv-panel-body">
-            <p class="field-hint" style="margin:0 0 8px">签发后自动执行 <code class="mono">--install-cert --ecc</code> 将证书落盘到 <code class="mono">/etc/ssl/vpshub/</code> 并配置续签后自动平滑重载 Caddy。</p>
+            <p class="field-hint" style="margin:0 0 8px">签发完成后自动将 EC-384 证书部署至 <code class="mono">${esc(snap.cert_dir || "/etc/ssl/vpshub")}/</code> 并配置续签后自动平滑重载关联服务。</p>
           </div>
         </div>
 
@@ -769,11 +783,17 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
         </div>
       `,
       footerButtons: [
-        { label: "取消", onClick: (close) => close() },
+        {
+          label: "取消",
+          onClick: (close) => {
+            window.clearTimeout(debounceTimer);
+            close();
+          },
+        },
         {
           label: "立即申请并安装",
           className: "btn-primary",
-          onClick: async (close) => {
+          onClick: async (close, submitBtn, btnRefs) => {
             const domain = box.querySelector("#im-domain").value.trim();
             if (!domain) {
               toast("请输入要申请的域名", "warn");
@@ -808,30 +828,33 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
                 payload.dns_credential_label = box.querySelector("#im-cred-label")?.value.trim() || "";
               }
             }
-            const submitBtn = document.querySelector("#modal-root .btn-primary");
             if (submitBtn && submitBtn.dataset.done === "1") {
+              window.clearTimeout(debounceTimer);
               close();
               return;
             }
+            const cancelBtn = btnRefs?.[0];
             const logWrap = box.querySelector("#im-issue-log-wrap");
             const logPre = box.querySelector("#im-issue-log");
             if (logWrap) logWrap.classList.remove("hidden");
             if (logPre) {
-              const modeDesc = issueMethod === "dns" ? "DNS API 验证" : "webroot (80 端口) 验证";
-              logPre.textContent = `[准备中] 正在调用 acme.sh 执行 ${modeDesc} 与 ec-384 签发（域名：${domain}）...\n[提示] 签发与校验通常需要 15–60 秒，请勿关闭弹窗。`;
+              const modeDesc = issueMethod === "dns" ? "DNS API 验证" : "80 端口 HTTP 验证";
+              logPre.textContent = `[准备中] 正在调用 acme.sh 执行 ${modeDesc} 签发（域名：${domain}）...\n[提示] 签发与校验通常需要 15–60 秒，请勿关闭弹窗。`;
               logPre.scrollTop = logPre.scrollHeight;
             }
+            if (cancelBtn) cancelBtn.disabled = true;
             if (submitBtn) {
               submitBtn.disabled = true;
               submitBtn.textContent = "正在签发中...";
             }
             try {
-              const res = await apiPost("/api/certs/issue", payload);
+              const res = await apiPost("/api/certs/issue", payload, { timeoutMs: 240000 });
               if (logPre) {
-                logPre.textContent = res.log || res.certificate?.last_log || "[完成] 证书签发并安装成功。";
+                logPre.textContent = res.log || res.certificate?.last_log || "[完成] 证书签发并部署成功。";
                 logPre.scrollTop = logPre.scrollHeight;
               }
-              toast(`证书 ${domain} 签发并安装成功！`, "ok", 4500);
+              toast(`证书 ${domain} 签发并部署成功！`, "ok", 4500);
+              if (cancelBtn) cancelBtn.disabled = false;
               if (submitBtn) {
                 submitBtn.disabled = false;
                 submitBtn.dataset.done = "1";
@@ -839,14 +862,20 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
               }
               await loadData(false);
             } catch (err) {
+              const msg = String(err.message || "");
+              const maybeReloaded = /无法连接|超时|Failed to fetch|NetworkError/i.test(msg);
+              const refreshHint = maybeReloaded
+                ? "\n[提示] 若后端已完成签发或触发服务重载导致连接中断，请先关闭弹窗并刷新证书列表核对，再决定是否重试。"
+                : "";
               if (logPre) {
                 const detailLog = err.data?.log || "";
                 logPre.textContent = detailLog
-                  ? `${detailLog}\n\n[错误摘要] ${err.message}`
-                  : `[签发失败] ${err.message}`;
+                  ? `${detailLog}\n\n[错误摘要] ${msg}${refreshHint}`
+                  : `[签发失败] ${msg}${refreshHint}`;
                 logPre.scrollTop = logPre.scrollHeight;
               }
-              toast(`签发失败：${err.message}`, "danger", 6000);
+              toast(`签发失败：${msg}`, "danger", 6000);
+              if (cancelBtn) cancelBtn.disabled = false;
               if (submitBtn) {
                 submitBtn.disabled = false;
                 submitBtn.textContent = "重新申请并安装";
@@ -860,17 +889,18 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
     const syncMethodUI = () => {
       const dnsSec = box.querySelector("#im-dns-section");
       dnsSec.classList.toggle("hidden", issueMethod !== "dns");
-      box.querySelector("#im-ca")?.addEventListener("change", (e) => {
-      box.querySelector("#im-google-ca-section")?.classList.toggle("hidden", e.target.value !== "google");
-    });
 
-    box.querySelectorAll(".m2-radio-card").forEach((card) => {
+      box.querySelectorAll(".m2-radio-card").forEach((card) => {
         const active = card.dataset.method === issueMethod;
         card.classList.toggle("active", active);
         const r = card.querySelector("input[type=radio]");
         if (r) r.checked = active;
       });
     };
+
+    box.querySelector("#im-ca")?.addEventListener("change", (e) => {
+      box.querySelector("#im-google-ca-section")?.classList.toggle("hidden", e.target.value !== "google");
+    });
 
     box.querySelector("#im-ca")?.addEventListener("change", (e) => {
       box.querySelector("#im-google-ca-section")?.classList.toggle("hidden", e.target.value !== "google");
@@ -904,11 +934,12 @@ export function mountCertsSection(container, { navigate, mode = "certs", onSwitc
         syncMethodUI();
       }
       window.clearTimeout(debounceTimer);
+      const seq = ++matchSeq;
       debounceTimer = window.setTimeout(async () => {
         if (!val || !val.includes(".")) return;
         try {
           const res = await apiGet(`/api/certs/credentials/match?domain=${encodeURIComponent(val)}`);
-          if (!box.isConnected) return;
+          if (!box.isConnected || seq !== matchSeq) return;
           const hintEl = box.querySelector("#im-match-hint");
           if (res.credential) {
             matchedCred = res.credential;
@@ -973,7 +1004,7 @@ export function renderCertsPage(container, { navigate } = {}) {
     <div class="page-header">
       <div>
         <h1>SSL 证书管理</h1>
-        <p class="page-desc">由 acme.sh 统一申请、安装到独立目录（/etc/ssl/vpshub/）并自动续签，Caddy 绝不参与证书申请。</p>
+        <p class="page-desc">由 acme.sh 统一申请、部署至独立证书目录并自动续签，Web 服务器不直接参与证书签发。</p>
       </div>
       <div class="header-actions" id="cert-standalone-actions"></div>
     </div>

@@ -1,11 +1,13 @@
 package certs
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/meijia115/2028vpshub/internal/core/store"
 )
@@ -144,7 +146,13 @@ func (h *Handler) HandleIssue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Actor, req.ClientIP = h.id(r)
-	view, err := h.Manager.Issue(r.Context(), req)
+	// 放宽单次签发/安装写超时至 5 分钟，并脱离 HTTP 请求取消信号，防止客户端断连或代理重启中途强杀 acme.sh 导致未入库。
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Minute))
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 4*time.Minute)
+	defer cancel()
+
+	view, err := h.Manager.Issue(ctx, req)
 	if err != nil {
 		var issueErr *IssueError
 		if errors.As(err, &issueErr) {
@@ -173,7 +181,12 @@ func (h *Handler) HandleRenew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, ip := h.id(r)
-	view, err := h.Manager.Renew(r.Context(), id, actor, ip)
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Minute))
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 4*time.Minute)
+	defer cancel()
+
+	view, err := h.Manager.Renew(ctx, id, actor, ip)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "证书不存在")

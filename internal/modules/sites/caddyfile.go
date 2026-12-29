@@ -3,10 +3,16 @@ package sites
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/meijia115/2028vpshub/internal/core/store"
+)
+
+var (
+	flushIntervalRe = regexp.MustCompile(`^(-1|[1-9][0-9]*(ms|s|m|h))$`)
+	headerNameRe    = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 )
 
 const (
@@ -114,7 +120,9 @@ func writeSiteBlock(b *strings.Builder, s store.SiteRecord, phpSock string) erro
 		}
 		fmt.Fprintf(b, "\troot * %s\n", s.RootDir)
 		b.WriteString("\tencode zstd gzip\n")
-		writeRewriteLines(b, s.RewriteTemplate, s.RewriteCustom)
+		if err := writeRewriteLines(b, s.RewriteTemplate, s.RewriteCustom); err != nil {
+			return err
+		}
 		b.WriteString("\tfile_server\n")
 
 	case ModePHP:
@@ -131,9 +139,11 @@ func writeSiteBlock(b *strings.Builder, s store.SiteRecord, phpSock string) erro
 		b.WriteString("\t@blocked_sqlite path *.db *.sqlite *.sqlite3 *.db-wal *.db-shm *.db-journal *.sqlite-wal *.sqlite-shm *.sqlite-journal *.sqlite3-wal *.sqlite3-shm *.sqlite3-journal\n")
 		b.WriteString("\trespond @blocked_sqlite 403\n")
 		// Caddy 不解析 .htaccess，显式拦截 PHP 站点敏感目录与配置文件。
-		b.WriteString("\t@blocked_sensitive path /data/* /uploads/_private/* /uploads/backup/* /config.php\n")
+		b.WriteString("\t@blocked_sensitive path /data/* /uploads/_private/* /uploads/backup/* /config.php /.user.ini /.env /.env.* /.git/* /wp-config.php\n")
 		b.WriteString("\trespond @blocked_sensitive 403\n")
-		writeRewriteLines(b, s.RewriteTemplate, s.RewriteCustom)
+		if err := writeRewriteLines(b, s.RewriteTemplate, s.RewriteCustom); err != nil {
+			return err
+		}
 		fmt.Fprintf(b, "\tphp_fastcgi unix/%s {\n", phpSock)
 		b.WriteString("\t\tenv REMOTE_ADDR {client_ip}\n")
 		b.WriteString("\t\tenv HTTP_X_FORWARDED_FOR {client_ip}\n")
@@ -158,8 +168,11 @@ func writeSiteBlock(b *strings.Builder, s store.SiteRecord, phpSock string) erro
 			fmt.Fprintf(b, "\trequest_body {\n\t\tmax_size %dMB\n\t}\n", s.ProxyMaxBodyMB)
 		}
 		fmt.Fprintf(b, "\treverse_proxy %s {\n", upstream)
-		if strings.TrimSpace(s.ProxyFlushInterval) != "" {
-			fmt.Fprintf(b, "\t\tflush_interval %s\n", strings.TrimSpace(s.ProxyFlushInterval))
+		if fi := strings.TrimSpace(s.ProxyFlushInterval); fi != "" {
+			if !flushIntervalRe.MatchString(fi) {
+				return fmt.Errorf("flush_interval 格式不合法：%q（仅允许 -1 或如 100ms / 1s）", fi)
+			}
+			fmt.Fprintf(b, "\t\tflush_interval %s\n", fi)
 		}
 		b.WriteString("\t\theader_up X-Real-IP {client_ip}\n")
 		b.WriteString("\t\theader_up X-Forwarded-For {client_ip}\n")
@@ -175,8 +188,12 @@ func writeSiteBlock(b *strings.Builder, s store.SiteRecord, phpSock string) erro
 				if hk == "" || hv == "" {
 					continue
 				}
-				if strings.ContainsAny(hk+hv, "\r\n{}") {
+				if !headerNameRe.MatchString(hk) || strings.ContainsAny(hv, "\r\n\x00{}") {
 					return fmt.Errorf("自定义请求头 %q 包含非法字符", hk)
+				}
+				switch strings.ToLower(hk) {
+				case "host", "connection", "upgrade", "transfer-encoding", "content-length", "x-real-ip", "x-forwarded-for":
+					return fmt.Errorf("禁止覆盖受保护的请求头：%s", hk)
 				}
 				fmt.Fprintf(b, "\t\theader_up %s %q\n", hk, hv)
 			}
@@ -205,16 +222,30 @@ func writeSiteBlock(b *strings.Builder, s store.SiteRecord, phpSock string) erro
 	return nil
 }
 
-func writeRewriteLines(b *strings.Builder, templateID, custom string) {
+func writeRewriteLines(b *strings.Builder, templateID, custom string) error {
 	if templateID == RewriteCustom {
 		for _, line := range strings.Split(custom, "\n") {
 			trimmed := strings.TrimSpace(line)
-			if trimmed == "" {
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 				continue
+			}
+			if strings.ContainsAny(trimmed, "{}\r\x00;") {
+				return errors.New("自定义伪静态规则不允许包含 { } ; 或控制字符")
+			}
+			fields := strings.Fields(trimmed)
+			if len(fields) == 0 {
+				continue
+			}
+			dir := strings.ToLower(fields[0])
+			switch dir {
+			case "try_files", "rewrite", "redir", "uri":
+				// 仅放行安全路由/重写指令，严禁注入 root / tls / auto_https / reverse_proxy / import / exec 等指令。
+			default:
+				return fmt.Errorf("自定义伪静态规则不支持指令 %q（仅允许 try_files / rewrite / redir / uri）", fields[0])
 			}
 			fmt.Fprintf(b, "\t%s\n", trimmed)
 		}
-		return
+		return nil
 	}
 	if tpl, ok := FindRewriteTemplate(templateID); ok && tpl.Snippet != "" {
 		for _, line := range strings.Split(tpl.Snippet, "\n") {
@@ -225,4 +256,5 @@ func writeRewriteLines(b *strings.Builder, templateID, custom string) {
 			fmt.Fprintf(b, "\t%s\n", trimmed)
 		}
 	}
+	return nil
 }

@@ -29,6 +29,12 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateCredentials(w http.ResponseWriter, r *http.Request) {
 	sess := currentSession(r)
+	clientIP := extractClientIP(r)
+	settings, _ := s.store.LoadSettings(r.Context())
+	if lock, lerr := s.store.GetLockout(r.Context(), clientIP); lerr == nil && lock.Locked {
+		writeError(w, http.StatusTooManyRequests, "密码校验失败次数过多，请稍后再试")
+		return
+	}
 	var req struct {
 		CurrentPassword string `json:"current_password"`
 		NewUsername     string `json:"new_username"`
@@ -44,9 +50,12 @@ func (s *Server) handleUpdateCredentials(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !store.VerifyPassword(req.CurrentPassword, curHash) {
+		_, _ = s.store.RecordLoginFailure(r.Context(), clientIP, settings.MaxLoginFailures, settings.LockoutMinutes)
+		_ = s.audit.Log(r.Context(), sess.Username, clientIP, "security", "credentials_update_failed", "修改账号密码时当前密码校验失败")
 		writeError(w, http.StatusUnauthorized, "当前密码不正确")
 		return
 	}
+	_ = s.store.ResetLoginFailures(r.Context(), clientIP)
 
 	nextUser := ""
 	if strings.TrimSpace(req.NewUsername) != "" {

@@ -1,21 +1,5 @@
 import { apiPost } from "../api.js";
-import { esc } from "../ui.js";
-
-function loadScriptOnce(src) {
-  return new Promise((resolve, reject) => {
-    if (document.querySelector(`script[src="${src}"]`)) {
-      resolve();
-      return;
-    }
-    const s = document.createElement("script");
-    s.src = src;
-    s.async = true;
-    s.defer = true;
-    s.onload = () => resolve();
-    s.onerror = () => reject(new Error("无法加载官方人机验证组件（请检查网络是否可访问）"));
-    document.head.appendChild(s);
-  });
-}
+import { esc, loadScriptOnce } from "../ui.js";
 
 export function renderLoginPage(root, authStatus, onSuccess) {
   const totpRequired = Boolean(authStatus.totp_required);
@@ -33,7 +17,7 @@ export function renderLoginPage(root, authStatus, onSuccess) {
           <div class="brand-logo">VH</div>
           <div>
             <h1>VPS Hub 控制台</h1>
-            <p>零代码轻量 VPS 运维 · GitHub Dark 深色面板</p>
+            <p>轻量 VPS 运维控制面板</p>
           </div>
         </div>
 

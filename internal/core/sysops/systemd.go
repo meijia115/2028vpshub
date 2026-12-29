@@ -221,11 +221,22 @@ func RenderUnitTemplate(t UnitTemplate) (string, error) {
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
 	if t.Description != "" {
+		if err := noNewline("Description", t.Description); err != nil {
+			return "", err
+		}
 		fmt.Fprintf(&b, "Description=%s\n", t.Description)
 	}
-	fmt.Fprintf(&b, "After=%s\n", strings.Join(after, " "))
+	afterLine := strings.Join(after, " ")
+	if err := noNewline("After", afterLine); err != nil {
+		return "", err
+	}
+	fmt.Fprintf(&b, "After=%s\n", afterLine)
 	if len(t.Wants) > 0 {
-		fmt.Fprintf(&b, "Wants=%s\n", strings.Join(t.Wants, " "))
+		wantsLine := strings.Join(t.Wants, " ")
+		if err := noNewline("Wants", wantsLine); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "Wants=%s\n", wantsLine)
 	}
 
 	if t.ConditionPathExists != "" {
@@ -255,6 +266,9 @@ func RenderUnitTemplate(t UnitTemplate) (string, error) {
 		}
 		fmt.Fprintf(&b, "Environment=%s\n", env)
 	}
+	if err := noNewline("ExecStart", t.ExecStart); err != nil {
+		return "", err
+	}
 	fmt.Fprintf(&b, "ExecStart=%s\n", t.ExecStart)
 	if t.ExecReload != "" {
 		if err := noNewline("ExecReload", t.ExecReload); err != nil {
@@ -262,22 +276,40 @@ func RenderUnitTemplate(t UnitTemplate) (string, error) {
 		}
 		fmt.Fprintf(&b, "ExecReload=%s\n", t.ExecReload)
 	}
+	if err := noNewline("Restart", restart); err != nil {
+		return "", err
+	}
 	fmt.Fprintf(&b, "Restart=%s\n", restart)
+	if err := noNewline("RestartSec", restartSec); err != nil {
+		return "", err
+	}
 	fmt.Fprintf(&b, "RestartSec=%s\n", restartSec)
 	fmt.Fprintf(&b, "OOMScoreAdjust=%d\n", t.OOMScoreAdjust)
 	if t.MemoryHigh != "" {
+		if err := noNewline("MemoryHigh", t.MemoryHigh); err != nil {
+			return "", err
+		}
 		fmt.Fprintf(&b, "MemoryHigh=%s\n", strings.TrimSpace(t.MemoryHigh))
 	}
 	if t.MemoryMax != "" {
+		if err := noNewline("MemoryMax", t.MemoryMax); err != nil {
+			return "", err
+		}
 		fmt.Fprintf(&b, "MemoryMax=%s\n", strings.TrimSpace(t.MemoryMax))
 	}
 	if t.CPUQuota != "" {
+		if err := noNewline("CPUQuota", t.CPUQuota); err != nil {
+			return "", err
+		}
 		fmt.Fprintf(&b, "CPUQuota=%s\n", strings.TrimSpace(t.CPUQuota))
 	}
 	if t.LimitNOFILE > 0 {
 		fmt.Fprintf(&b, "LimitNOFILE=%d\n", t.LimitNOFILE)
 	}
 	if t.ProtectSystem != "" {
+		if err := noNewline("ProtectSystem", t.ProtectSystem); err != nil {
+			return "", err
+		}
 		fmt.Fprintf(&b, "ProtectSystem=%s\n", strings.TrimSpace(t.ProtectSystem))
 	}
 	if t.PrivateTmp {

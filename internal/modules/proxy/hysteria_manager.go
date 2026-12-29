@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"os/user"
@@ -410,7 +411,7 @@ func checkCertPermissionWarning(svcUser string, cfg HysteriaConfig) string {
 	if mode&0o044 == 0 {
 		return fmt.Sprintf("当前 systemd 运行用户为 %s，但私钥 %s 权限为 %04o，可能导致启动报权限不足（建议放开同组读权限 0640 并对齐所属组）", svcUser, cfg.TLS.Key, mode)
 	}
-	return ""
+	return checkCertGroupAccess(svcUser, cfg.TLS.Key, info)
 }
 
 func buildHysteriaShareLinks(cfg HysteriaConfig, meta HysteriaMeta) []HysteriaShareLinkItem {
@@ -420,8 +421,18 @@ func buildHysteriaShareLinks(cfg HysteriaConfig, meta HysteriaMeta) []HysteriaSh
 	}
 	host := strings.TrimSpace(meta.ServerAddress)
 	sni := strings.TrimSpace(meta.CertDomain)
-	if host == "" && sni != "" {
+	if host == "" && sni != "" && !strings.HasPrefix(sni, "*.") {
 		host = sni
+	}
+	if strings.HasPrefix(host, "*.") {
+		host = ""
+	}
+	if strings.HasPrefix(sni, "*.") {
+		if host != "" && net.ParseIP(host) == nil {
+			sni = host
+		} else {
+			sni = ""
+		}
 	}
 	hasHost := host != ""
 	obfsType, obfsPW := "", ""
@@ -454,6 +465,7 @@ func buildHysteriaShareLinks(cfg HysteriaConfig, meta HysteriaMeta) []HysteriaSh
 			Host:         host,
 			Port:         port,
 			Auth:         cfg.Auth.Password,
+			AuthPassword: cfg.Auth.Password,
 			SNI:          sni,
 			ObfsType:     obfsType,
 			ObfsPassword: obfsPW,
@@ -477,7 +489,9 @@ func buildHysteriaShareLinks(cfg HysteriaConfig, meta HysteriaMeta) []HysteriaSh
 			link := BuildHysteriaShareLink(HysteriaShareLinkInput{
 				Host:         host,
 				Port:         port,
-				Auth:         u + ":" + p,
+				AuthUsername: u,
+				AuthPassword: p,
+				IsUserPass:   true,
 				SNI:          sni,
 				ObfsType:     obfsType,
 				ObfsPassword: obfsPW,
@@ -882,15 +896,18 @@ func (m *HysteriaManager) applyConfig(ctx context.Context, cfg HysteriaConfig, i
 
 	// 2. 应用或清理独立端口跳跃 nftables 表（含 /etc/nftables.conf 开机持久化 include）。
 	prevMeta := m.loadMeta(ctx)
+	var fwNotice string
 	if in.PortHopping {
 		if err := m.applyPortHoppingNFT(ctx, iface, in.HopStart, in.HopEnd, mainPort); err != nil {
 			return HysteriaSnapshot{}, fmt.Errorf("Hysteria 2 配置已保存，但端口跳跃 nftables 加载失败：%w", err)
 		}
 	} else {
-		_ = m.removePortHoppingNFT(ctx)
+		if err := m.removePortHoppingNFT(ctx); err != nil {
+			fwNotice = "清理旧端口跳跃 nftables 规则失败：" + err.Error()
+		}
 	}
 
-	// 3. 联动防火墙放行主 UDP 端口与跳跃端口段（关闭/改范围时清理旧规则）。
+	// 3. 联动防火墙放行主 UDP 端口与跳跃端口段（失败时不覆盖 prevMeta.SyncedFirewallUDP，便于下次保存重试清理）。
 	newHopSpec := ""
 	desiredSpecs := []string{strconv.Itoa(mainPort)}
 	if in.PortHopping {
@@ -898,16 +915,28 @@ func (m *HysteriaManager) applyConfig(ctx context.Context, cfg HysteriaConfig, i
 		desiredSpecs = append(desiredSpecs, newHopSpec)
 	}
 
-	fwNotice := ""
+	syncedSpecs := append([]string{}, prevMeta.SyncedFirewallUDP...)
 	if m.FirewallSyncFn != nil {
 		synced, notice, ferr := m.FirewallSyncFn(ctx, prevMeta.SyncedFirewallUDP, mainPort, newHopSpec)
 		if ferr != nil {
-			fwNotice = "防火墙规则联动失败：" + ferr.Error()
-		} else if notice != "" {
-			fwNotice = notice
-		} else if synced {
-			fwNotice = "已同步更新防火墙 UDP 放行规则"
+			msg := "防火墙规则联动失败：" + ferr.Error()
+			if fwNotice != "" {
+				fwNotice += "；" + msg
+			} else {
+				fwNotice = msg
+			}
+		} else {
+			if synced {
+				syncedSpecs = desiredSpecs
+			}
+			if notice != "" {
+				fwNotice = notice
+			} else if synced {
+				fwNotice = "已同步更新防火墙 UDP 放行规则"
+			}
 		}
+	} else {
+		syncedSpecs = desiredSpecs
 	}
 
 	nextMeta := HysteriaMeta{
@@ -919,7 +948,7 @@ func (m *HysteriaManager) applyConfig(ctx context.Context, cfg HysteriaConfig, i
 		HopStart:          in.HopStart,
 		HopEnd:            in.HopEnd,
 		HopInterface:      iface,
-		SyncedFirewallUDP: desiredSpecs,
+		SyncedFirewallUDP: syncedSpecs,
 	}
 	if err := m.saveMeta(ctx, nextMeta); err != nil {
 		return HysteriaSnapshot{}, err
@@ -1056,7 +1085,11 @@ func (m *HysteriaManager) setNFTInclude(nftPath string, add bool) error {
 	if newContent == string(raw) {
 		return nil
 	}
-	return os.WriteFile(confPath, []byte(newContent), 0o644)
+	return atomic.AtomicWriteAndReload(atomic.WriteOptions{
+		Path:    confPath,
+		Content: []byte(newContent),
+		Perm:    0o644,
+	})
 }
 
 // EnsurePortHoppingOnStartup 在面板启动时幂等重载已启用的端口跳跃 nftables 表，双重保障 VPS 重启不丢失。

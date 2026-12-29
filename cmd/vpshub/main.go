@@ -153,12 +153,16 @@ func cmdServe(args []string) error {
 	aud := audit.New(st)
 	dashHandler := dashboard.NewHandler(st, aud, nil)
 	fwSvc := firewall.NewService(st)
+	if *portOverride > 0 {
+		fwSvc.PanelPortOverride = *portOverride
+	}
 	fwHandler := firewall.NewHandler(fwSvc, aud, nil)
 	dl := verify.NewDownloader(edPub)
 	dl.HTTPClient = &http.Client{Timeout: 5 * time.Minute}
 	appSvc := appstore.NewService(st, aud, dl)
 	appHandler := appstore.NewHandler(appSvc, nil)
-	certHandler := certs.NewHandler(certs.NewManager(st, aud), nil)
+	certMgr := certs.NewManager(st, aud)
+	certHandler := certs.NewHandler(certMgr, nil)
 	siteMgr := sites.NewManager(st, aud)
 	siteHandler := sites.NewHandler(siteMgr, nil)
 	driveMgr := drive.NewManager(st, aud, appSvc, siteMgr)
@@ -196,6 +200,11 @@ func cmdServe(args []string) error {
 	hyHandler := proxy.NewHysteriaHandler(hyMgr, nil)
 	notifySvc := notify.NewService(st, aud)
 	notifyHandler := notify.NewHandler(notifySvc, nil)
+	certMgr.AlertFn = func(ctx context.Context, event, subject, body string) error {
+		return notifySvc.SendAlert(ctx, event, subject, body)
+	}
+	certMgr.Start()
+	defer certMgr.Stop()
 
 	heavyLock := heavylock.New()
 	keepaliveSvc := keepalive.NewService(st, aud, heavyLock)
@@ -312,6 +321,64 @@ func cmdServe(args []string) error {
 			Certificates: []tls.Certificate{cert},
 		},
 	}
+
+	cleanStopCh := make(chan struct{})
+	defer close(cleanStopCh)
+	go func() {
+		ticker := time.NewTicker(1 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-cleanStopCh:
+				return
+			case <-ticker.C:
+				cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = st.CleanupExpiredSessions(cctx)
+				_ = st.CleanupExpiredLockouts(cctx)
+				ccancel()
+			}
+		}
+	}()
+
+	// 核心服务崩溃监控：检测曾处于 active 的核心服务是否意外进入 failed 状态并发送 EventServiceCrashed 告警
+	go func() {
+		if _, err := exec.LookPath("systemctl"); err != nil {
+			return
+		}
+		watched := []string{"caddy.service", "xray.service", "hysteria-server.service", "dae.service", "teldrive.service", "openlist.service", "php8.3-fpm.service"}
+		prevActive := map[string]bool{}
+		alertedFail := map[string]bool{}
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-cleanStopCh:
+				return
+			case <-ticker.C:
+				for _, unit := range watched {
+					sctx, scancel := context.WithTimeout(context.Background(), 3*time.Second)
+					out, _ := exec.CommandContext(sctx, "systemctl", "is-active", unit).Output()
+					scancel()
+					state := strings.TrimSpace(string(out))
+					switch state {
+					case "active":
+						prevActive[unit] = true
+						alertedFail[unit] = false
+					case "failed":
+						if prevActive[unit] && !alertedFail[unit] {
+							alertedFail[unit] = true
+							actx, acancel := context.WithTimeout(context.Background(), 15*time.Second)
+							_ = notifySvc.SendAlert(actx, notify.EventServiceCrashed,
+								fmt.Sprintf("[VPS Hub 告警] 核心服务 %s 异常崩溃退出", unit),
+								fmt.Sprintf("服务单元：%s\n当前状态：%s\n检测时间：%s\n\n请登录面板「软件商城 -> 查看日志」或执行 journalctl -u %s -n 50 排查原因。",
+									unit, state, time.Now().Format("2006-01-02 15:04:05 MST"), unit))
+							acancel()
+						}
+					}
+				}
+			}
+		}
+	}()
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -868,8 +935,7 @@ func cmdReset(args []string) error {
 		choice, _ := reader.ReadString('\n')
 		switch strings.TrimSpace(choice) {
 		case "1":
-			fmt.Print("请输入新密码（留空则自动生成强随机密码）：")
-			pw, _ := reader.ReadString('\n')
+			pw := promptHiddenLine(reader, "请输入新密码（留空则自动生成强随机密码）")
 			pw = strings.TrimSpace(pw)
 			if pw == "" {
 				pw, err = config.RandomPassword(16)
@@ -877,6 +943,11 @@ func cmdReset(args []string) error {
 					return err
 				}
 				fmt.Printf("已生成新密码：%s\n", pw)
+			} else {
+				p2 := promptHiddenLine(reader, "请再次确认新密码")
+				if strings.TrimSpace(p2) != pw {
+					return errors.New("两次输入的密码不一致，已取消修改")
+				}
 			}
 			*password = pw
 		case "2":
@@ -921,7 +992,8 @@ func cmdReset(args []string) error {
 			return err
 		}
 		_ = st.DeleteAllSessions(ctx)
-		actions = append(actions, "重置密码并清空旧会话")
+		_ = st.ClearAllLockouts(ctx)
+		actions = append(actions, "重置密码、清空旧会话并解除防爆破锁定")
 	}
 	if *port > 0 {
 		if err := config.ValidatePort(*port); err != nil {

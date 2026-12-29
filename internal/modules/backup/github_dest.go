@@ -217,6 +217,21 @@ func (c *GitHubClient) UploadBackup(ctx context.Context, cfg GitHubConfig, local
 		return "", 0, initErr
 	}
 	now := time.Now().UTC()
+	f, err := os.Open(localPath)
+	if err != nil {
+		return "", 0, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return "", 0, err
+	}
+	if fi.Size() > 2*1024*1024*1024 {
+		_ = f.Close()
+		return "", 0, errors.New("备份包超过 GitHub Releases 单文件 2 GiB 上限，请改用 FTPS 或减少备份模块")
+	}
+	_ = f.Close()
+
 	tag = "backup-" + now.Format("20060102-150405")
 	assetName := filepath.Base(localPath)
 
@@ -257,27 +272,32 @@ func (c *GitHubClient) UploadBackup(ctx context.Context, cfg GitHubConfig, local
 
 	f, err := os.Open(localPath)
 	if err != nil {
+		c.deleteReleaseAndTag(ctx, cfg, rel.ID, tag)
 		return tag, 0, err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil {
+		c.deleteReleaseAndTag(ctx, cfg, rel.ID, tag)
 		return tag, 0, err
 	}
 
 	upReq, err := c.newReq(ctx, http.MethodPost, uploadURL, cfg.Token, f)
 	if err != nil {
+		c.deleteReleaseAndTag(ctx, cfg, rel.ID, tag)
 		return tag, 0, err
 	}
 	upReq.ContentLength = fi.Size()
 	upReq.Header.Set("Content-Type", "application/octet-stream")
 	upResp, err := c.client().Do(upReq)
 	if err != nil {
+		c.deleteReleaseAndTag(ctx, cfg, rel.ID, tag)
 		return tag, 0, fmt.Errorf("上传加密包至 GitHub Release 失败: %w", err)
 	}
 	upBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 1<<20))
 	_ = upResp.Body.Close()
 	if upResp.StatusCode != http.StatusCreated && upResp.StatusCode != http.StatusOK {
+		c.deleteReleaseAndTag(ctx, cfg, rel.ID, tag)
 		return tag, 0, fmt.Errorf("上传 GitHub Release 资产失败 (HTTP %d)：%s", upResp.StatusCode, extractGHError(upBody))
 	}
 
@@ -325,11 +345,16 @@ func (c *GitHubClient) appendBackupLog(ctx context.Context, cfg GitHubConfig, ro
 
 	if resp.StatusCode == http.StatusOK {
 		var fileObj struct {
-			SHA     string `json:"sha"`
-			Content string `json:"content"`
+			SHA      string `json:"sha"`
+			Size     int64  `json:"size"`
+			Encoding string `json:"encoding"`
+			Content  string `json:"content"`
 		}
 		if err := json.Unmarshal(body, &fileObj); err == nil {
 			existingSHA = fileObj.SHA
+			if fileObj.Size > 0 && (strings.EqualFold(fileObj.Encoding, "none") || strings.TrimSpace(fileObj.Content) == "") {
+				return fmt.Errorf("%s 体积过大（%d B），GitHub Contents API 未返回正文，已中止覆盖以防清空历史日志", logPath, fileObj.Size)
+			}
 			clean := strings.ReplaceAll(fileObj.Content, "\n", "")
 			if decoded, derr := base64.StdEncoding.DecodeString(clean); derr == nil {
 				existingContent = string(decoded)
@@ -458,13 +483,51 @@ func (c *GitHubClient) DownloadAsset(ctx context.Context, cfg GitHubConfig, asse
 	return out.Close()
 }
 
+func (c *GitHubClient) deleteReleaseAndTag(ctx context.Context, cfg GitHubConfig, relID int64, tag string) {
+	if relID > 0 {
+		delURL := fmt.Sprintf("%s/repos/%s/%s/releases/%d",
+			c.apiBase(), url.PathEscape(cfg.Owner), url.PathEscape(cfg.Repo), relID)
+		if req, err := c.newReq(ctx, http.MethodDelete, delURL, cfg.Token, nil); err == nil {
+			if resp, derr := c.client().Do(req); derr == nil {
+				_ = resp.Body.Close()
+			}
+		}
+	}
+	if tag != "" {
+		refURL := fmt.Sprintf("%s/repos/%s/%s/git/refs/tags/%s",
+			c.apiBase(), url.PathEscape(cfg.Owner), url.PathEscape(cfg.Repo), url.PathEscape(tag))
+		if refReq, err := c.newReq(ctx, http.MethodDelete, refURL, cfg.Token, nil); err == nil {
+			if resp, derr := c.client().Do(refReq); derr == nil {
+				_ = resp.Body.Close()
+			}
+		}
+	}
+}
+
 func (c *GitHubClient) pruneOldReleases(ctx context.Context, cfg GitHubConfig, keepCount int) (int, error) {
 	rels, err := c.listReleases(ctx, cfg)
-	if err != nil || len(rels) <= keepCount {
+	if err != nil {
 		return 0, err
 	}
+	// 仅把实际含有有效备份包资产的 Release 计入保留配额，避免空 Release 挤删正常历史备份。
+	var valid []ghRelease
+	for _, r := range rels {
+		hasAsset := false
+		for _, a := range r.Assets {
+			if strings.HasSuffix(a.Name, ArchiveSuffix) {
+				hasAsset = true
+				break
+			}
+		}
+		if hasAsset {
+			valid = append(valid, r)
+		}
+	}
+	if len(valid) <= keepCount {
+		return 0, nil
+	}
 	pruned := 0
-	for _, r := range rels[keepCount:] {
+	for _, r := range valid[keepCount:] {
 		delURL := fmt.Sprintf("%s/repos/%s/%s/releases/%d",
 			c.apiBase(), url.PathEscape(cfg.Owner), url.PathEscape(cfg.Repo), r.ID)
 		req, err := c.newReq(ctx, http.MethodDelete, delURL, cfg.Token, nil)

@@ -378,16 +378,34 @@ func RenderAria2Conf(cfg Aria2Config, sessionPath string) (string, error) {
 		return "", errors.New("RPC 密钥长度至少 8 位且不能包含换行符")
 	}
 	dlDir := strings.TrimSpace(cfg.DownloadDir)
-	if !filepath.IsAbs(dlDir) || strings.ContainsAny(dlDir, "\r\n") || strings.Contains(dlDir, "..") {
+	if !filepath.IsAbs(dlDir) || strings.ContainsAny(dlDir, "\r\n\x00") || strings.Contains(dlDir, "..") {
 		return "", errors.New("下载缓存目录必须是合法的绝对路径（如 /opt/openlist/data/temp/aria2）")
+	}
+	cleanDL := filepath.Clean(dlDir)
+	for _, forbidden := range []string{"/", "/etc", "/root", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/var/lib/vpshub", "/etc/vpshub"} {
+		if cleanDL == forbidden || (forbidden != "/" && strings.HasPrefix(cleanDL, forbidden+string(os.PathSeparator))) {
+			return "", fmt.Errorf("出于安全保护，禁止将 Aria2 下载目录设为系统路径：%s", cleanDL)
+		}
 	}
 	sess := strings.TrimSpace(sessionPath)
 	if sess == "" {
 		sess = DefaultAria2Session
 	}
+	if strings.ContainsAny(sess, "\r\n\x00") {
+		return "", errors.New("session 路径包含非法控制字符")
+	}
+	secret = strings.TrimSpace(secret)
+	if strings.ContainsAny(secret, "\r\n\x00") {
+		return "", errors.New("RPC 密钥包含非法控制字符")
+	}
 	diskCache := defaultStr(cfg.DiskCache, DefaultAria2DiskCache)
-	if !memSizeRe.MatchString(diskCache) && !strings.HasSuffix(diskCache, "M") && !strings.HasSuffix(diskCache, "K") {
-		diskCache = DefaultAria2DiskCache
+	if !memSizeRe.MatchString(diskCache) {
+		return "", fmt.Errorf("disk-cache 格式不合法：%q（仅允许如 16M 或 512K）", diskCache)
+	}
+	for _, tr := range cfg.BTTrackers {
+		if strings.ContainsAny(tr, "\r\n\x00,") {
+			return "", errors.New("bt-tracker 包含非法控制字符或逗号")
+		}
 	}
 	maxConc := clampInt(cfg.MaxConcurrentDownloads, 1, 8, DefaultAria2MaxConc)
 
@@ -426,8 +444,37 @@ func RenderAria2Conf(cfg Aria2Config, sessionPath string) (string, error) {
 	return b.String(), nil
 }
 
-// ValidateAria2Conf 检查关键安全与低配项是否齐全。
+// ValidateAria2Conf 检查关键安全与低配项是否齐全，且逐行校验防止注入附加指令或钩子。
 func ValidateAria2Conf(content string) error {
+	allowedKeys := map[string]bool{
+		"enable-rpc": true, "rpc-listen-all": true, "rpc-listen-port": true,
+		"rpc-secret": true, "rpc-allow-origin-all": true, "dir": true,
+		"input-file": true, "save-session": true, "save-session-interval": true,
+		"continue": true, "disk-cache": true, "file-allocation": true,
+		"max-concurrent-downloads": true, "max-connection-per-server": true,
+		"split": true, "min-split-size": true, "enable-dht": true,
+		"enable-dht6": true, "bt-enable-lpd": true, "bt-max-peers": true,
+		"seed-ratio": true, "seed-time": true, "bt-tracker": true,
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(content, "\n") {
+		t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		eq := strings.IndexByte(t, '=')
+		if eq <= 0 {
+			return fmt.Errorf("aria2.conf 包含非法配置行：%q", t)
+		}
+		k := strings.TrimSpace(t[:eq])
+		if !allowedKeys[k] {
+			return fmt.Errorf("aria2.conf 包含未授权配置项：%q", k)
+		}
+		if seen[k] {
+			return fmt.Errorf("aria2.conf 包含重复配置项：%q", k)
+		}
+		seen[k] = true
+	}
 	for _, must := range []string{
 		"enable-rpc=true",
 		"rpc-listen-all=false",
@@ -468,7 +515,11 @@ func (m *Manager) SaveAria2(ctx context.Context, req SaveAria2Request) (Aria2Vie
 		cfg.RPCSecret = pw
 	}
 	if strings.TrimSpace(req.DownloadDir) != "" {
-		cfg.DownloadDir = filepath.Clean(strings.TrimSpace(req.DownloadDir))
+		rawDir := strings.TrimSpace(req.DownloadDir)
+		if strings.Contains(rawDir, "..") || strings.ContainsAny(rawDir, "\r\n\x00") {
+			return Aria2View{}, errors.New("下载缓存目录包含非法路径段或控制字符")
+		}
+		cfg.DownloadDir = filepath.Clean(rawDir)
 	}
 	if strings.TrimSpace(req.DiskCache) != "" {
 		cfg.DiskCache = strings.TrimSpace(req.DiskCache)
@@ -574,7 +625,7 @@ func (m *Manager) ensureAria2Unit(ctx context.Context) error {
 			`"` + "HOME=" + homeDir + `"`,
 		},
 		ExecStart:      m.aria2Bin() + " --conf-path=" + m.aria2ConfigPath(),
-		OOMScoreAdjust: sysops.OOMScoreDrive,
+		OOMScoreAdjust: sysops.OOMScoreHeavyJob,
 		MemoryHigh:     "256M",
 		MemoryMax:      "384M",
 		Restart:        "on-failure",

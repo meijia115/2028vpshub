@@ -6,12 +6,9 @@ import (
 	"time"
 )
 
-// ComputeNextRunTime 根据定时策略计算下一次执行时间（UTC）。
+// ComputeNextRunTime 根据本地时区定时策略计算下一次执行时间（统一返回 UTC）。
 func ComputeNextRunTime(cfg Config, now time.Time) time.Time {
-	loc := now.Location()
-	if loc == nil {
-		loc = time.Local
-	}
+	loc := time.Local
 	n := now.In(loc)
 
 	switch cfg.ScheduleMode {

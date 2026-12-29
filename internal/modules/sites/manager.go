@@ -347,6 +347,9 @@ func (m *Manager) SaveSite(ctx context.Context, req SaveSiteRequest) (store.Site
 		}
 		rec.ProxyTemplate = tpl.ID
 		rec.IsPanel = tpl.IsPanel
+		if rec.IsPanel && m.isXraySelfStealDomain(rec.Domain) {
+			return store.SiteRecord{}, "", fmt.Errorf("域名 %s 当前正被 Xray 443 用作自偷伪装目标，不可直接绑定为面板入口（请先在「代理与分流」切换伪装目标）", rec.Domain)
+		}
 		rec.ProxyUpstream = strings.TrimSpace(req.ProxyUpstream)
 		if rec.ProxyUpstream == "" {
 			rec.ProxyUpstream = tpl.DefaultUpstream
@@ -450,6 +453,9 @@ func (m *Manager) DeleteSite(ctx context.Context, id int64, removeFiles bool, ac
 	if err != nil {
 		return err
 	}
+	if target.IsPanel {
+		return errors.New("当前站点已绑定为面板 HTTPS 访问入口（is_panel=true），禁止直接删除以防锁死；如需解除请先在「系统与安全」恢复 IP 访问并解绑域名")
+	}
 	currentSites, err := m.Store.ListSites(ctx)
 	if err != nil {
 		return err
@@ -520,6 +526,16 @@ func (m *Manager) applyCaddyfile(sites []store.SiteRecord) error {
 			if err := cmd.Run(); err != nil {
 				return fmt.Errorf("caddy validate 校验失败: %s", strings.TrimSpace(buf.String()))
 			}
+			// 通过 caddy adapt 复核渲染后的 JSON AST，确保持续满足 auto_https off 红线。
+			adaptCmd := exec.Command(caddyBin, "adapt", "--config", tmpPath, "--adapter", "caddyfile")
+			var adaptOut, adaptErr bytes.Buffer
+			adaptCmd.Stdout = &adaptOut
+			adaptCmd.Stderr = &adaptErr
+			if err := adaptCmd.Run(); err == nil {
+				if verr := verifyAdaptedCaddyJSON(adaptOut.Bytes()); verr != nil {
+					return verr
+				}
+			}
 			return nil
 		}
 	}
@@ -545,6 +561,74 @@ func (m *Manager) applyCaddyfile(sites []store.SiteRecord) error {
 		Validate: validateFn,
 		Reload:   reloadFn,
 	})
+}
+
+func (m *Manager) isXraySelfStealDomain(domain string) bool {
+	raw, err := os.ReadFile(m.xrayConfigPath())
+	if err != nil {
+		return false
+	}
+	var cfg struct {
+		Inbounds []struct {
+			Port           int `json:"port"`
+			StreamSettings struct {
+				RealitySettings struct {
+					Target      string   `json:"target"`
+					Dest        string   `json:"dest"`
+					Xver        int      `json:"xver"`
+					ServerNames []string `json:"serverNames"`
+				} `json:"realitySettings"`
+			} `json:"streamSettings"`
+		} `json:"inbounds"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return false
+	}
+	for _, inb := range cfg.Inbounds {
+		if inb.Port != 443 {
+			continue
+		}
+		rs := inb.StreamSettings.RealitySettings
+		target := strings.TrimSpace(rs.Target)
+		if target == "" {
+			target = strings.TrimSpace(rs.Dest)
+		}
+		if target == "127.0.0.1:8443" && (rs.Xver == 1 || rs.Xver == 2) {
+			for _, sn := range rs.ServerNames {
+				if strings.EqualFold(strings.TrimSpace(sn), domain) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func verifyAdaptedCaddyJSON(raw []byte) error {
+	var parsed struct {
+		Apps struct {
+			TLS  json.RawMessage `json:"tls"`
+			HTTP struct {
+				Servers map[string]struct {
+					AutoHTTPS *struct {
+						Disabled bool `json:"disabled"`
+					} `json:"auto_https"`
+				} `json:"servers"`
+			} `json:"http"`
+		} `json:"apps"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return fmt.Errorf("解析 Caddy JSON AST 失败: %w", err)
+	}
+	for name, srv := range parsed.Apps.HTTP.Servers {
+		if srv.AutoHTTPS == nil || !srv.AutoHTTPS.Disabled {
+			return fmt.Errorf("安全红线拦截：server %s 未禁用 auto_https", name)
+		}
+	}
+	if strings.Contains(string(parsed.Apps.TLS), `"automation"`) {
+		return errors.New("安全红线拦截：禁止 Caddy 配置自动证书申请策略")
+	}
+	return nil
 }
 
 func writeDefaultIndexIfEmpty(rootDir, domain, mode string) error {

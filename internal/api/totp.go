@@ -71,20 +71,27 @@ func ComputeTOTPCode(secret string, at time.Time) (string, error) {
 
 // VerifyTOTPCode 允许前后各 1 个时间窗口（±30s）容差，防止 VPS 与手机轻微时钟偏移。
 func VerifyTOTPCode(secret, code string, now time.Time) bool {
+	ok, _ := VerifyTOTPCodeWithStep(secret, code, now)
+	return ok
+}
+
+// VerifyTOTPCodeWithStep 校验动态码并返回命中的 TOTP 时间步长，便于防重放。
+func VerifyTOTPCodeWithStep(secret, code string, now time.Time) (bool, int64) {
 	c := strings.TrimSpace(code)
 	if len(c) != totpDigits {
-		return false
+		return false, 0
 	}
+	baseStep := now.Unix() / totpPeriod
 	for _, skew := range []int{-1, 0, 1} {
 		expected, err := ComputeTOTPCode(secret, now.Add(time.Duration(skew*totpPeriod)*time.Second))
 		if err != nil {
-			return false
+			return false, 0
 		}
 		if subtle.ConstantTimeCompare([]byte(expected), []byte(c)) == 1 {
-			return true
+			return true, baseStep + int64(skew)
 		}
 	}
-	return false
+	return false, 0
 }
 
 // GenerateRecoveryCodes 生成一次性应急恢复码（明文返回用户保存一次，数据库只存 SHA-256 哈希）。
@@ -113,6 +120,15 @@ func GenerateRecoveryCodes(n int) (plain []string, hashes []string, err error) {
 
 func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 	sess := currentSession(r)
+	_, _, enabled, err := s.store.GetTOTPSecrets(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取 2FA 状态失败")
+		return
+	}
+	if enabled {
+		writeError(w, http.StatusBadRequest, "当前已启用 2FA，如需更换密钥请先验证并关闭当前 2FA")
+		return
+	}
 	secret, err := GenerateTOTPSecret()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "生成 2FA 密钥失败")
@@ -140,6 +156,16 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTOTPVerifyEnable(w http.ResponseWriter, r *http.Request) {
 	sess := currentSession(r)
+	clientIP := extractClientIP(r)
+	settings, err := s.store.LoadSettings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取面板配置失败")
+		return
+	}
+	if lock, lerr := s.store.GetLockout(r.Context(), clientIP); lerr == nil && lock.Locked {
+		writeError(w, http.StatusTooManyRequests, "尝试过于频繁，请稍后再试")
+		return
+	}
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -147,9 +173,13 @@ func (s *Server) handleTOTPVerifyEnable(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "请求参数格式错误")
 		return
 	}
-	_, pending, _, err := s.store.GetTOTPSecrets(r.Context())
+	_, pending, enabled, err := s.store.GetTOTPSecrets(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取待验证密钥失败")
+		return
+	}
+	if enabled {
+		writeError(w, http.StatusBadRequest, "当前已启用 2FA，请先验证关闭后再重新绑定")
 		return
 	}
 	if pending == "" {
@@ -157,9 +187,11 @@ func (s *Server) handleTOTPVerifyEnable(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !VerifyTOTPCode(pending, req.Code, time.Now()) {
+		_, _ = s.store.RecordLoginFailure(r.Context(), clientIP, settings.MaxLoginFailures, settings.LockoutMinutes)
 		writeError(w, http.StatusBadRequest, "动态码校验失败，2FA 尚未启用，请确认手机时间准确后重试")
 		return
 	}
+	_ = s.store.ResetLoginFailures(r.Context(), clientIP)
 	plainCodes, hashedCodes, err := GenerateRecoveryCodes(recoveryNum)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "生成一次性应急恢复码失败")
@@ -180,6 +212,16 @@ func (s *Server) handleTOTPVerifyEnable(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 	sess := currentSession(r)
+	clientIP := extractClientIP(r)
+	settings, err := s.store.LoadSettings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取面板配置失败")
+		return
+	}
+	if lock, lerr := s.store.GetLockout(r.Context(), clientIP); lerr == nil && lock.Locked {
+		writeError(w, http.StatusTooManyRequests, "验证失败次数过多，请稍后再试")
+		return
+	}
 	var req struct {
 		CurrentPassword string `json:"current_password"`
 		Code            string `json:"code"`
@@ -195,6 +237,8 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !store.VerifyPassword(req.CurrentPassword, hash) {
+		_, _ = s.store.RecordLoginFailure(r.Context(), clientIP, settings.MaxLoginFailures, settings.LockoutMinutes)
+		_ = s.audit.Log(r.Context(), sess.Username, clientIP, "security", "totp_disable_failed", "关闭 2FA 时当前密码校验失败")
 		writeError(w, http.StatusUnauthorized, "当前管理员密码不正确")
 		return
 	}
@@ -215,10 +259,13 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !ok {
+			_, _ = s.store.RecordLoginFailure(r.Context(), clientIP, settings.MaxLoginFailures, settings.LockoutMinutes)
+			_ = s.audit.Log(r.Context(), sess.Username, clientIP, "security", "totp_disable_failed", "关闭 2FA 时动态码/恢复码校验失败")
 			writeError(w, http.StatusUnauthorized, "关闭 2FA 需要提供正确的动态码或应急恢复码")
 			return
 		}
 	}
+	_ = s.store.ResetLoginFailures(r.Context(), clientIP)
 	if err := s.store.DisableTOTP(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "关闭 2FA 失败")
 		return

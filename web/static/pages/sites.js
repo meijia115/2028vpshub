@@ -1,5 +1,5 @@
 import { apiDelete, apiGet, apiPost, apiPut, apiUpload } from "../api.js";
-import { bindAdvPanels, copyText, esc, formatBytes, openModal, toast } from "../ui.js";
+import { bindAdvPanels, copyText, esc, formatBytes, openModal, svgIcon, toast } from "../ui.js";
 import { mountCertsSection } from "./certs.js";
 
 function modeBadge(site) {
@@ -52,7 +52,11 @@ function renderHeaderActions(el, actions) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `btn btn-sm ${a.className || ""}`.trim();
-    btn.textContent = a.label;
+    if (a.icon) {
+      btn.innerHTML = `${svgIcon(a.icon)} ${esc(a.label)}`;
+    } else {
+      btn.textContent = a.label;
+    }
     btn.disabled = Boolean(a.disabled);
     btn.addEventListener("click", a.onClick);
     el.appendChild(btn);
@@ -74,7 +78,7 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
   if (typeof onRegisterActions === "function") {
     onRegisterActions([
       { label: "查看 Caddyfile", onClick: () => openCaddyfileDrawer() },
-      { label: "↻ 刷新", onClick: () => loadData(true) },
+      { label: "刷新", icon: "refresh", onClick: () => loadData(true) },
       { label: "+ 新建站点", className: "btn-primary", onClick: () => openSiteModal(null) },
     ]);
   }
@@ -116,7 +120,7 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
         <div class="alert info m2-banner">
           <div>
             <strong>尚未检测到可用 SSL 证书</strong>
-            <div class="field-hint" style="margin-top:3px">Caddy 全局关闭自动申请证书，新建站点前请先前往「2. 证书管理」为域名签发证书（支持泛域名复用）。</div>
+            <div class="field-hint" style="margin-top:3px">新建站点前请先前往「2. 证书管理」为域名签发证书（支持泛域名复用）。</div>
           </div>
           <button type="button" class="btn btn-sm btn-primary" id="site-goto-certs">去申请 SSL 证书</button>
         </div>
@@ -161,7 +165,7 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
                   return `
                     <tr>
                       <td>
-                        <a href="https://${esc(s.domain)}" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600;text-decoration:none">${esc(s.domain)}</a>
+                        <a href="https://${esc(s.domain)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-weight:600;text-decoration:none">${esc(s.domain)}</a>
                         ${s.is_panel ? `<div class="td-muted" style="font-size:11px">已同步面板绑定域名</div>` : ""}
                       </td>
                       <td>
@@ -271,6 +275,8 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
     const canDelFiles = site.mode === "static" || site.mode === "php";
     const box = openModal({
       title: `删除站点：${site.domain}`,
+      size: "sm",
+      closeOnBackdrop: false,
       bodyHTML: `
         <p style="margin:0 0 12px">系统将从 Caddyfile 中移除该站点并校验后原子重载，其他站点不受影响。</p>
         ${
@@ -287,8 +293,10 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
         {
           label: "确认删除",
           className: "btn-danger",
-          onClick: async (close) => {
+          onClick: async (close, delBtn, btnRefs) => {
             const rm = Boolean(box.querySelector("#sd-rm-files")?.checked);
+            delBtn.disabled = true;
+            if (btnRefs?.[0]) btnRefs[0].disabled = true;
             try {
               await apiDelete(`/api/sites/${site.id}?remove_files=${rm ? "true" : "false"}`);
               toast(`已删除站点 ${site.domain}`, "ok");
@@ -296,6 +304,8 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
               await loadData(false);
             } catch (err) {
               toast(`删除失败：${err.message}`, "danger", 5000);
+              delBtn.disabled = false;
+              if (btnRefs?.[0]) btnRefs[0].disabled = false;
             }
           },
         },
@@ -306,6 +316,7 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
   function openUploadModal(site) {
     const box = openModal({
       title: `上传网站压缩包解压 — ${site.domain}`,
+      size: "md",
       closeOnBackdrop: false,
       bodyHTML: `
         <div class="alert info" style="margin-bottom:12px">
@@ -326,7 +337,7 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
         {
           label: "开始上传并安全解压",
           className: "btn-primary",
-          onClick: async (close) => {
+          onClick: async (close, btn, btnRefs) => {
             const inp = box.querySelector("#su-file");
             const file = inp?.files?.[0];
             if (!file) {
@@ -337,8 +348,8 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
             if (status) status.textContent = `正在上传 ${file.name}（${formatBytes(file.size)}）并执行安全校验解压...`;
             const fd = new FormData();
             fd.append("file", file);
-            const btn = document.querySelector("#modal-root .btn-primary");
-            if (btn) btn.disabled = true;
+            btn.disabled = true;
+            if (btnRefs?.[0]) btnRefs[0].disabled = true;
             try {
               const res = await apiUpload(`/api/sites/${site.id}/upload`, fd);
               const r = res.result || {};
@@ -348,7 +359,8 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
             } catch (err) {
               toast(`上传解压被拦截或失败：${err.message}`, "danger", 6000);
               if (status) status.innerHTML = `<span style="color:var(--danger)">${esc(err.message)}</span>`;
-              if (btn) btn.disabled = false;
+              btn.disabled = false;
+              if (btnRefs?.[0]) btnRefs[0].disabled = false;
             }
           },
         },
@@ -366,6 +378,7 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
 
     const box = openModal({
       title: existing ? `编辑站点：${existing.domain}` : "新建网站 / 绑定内部服务反代",
+      size: "lg",
       closeOnBackdrop: false,
       bodyHTML: `
         <div class="field">
@@ -497,7 +510,7 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
         {
           label: existing ? "保存并校验重载" : "创建并校验重载",
           className: "btn-primary",
-          onClick: async (close) => {
+          onClick: async (close, btn, btnRefs) => {
             const payload = {
               domain: box.querySelector("#sm-domain").value.trim(),
               mode,
@@ -516,11 +529,9 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
               proxy_insecure_skip_verify: Boolean(box.querySelector("#sm-p-skip-tls")?.checked),
               proxy_headers: parseHeadersText(box.querySelector("#sm-p-headers")?.value || ""),
             };
-            const btn = document.querySelector("#modal-root .btn-primary");
-            if (btn) {
-              btn.disabled = true;
-              btn.textContent = "正在校验并重载...";
-            }
+            btn.disabled = true;
+            btn.textContent = "正在校验并重载...";
+            if (btnRefs?.[0]) btnRefs[0].disabled = true;
             try {
               const res = existing
                 ? await apiPut(`/api/sites/${existing.id}`, payload)
@@ -533,10 +544,9 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
               await loadData(false);
             } catch (err) {
               toast(`保存失败（未破坏线上配置）：${err.message}`, "danger", 6000);
-              if (btn) {
-                btn.disabled = false;
-                btn.textContent = existing ? "保存并校验重载" : "创建并校验重载";
-              }
+              btn.disabled = false;
+              btn.textContent = existing ? "保存并校验重载" : "创建并校验重载";
+              if (btnRefs?.[0]) btnRefs[0].disabled = false;
             }
           },
         },
@@ -608,7 +618,7 @@ function mountSitesListTab(container, { navigate, onSwitchTab, onRegisterActions
       <div class="as-drawer-backdrop" id="cf-dr-bg"></div>
       <div class="as-drawer">
         <div class="as-drawer-head">
-          <h3>当前 Caddyfile 配置预览（v2.11.9）</h3>
+          <h3>当前 Caddyfile 配置预览</h3>
           <div class="btn-group">
             <button type="button" class="btn btn-sm" id="cf-dr-copy">复制配置</button>
             <button type="button" class="btn btn-sm" id="cf-dr-close">关闭</button>
@@ -648,7 +658,7 @@ export function renderSitesPage(container, { navigate, initialTab = "dns", onTab
     <div class="page-header">
       <div>
         <h1>网站与证书</h1>
-        <p class="page-desc">按顺序完成：DNS API 凭证归档 → acme.sh 签发证书 → Caddy v2.11.9 建站与反代（127.0.0.1:8443 原生还原真实访客 IP）。</p>
+        <p class="page-desc">按顺序完成：DNS API 凭证归档 → acme.sh 签发证书 → Caddy 建站与反向代理（自动还原真实访客 IP）。</p>
       </div>
       <div class="header-actions" id="sites-header-actions"></div>
     </div>

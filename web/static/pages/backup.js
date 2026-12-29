@@ -1,5 +1,5 @@
 import { apiGet, apiPost, apiPut } from "../api.js";
-import { bindAdvPanels, esc, toast } from "../ui.js";
+import { bindAdvPanels, closeModal, copyText, esc, openModal, svgIcon, toast } from "../ui.js";
 
 function fmtBytes(n) {
   const v = Number(n || 0);
@@ -17,10 +17,10 @@ function fmtTime(iso) {
 }
 
 function statusBadge(st) {
-  if (st === "ok" || st === "succeeded") return `<span class="badge badge-ok">成功</span>`;
-  if (st === "partial" || st === "warn") return `<span class="badge badge-warn">警告</span>`;
-  if (st === "failed") return `<span class="badge badge-danger">失败</span>`;
-  if (st === "running") return `<span class="badge badge-info">进行中</span>`;
+  if (st === "ok" || st === "succeeded") return `<span class="badge ok">成功</span>`;
+  if (st === "partial" || st === "warn") return `<span class="badge warn">警告</span>`;
+  if (st === "failed") return `<span class="badge danger">失败</span>`;
+  if (st === "running") return `<span class="badge accent">进行中</span>`;
   return `<span class="badge">${esc(st || "未知")}</span>`;
 }
 
@@ -63,10 +63,10 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
     <div class="page-header">
       <div>
         <h1>加密备份与还原</h1>
-        <p class="page-desc">原生纯 Go SQLite 在线热备 + 流式 1 MiB AES-256-GCM 加密打包，支持 GitHub 私有仓库与 Alwaysdata FTPS 多地备份及新机一键搬家。</p>
+        <p class="page-desc">内置 SQLite 在线热备与流式 AES-256-GCM 加密打包，支持 GitHub 私有仓库与 FTP / FTPS 异地备份及换机还原。</p>
       </div>
       <div class="header-actions">
-        <button type="button" class="btn btn-sm" id="bk-refresh">↻ 刷新状态</button>
+        <button type="button" class="btn btn-sm" id="bk-refresh">${svgIcon("refresh")} 刷新状态</button>
         <button type="button" class="btn btn-primary btn-sm" id="bk-run-now">立即执行加密备份</button>
       </div>
     </div>
@@ -75,7 +75,6 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
       <button type="button" class="pill-tab ${activeTab === "restore" ? "active" : ""}" role="tab" data-bk-tab="restore" aria-selected="${activeTab === "restore"}">换机还原与历史</button>
     </div>
     <div id="bk-root"><div class="card"><span class="td-muted">正在加载备份配置与状态...</span></div></div>
-    <div id="bk-modal-root"></div>
   `;
 
   function setTab(tab) {
@@ -119,7 +118,7 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
     }
   }
 
-  async function pollTask(taskId) {
+  async function pollTask(taskId, errCount = 0) {
     stopPoll();
     try {
       const res = await apiGet(`/api/backup/tasks/${encodeURIComponent(taskId)}`, { skipAuthRedirect: false });
@@ -131,7 +130,7 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
         if (t.report) lastRestoreReport = t.report;
         updateTaskBanner(t);
         if (t.state === "running") {
-          pollTimer = setTimeout(() => pollTask(taskId), 1200);
+          pollTimer = setTimeout(() => pollTask(taskId, 0), 1200);
         } else {
           if (t.state === "succeeded") {
             toast(t.kind === "restore" ? "还原任务已完成" : "加密备份已完成", "ok", 4000);
@@ -144,7 +143,7 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
                 if (retryRes.task) {
                   snap.active_task = retryRes.task;
                   updateTaskBanner(retryRes.task);
-                  pollTask(retryRes.task.id);
+                  pollTask(retryRes.task.id, 0);
                 }
                 toast(`已按您的确认临时切换到 ${t.suggested_fallback} 并重新发起还原`, "info", 4000);
               } catch (retryErr) {
@@ -158,7 +157,12 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
         }
       }
     } catch {
-      // ignore transient poll errors
+      if (disposed) return;
+      if (errCount < 5) {
+        pollTimer = setTimeout(() => pollTask(taskId, errCount + 1), 2200);
+      } else {
+        toast("任务进度查询连续失败，请点击「刷新状态」核对结果", "warn", 5000);
+      }
     }
   }
 
@@ -174,25 +178,29 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
           ${statusBadge(t.state)}
         </div>
         <div style="margin-top:6px;background:rgba(255,255,255,.08);height:6px;border-radius:3px;overflow:hidden;">
-          <div style="width:${Math.min(100, Math.max(4, Number(t.progress || 0)))}%;height:100%;background:var(--accent-blue, #58a6ff);"></div>
+          <div style="width:${Math.min(100, Math.max(4, Number(t.progress || 0)))}%;height:100%;background:var(--accent);"></div>
         </div>
-        ${logs ? `<pre style="margin-top:8px;max-height:160px;overflow:auto;font-size:12px;white-space:pre-wrap;color:var(--fg-muted);">${esc(logs)}</pre>` : ""}
+        ${logs ? `<pre style="margin-top:8px;max-height:160px;overflow:auto;font-size:12px;white-space:pre-wrap;color:var(--text-muted);">${esc(logs)}</pre>` : ""}
       </div>
     `;
   }
 
   async function runBackupNow() {
+    const btn = container.querySelector("#bk-run-now");
+    if (btn) btn.disabled = true;
     try {
       const res = await apiPost("/api/backup/run", {});
       if (res.task) {
         if (!snap) snap = {};
         snap.active_task = res.task;
         updateTaskBanner(res.task);
-        pollTask(res.task.id);
+        pollTask(res.task.id, 0);
       }
       toast("已发起加密备份任务", "info");
     } catch (err) {
       toast(err.message || "无法启动备份任务", "danger", 5000);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -237,114 +245,114 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
     };
   }
 
-  function closeModal() {
-    const m = document.getElementById("bk-modal-root");
-    if (m) m.innerHTML = "";
-  }
-
   function showSourceSwitchModal(task, onConfirm) {
-    const root = document.getElementById("bk-modal-root");
-    if (!root) return;
-    root.innerHTML = `
-      <div class="modal-backdrop" style="position:fixed;inset:0;background:rgba(0,0,0,.68);z-index:1000;display:flex;align-items:center;justify-content:center;padding:12px;">
-        <div class="card" style="width:min(480px,96vw);max-height:90vh;overflow-y:auto;">
-          <h3 style="margin-top:0;">确认临时切换软件下载源</h3>
-          <div class="alert warn" style="margin:10px 0;">
-            ${esc(task.message || "补装缺失软件时首选下载源不可达，系统已停止并等待您的明确确认。")}
-          </div>
-          <p class="td-muted" style="font-size:13px;">
-            失败源：<code>${esc(task.failed_source || "未知")}</code> → 建议临时切换至：<code>${esc(task.suggested_fallback || "")}</code>。
-            不会修改您的默认首选源配置，仅对本次换机补装生效。
-          </p>
-          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
-            <button type="button" class="btn btn-sm" id="bk-src-cancel">取消</button>
-            <button type="button" class="btn btn-primary btn-sm" id="bk-src-ok">确认临时切换并重试</button>
-          </div>
+    openModal({
+      title: "确认临时切换软件下载源",
+      size: "sm",
+      closeOnBackdrop: false,
+      bodyHTML: `
+        <div class="alert warn" style="margin-bottom:10px;">
+          ${esc(task.message || "补装缺失软件时首选下载源不可达，系统已停止并等待您的明确确认。")}
         </div>
-      </div>
-    `;
-    document.getElementById("bk-src-cancel")?.addEventListener("click", closeModal);
-    document.getElementById("bk-src-ok")?.addEventListener("click", () => {
-      closeModal();
-      onConfirm();
+        <p class="td-muted" style="font-size:13px;margin:0;">
+          失败源：<code>${esc(task.failed_source || "未知")}</code> → 建议临时切换至：<code>${esc(task.suggested_fallback || "")}</code>。
+          不会修改您的默认首选源配置，仅对本次换机补装生效。
+        </p>
+      `,
+      footerButtons: [
+        { label: "取消" },
+        {
+          label: "确认临时切换并重试",
+          className: "btn-primary",
+          onClick: (close, btn) => {
+            btn.disabled = true;
+            close();
+            onConfirm();
+          },
+        },
+      ],
     });
   }
 
   function showPasswordConfirmModal(newPassword, onConfirmed) {
-    const root = document.getElementById("bk-modal-root");
-    if (!root) return;
-    root.innerHTML = `
-      <div class="modal-backdrop" style="position:fixed;inset:0;background:rgba(0,0,0,.68);z-index:1000;display:flex;align-items:center;justify-content:center;padding:12px;">
-        <div class="card" style="width:min(460px,96vw);max-height:90vh;overflow-y:auto;">
-          <h3 style="margin-top:0;">⚠️ 备份密码二次确认（防遗忘提醒）</h3>
-          <div class="alert warn" style="margin:10px 0;">
-            备份包采用强加密 <strong>Argon2id + AES-256-GCM</strong>。<strong>一旦遗忘此密码，任何人都无法解密还原您的数据。</strong>请务必立即离线抄录保存！
-          </div>
-          <label class="form-label">请再次输入相同的备份密码</label>
-          <input type="password" class="input" id="bk-pw-confirm-input" placeholder="再次输入以核对" autocomplete="new-password" />
-          <label style="display:flex;gap:8px;align-items:flex-start;margin-top:12px;font-size:13px;cursor:pointer;">
-            <input type="checkbox" id="bk-pw-offline-ack" style="margin-top:3px;" />
-            <span>我已将本次备份加密密码离线抄录保存，知晓遗忘后将永久无法解密备份包。</span>
-          </label>
-          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
-            <button type="button" class="btn btn-sm" id="bk-pw-cancel">取消</button>
-            <button type="button" class="btn btn-primary btn-sm" id="bk-pw-ok">确认并保存</button>
-          </div>
+    const box = openModal({
+      title: "备份密码二次确认（防遗忘提醒）",
+      size: "sm",
+      closeOnBackdrop: false,
+      bodyHTML: `
+        <div class="alert warn" style="margin-bottom:12px;">
+          备份包采用强加密 <strong>Argon2id + AES-256-GCM</strong>。<strong>一旦遗忘此密码，任何人都无法解密还原您的数据。</strong>请务必立即离线抄录保存！
         </div>
-      </div>
-    `;
-    document.getElementById("bk-pw-cancel")?.addEventListener("click", closeModal);
-    document.getElementById("bk-pw-ok")?.addEventListener("click", () => {
-      const again = document.getElementById("bk-pw-confirm-input")?.value || "";
-      const ack = Boolean(document.getElementById("bk-pw-offline-ack")?.checked);
-      if (again !== newPassword) {
-        toast("两次输入的备份密码不一致，请重新核对", "danger");
-        return;
-      }
-      if (!ack) {
-        toast("请先勾选确认已离线抄录备份密码", "warn");
-        return;
-      }
-      closeModal();
-      onConfirmed();
+        <div class="field">
+          <label for="bk-pw-confirm-input">请再次输入相同的备份密码</label>
+          <input type="password" class="input" id="bk-pw-confirm-input" placeholder="再次输入以核对" autocomplete="new-password" />
+        </div>
+        <label style="display:flex;gap:8px;align-items:flex-start;margin-top:8px;font-size:13px;cursor:pointer;">
+          <input type="checkbox" id="bk-pw-offline-ack" style="width:auto;margin-top:3px;" />
+          <span>我已将本次备份加密密码离线抄录保存，知晓遗忘后将永久无法解密备份包。</span>
+        </label>
+      `,
+      footerButtons: [
+        { label: "取消" },
+        {
+          label: "确认并保存",
+          className: "btn-primary",
+          onClick: async (close, btn) => {
+            const again = box.querySelector("#bk-pw-confirm-input")?.value || "";
+            const ack = Boolean(box.querySelector("#bk-pw-offline-ack")?.checked);
+            if (again !== newPassword) {
+              toast("两次输入的备份密码不一致，请重新核对", "danger");
+              return;
+            }
+            if (!ack) {
+              toast("请先勾选确认已离线抄录备份密码", "warn");
+              return;
+            }
+            btn.disabled = true;
+            close();
+            await onConfirmed();
+          },
+        },
+      ],
     });
   }
 
   function openFTPDirPicker(ftpCfg, onPick) {
-    const root = document.getElementById("bk-modal-root");
-    if (!root) return;
     let curDir = ftpCfg.remote_dir || "/";
-
-    root.innerHTML = `
-      <div class="modal-backdrop" style="position:fixed;inset:0;background:rgba(0,0,0,.68);z-index:1000;display:flex;align-items:center;justify-content:center;padding:12px;">
-        <div class="card" style="width:min(540px,96vw);max-height:90vh;overflow-y:auto;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <h3 style="margin:0;">选择远端 FTP/FTPS 备份目录</h3>
-            <button type="button" class="btn btn-sm" id="bk-ftp-close">关闭</button>
-          </div>
-          <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap;">
-            <button type="button" class="btn btn-sm" id="bk-ftp-up">↑ 上一级</button>
-            <code id="bk-ftp-cur" style="flex:1;min-width:140px;word-break:break-all;padding:4px 8px;background:#0d1117;border:1px solid #30363d;border-radius:6px;">${esc(curDir)}</code>
-            <button type="button" class="btn btn-sm" id="bk-ftp-refresh-dir">↻ 刷新</button>
-          </div>
-          <div id="bk-ftp-dir-list" style="margin-top:10px;border:1px solid #30363d;border-radius:6px;min-height:140px;max-height:260px;overflow-y:auto;padding:6px;">
-            <span class="td-muted">正在读取远端目录...</span>
-          </div>
-          <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
-            <input type="text" class="input" id="bk-ftp-newdir" placeholder="输入新建子目录名（如 vpshub）" style="flex:1;min-width:160px;" />
-            <button type="button" class="btn btn-sm" id="bk-ftp-mkdir">+ 新建目录</button>
-          </div>
-          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
-            <button type="button" class="btn btn-sm" id="bk-ftp-cancel">取消</button>
-            <button type="button" class="btn btn-primary btn-sm" id="bk-ftp-select">选定当前目录</button>
-          </div>
+    const box = openModal({
+      title: "选择远端 FTP/FTPS 备份目录",
+      size: "md",
+      closeOnBackdrop: false,
+      bodyHTML: `
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm" id="bk-ftp-up">↑ 上一级</button>
+          <code id="bk-ftp-cur" class="mono" style="flex:1;min-width:140px;word-break:break-all;padding:6px 8px;background:var(--bg-inset);border:1px solid var(--border);border-radius:6px;">${esc(curDir)}</code>
+          <button type="button" class="btn btn-sm" id="bk-ftp-refresh-dir">${svgIcon("refresh")} 刷新</button>
         </div>
-      </div>
-    `;
+        <div id="bk-ftp-dir-list" style="margin-top:10px;border:1px solid var(--border);border-radius:6px;min-height:140px;max-height:260px;overflow-y:auto;padding:6px;background:var(--bg-inset);">
+          <span class="td-muted">正在读取远端目录...</span>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
+          <input type="text" class="input" id="bk-ftp-newdir" placeholder="输入新建子目录名（如 vpshub）" style="flex:1;min-width:160px;" />
+          <button type="button" class="btn btn-sm" id="bk-ftp-mkdir">+ 新建目录</button>
+        </div>
+      `,
+      footerButtons: [
+        { label: "取消" },
+        {
+          label: "选定当前目录",
+          className: "btn-primary",
+          onClick: (close) => {
+            close();
+            onPick(curDir);
+          },
+        },
+      ],
+    });
 
     async function loadDir(target) {
-      const listEl = document.getElementById("bk-ftp-dir-list");
-      const curEl = document.getElementById("bk-ftp-cur");
+      const listEl = box.querySelector("#bk-ftp-dir-list");
+      const curEl = box.querySelector("#bk-ftp-cur");
       if (listEl) listEl.innerHTML = `<span class="td-muted">正在读取 ${esc(target)} ...</span>`;
       try {
         const res = await apiPost("/api/backup/ftp/dirs", { ftp: ftpCfg, dir: target });
@@ -358,7 +366,7 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
         }
         listEl.innerHTML = dirs.map((d) => `
           <button type="button" class="btn btn-sm bk-dir-item" data-path="${esc(d.path)}" style="width:100%;justify-content:flex-start;margin-bottom:4px;text-align:left;">
-            📁 ${esc(d.name)}
+            ${esc(d.name)}/
           </button>
         `).join("");
         listEl.querySelectorAll(".bk-dir-item").forEach((b) => {
@@ -369,29 +377,28 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
       }
     }
 
-    document.getElementById("bk-ftp-close")?.addEventListener("click", closeModal);
-    document.getElementById("bk-ftp-cancel")?.addEventListener("click", closeModal);
-    document.getElementById("bk-ftp-refresh-dir")?.addEventListener("click", () => loadDir(curDir));
-    document.getElementById("bk-ftp-up")?.addEventListener("click", () => {
+    box.querySelector("#bk-ftp-refresh-dir")?.addEventListener("click", () => loadDir(curDir));
+    box.querySelector("#bk-ftp-up")?.addEventListener("click", () => {
       if (curDir === "/" || !curDir) return loadDir("/");
       const parent = curDir.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/";
       loadDir(parent);
     });
-    document.getElementById("bk-ftp-mkdir")?.addEventListener("click", async () => {
-      const name = (document.getElementById("bk-ftp-newdir")?.value || "").trim();
+    const mkdirBtn = box.querySelector("#bk-ftp-mkdir");
+    mkdirBtn?.addEventListener("click", async () => {
+      const name = (box.querySelector("#bk-ftp-newdir")?.value || "").trim();
       if (!name) return toast("请输入要新建的目录名", "warn");
+      mkdirBtn.disabled = true;
       try {
         const res = await apiPost("/api/backup/ftp/mkdir", { ftp: ftpCfg, parent: curDir, name });
         toast(res.message || "目录已创建", "ok");
-        document.getElementById("bk-ftp-newdir").value = "";
+        const newInp = box.querySelector("#bk-ftp-newdir");
+        if (newInp) newInp.value = "";
         await loadDir(res.created || curDir);
       } catch (err) {
         toast(err.message || "创建目录失败", "danger");
+      } finally {
+        mkdirBtn.disabled = false;
       }
-    });
-    document.getElementById("bk-ftp-select")?.addEventListener("click", () => {
-      closeModal();
-      onPick(curDir);
     });
 
     loadDir(curDir);
@@ -417,8 +424,8 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
     const warns = (report.warnings || []).map((w) => `<li>${esc(w)}</li>`).join("");
 
     return `
-      <div class="card" style="margin-top:14px;border-color:#238636;">
-        <h3 style="margin-top:0;">✅ 还原完成自检报告 &amp; 换机收尾 DNS 清单</h3>
+      <div class="card" style="margin-top:14px;border-color:var(--ok);">
+        <h3 style="margin-top:0;">还原完成自检报告 &amp; 换机收尾 DNS 清单</h3>
         <p class="td-muted" style="margin:6px 0 12px;">
           备份包：<code>${esc(report.archive_name)}</code> ｜
           旧 IP：<code>${esc(report.old_ip || "未记录")}</code> → 新机 IPv4：<code>${esc(report.new_ip || "未探测")}</code>
@@ -428,15 +435,15 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
         ${warns ? `<div class="alert warn" style="margin-bottom:10px;"><strong>注意事项：</strong><ul style="margin:4px 0 0 18px;">${warns}</ul></div>` : ""}
         ${checks ? `
           <h4 style="margin:12px 0 6px;">服务状态逐项自检</h4>
-          <div class="table-wrap"><table class="table"><thead><tr><th>服务</th><th>状态</th><th>说明</th></tr></thead><tbody>${checks}</tbody></table></div>
+          <div class="table-wrap"><table><thead><tr><th>服务</th><th>状态</th><th>说明</th></tr></thead><tbody>${checks}</tbody></table></div>
         ` : ""}
         <div style="display:flex;justify-content:space-between;align-items:center;margin:14px 0 6px;flex-wrap:wrap;gap:8px;">
           <h4 style="margin:0;">换机收尾 DNS 修改清单</h4>
-          ${report.dns_checklist?.length ? `<button type="button" class="btn btn-sm" id="bk-copy-dns">复制全部 DNS 清单</button>` : ""}
+          ${report.dns_checklist?.length ? `<button type="button" class="btn btn-sm" id="bk-copy-dns">${svgIcon("copy")} 复制全部 DNS 清单</button>` : ""}
         </div>
         ${dnsRows ? `
           <div class="alert info" style="margin-bottom:8px;">请前往对应 DNS 服务商，将以下所有域名的 <strong>A 记录</strong> 修改为新机 IPv4 <code>${esc(report.new_ip || "<新机IP>")}</code>。生效后网站访问、代理连接与 acme.sh 自动续签即全面恢复。</div>
-          <div class="table-wrap"><table class="table"><thead><tr><th>域名</th><th>用途</th><th>目标 IPv4</th><th>操作提示</th></tr></thead><tbody>${dnsRows}</tbody></table></div>
+          <div class="table-wrap"><table><thead><tr><th>域名</th><th>用途</th><th>目标 IPv4</th><th>操作提示</th></tr></thead><tbody>${dnsRows}</tbody></table></div>
         ` : `<p class="td-muted">当前恢复范围未包含需要调整 DNS 的域名。</p>`}
       </div>
     `;
@@ -485,7 +492,7 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
             </div>
 
             <div class="field">
-              <label for="bk-pw-input">AES-256 备份加密密码 ${cfg.has_password ? `<span class="badge badge-ok">已设置（留空保留）</span>` : `<span class="badge badge-warn">未设置</span>`}</label>
+              <label for="bk-pw-input">AES-256 备份加密密码 ${cfg.has_password ? `<span class="badge ok">已设置（留空保留）</span>` : `<span class="badge warn">未设置</span>`}</label>
               <input type="password" class="input" id="bk-pw-input" placeholder="${cfg.has_password ? "留空保持原密码；修改需 ≥12 位强密码" : "≥12 位，含大小写/数字/符号至少 3 类"}" autocomplete="new-password" />
               <div id="bk-pw-strength" class="td-muted" style="font-size:12px;margin-top:4px;"></div>
             </div>
@@ -567,7 +574,7 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
                 </div>
               </div>
               <div class="field">
-                <label for="bk-gh-token">Personal Access Token ${gh.has_token ? `<span class="badge badge-ok">已保存（留空保留）</span>` : ""}</label>
+                <label for="bk-gh-token">Personal Access Token ${gh.has_token ? `<span class="badge ok">已保存（留空保留）</span>` : ""}</label>
                 <input type="password" class="input" id="bk-gh-token" placeholder="需 repo / Contents + Releases 写权限" autocomplete="new-password" />
               </div>
               <div class="form-2">
@@ -617,7 +624,7 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
                   <input type="text" class="input" id="bk-ftp-user" value="${esc(ftp.username || "")}" />
                 </div>
                 <div class="field">
-                  <label for="bk-ftp-pass">密码 ${ftp.has_password ? `<span class="badge badge-ok">已保存</span>` : ""}</label>
+                  <label for="bk-ftp-pass">密码 ${ftp.has_password ? `<span class="badge ok">已保存</span>` : ""}</label>
                   <input type="password" class="input" id="bk-ftp-pass" placeholder="留空保留原密码" autocomplete="new-password" />
                 </div>
               </div>
@@ -625,7 +632,7 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
                 <label for="bk-ftp-dir">远端存放目录</label>
                 <div style="display:flex;gap:8px;">
                   <input type="text" class="input" id="bk-ftp-dir" value="${esc(ftp.remote_dir || "/backups/vpshub")}" style="flex:1;" />
-                  <button type="button" class="btn btn-sm" id="bk-ftp-browse">📂 浏览并选择</button>
+                  <button type="button" class="btn btn-sm" id="bk-ftp-browse">浏览并选择</button>
                 </div>
               </div>
               <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
@@ -718,8 +725,10 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
       document.getElementById("bk-sched-every").style.display = v === "custom" ? "inline-block" : "none";
     });
 
-    document.getElementById("bk-gh-test")?.addEventListener("click", async () => {
+    document.getElementById("bk-gh-test")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const cfgNow = readFormConfig().github;
+      btn.disabled = true;
       try {
         const res = await apiPost("/api/backup/github/test", cfgNow);
         const info = res.result || {};
@@ -727,16 +736,22 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
         else toast(`GitHub 私有仓库连接成功：${info.full_name}`, "ok", 4000);
       } catch (err) {
         toast(err.message || "GitHub 连通测试失败", "danger", 5000);
+      } finally {
+        btn.disabled = false;
       }
     });
 
-    document.getElementById("bk-ftp-test")?.addEventListener("click", async () => {
+    document.getElementById("bk-ftp-test")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const cfgNow = readFormConfig().ftp;
+      btn.disabled = true;
       try {
         const res = await apiPost("/api/backup/ftp/test", cfgNow);
         toast(res.message || "FTP/FTPS 连通测试成功", "ok", 4000);
       } catch (err) {
         toast(err.message || "FTP/FTPS 连通测试失败", "danger", 5000);
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -753,10 +768,12 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
       });
     });
 
-    document.getElementById("bk-save-cfg")?.addEventListener("click", async () => {
+    document.getElementById("bk-save-cfg")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const payload = readFormConfig();
       const newPw = document.getElementById("bk-pw-input")?.value || "";
       const doSave = async (pw, confirmed) => {
+        btn.disabled = true;
         try {
           if (pw) {
             payload.password = pw;
@@ -767,6 +784,8 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
           await load(false);
         } catch (err) {
           toast(err.message || "保存失败", "danger", 5000);
+        } finally {
+          btn.disabled = false;
         }
       };
 
@@ -782,10 +801,12 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
       }
     });
 
-    document.getElementById("bk-load-vers")?.addEventListener("click", async () => {
+    document.getElementById("bk-load-vers")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const src = document.getElementById("bk-ver-src")?.value || "all";
       const box = document.getElementById("bk-vers-box");
       if (box) box.innerHTML = `<span class="td-muted">正在拉取历史备份列表...</span>`;
+      btn.disabled = true;
       try {
         const res = await apiGet(`/api/backup/versions?source=${encodeURIComponent(src)}`);
         versions = res.versions || [];
@@ -796,6 +817,8 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
       } catch (err) {
         toast(err.message || "拉取历史版本失败", "danger");
         if (box) box.innerHTML = `<div class="alert danger">${esc(err.message)}</div>`;
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -810,7 +833,7 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
     }
     return `
       <div class="table-wrap">
-        <table class="table">
+        <table>
           <thead><tr><th>选择</th><th>来源</th><th>文件名</th><th>大小</th><th>时间</th></tr></thead>
           <tbody>
             ${versions.map((v, idx) => `
@@ -832,7 +855,7 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
     if (!selectedVersion) return "";
     const mods = inspectedManifest?.modules || [];
     return `
-      <div style="padding:12px;border:1px solid #30363d;border-radius:8px;background:#0d1117;">
+      <div style="padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset);">
         <div style="margin-bottom:8px;"><strong>已选备份包：</strong><code>${esc(selectedVersion.name)}</code>（${esc(selectedVersion.source.toUpperCase())}）</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <input type="password" class="input" id="bk-restore-pw" placeholder="输入该备份包对应的 AES-256 解密密码" style="flex:1;min-width:220px;" />
@@ -878,9 +901,11 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
   }
 
   function bindRestoreEvents() {
-    document.getElementById("bk-inspect-btn")?.addEventListener("click", async () => {
+    document.getElementById("bk-inspect-btn")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const pw = document.getElementById("bk-restore-pw")?.value || "";
       if (!pw) return toast("请输入解密密码", "warn");
+      btn.disabled = true;
       try {
         toast("正在下载并流式校验加密包...", "info");
         const res = await apiPost("/api/backup/inspect", {
@@ -888,7 +913,7 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
           id: selectedVersion.id,
           name: selectedVersion.name,
           password: pw,
-        });
+        }, { timeoutMs: 180000 });
         inspectedManifest = res.manifest;
         const pwVal = pw;
         render();
@@ -897,10 +922,12 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
         toast("加密包校验通过，请勾选要恢复的模块", "ok");
       } catch (err) {
         toast(err.message || "解密校验失败", "danger", 5500);
+        btn.disabled = false;
       }
     });
 
-    document.getElementById("bk-exec-restore")?.addEventListener("click", async () => {
+    document.getElementById("bk-exec-restore")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const pw = document.getElementById("bk-restore-pw")?.value || "";
       const mods = [...document.querySelectorAll(".bk-res-mod:checked")].map((el) => el.value);
       if (!pw) return toast("请先输入解密密码", "warn");
@@ -916,29 +943,26 @@ export function renderBackupPage(container, { initialTab = "config", onTabChange
         start_services: Boolean(document.getElementById("bk-res-startsvc")?.checked),
       };
       lastRestoreReq = reqPayload;
+      btn.disabled = true;
       try {
         const res = await apiPost("/api/backup/restore", reqPayload);
         if (res.task) {
           snap.active_task = res.task;
           updateTaskBanner(res.task);
-          pollTask(res.task.id);
+          pollTask(res.task.id, 0);
         }
         toast("已开始执行还原任务", "info");
       } catch (err) {
         toast(err.message || "启动还原失败", "danger", 5500);
+        btn.disabled = false;
       }
     });
   }
 
   function bindCopyDNS() {
-    document.getElementById("bk-copy-dns")?.addEventListener("click", async () => {
+    document.getElementById("bk-copy-dns")?.addEventListener("click", () => {
       const lines = (lastRestoreReport?.dns_checklist || []).map((d) => `${d.domain} (${d.role}) -> A ${d.new_ip}`);
-      try {
-        await navigator.clipboard.writeText(lines.join("\n"));
-        toast("已复制全部 DNS 修改清单", "ok");
-      } catch {
-        toast("复制失败，请手动选中表格复制", "warn");
-      }
+      copyText(lines.join("\n"), "已复制全部 DNS 修改清单");
     });
   }
 

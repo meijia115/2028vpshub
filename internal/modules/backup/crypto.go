@@ -165,7 +165,7 @@ func parseHeader(r io.Reader) (*fileHeader, error) {
 	}
 	copy(h.salt[:], raw[24:48])
 	copy(h.baseNonce[:], raw[52:64])
-	if h.time == 0 || h.time > 20 || h.memKiB < 8*1024 || h.memKiB > 512*1024 || h.threads == 0 || h.threads > 8 {
+	if h.time == 0 || h.time > 10 || h.memKiB < 8*1024 || h.memKiB > 128*1024 || h.threads == 0 || h.threads > 4 {
 		return nil, errors.New("备份包 KDF 参数异常或超出安全范围")
 	}
 	if h.chunkSize == 0 || h.chunkSize > maxChunkSize {
@@ -174,8 +174,12 @@ func parseHeader(r io.Reader) (*fileHeader, error) {
 	return h, nil
 }
 
+var kdfSem = make(chan struct{}, 2)
+
 func deriveChunkAEAD(password string, h *fileHeader) (cipher.AEAD, error) {
+	kdfSem <- struct{}{}
 	key := argon2.IDKey([]byte(password), h.salt[:], h.time, h.memKiB, h.threads, 32)
+	<-kdfSem
 	block, err := aes.NewCipher(key)
 	for i := range key {
 		key[i] = 0

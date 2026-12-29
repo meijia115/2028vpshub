@@ -224,16 +224,43 @@ func (c *TwoCaptchaClient) doGetJSON(ctx context.Context, endpoint string) (twoC
 	return c.doHTTPJSON(req)
 }
 
+func (c *TwoCaptchaClient) sanitizeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		safeURL := ue.URL
+		if parsed, perr := url.Parse(ue.URL); perr == nil {
+			parsed.RawQuery = ""
+			parsed.Fragment = ""
+			safeURL = parsed.String()
+		} else {
+			safeURL = c.baseURL()
+		}
+		errMsg := ue.Err.Error()
+		if k := strings.TrimSpace(c.APIKey); k != "" {
+			errMsg = strings.ReplaceAll(errMsg, k, "******")
+		}
+		return fmt.Errorf("%s %s: %s", ue.Op, safeURL, errMsg)
+	}
+	msg := err.Error()
+	if k := strings.TrimSpace(c.APIKey); k != "" {
+		msg = strings.ReplaceAll(msg, k, "******")
+	}
+	return errors.New(msg)
+}
+
 func (c *TwoCaptchaClient) doHTTPJSON(req *http.Request) (twoCaptchaResp, error) {
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return twoCaptchaResp{}, err
+		return twoCaptchaResp{}, c.sanitizeErr(err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if err != nil {
-		return twoCaptchaResp{}, err
+		return twoCaptchaResp{}, c.sanitizeErr(err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return twoCaptchaResp{}, fmt.Errorf("2Captcha HTTP 状态异常：%d", resp.StatusCode)

@@ -269,6 +269,9 @@ func ValidateProviderSecrets(providerID string, input map[string]string) (DNSPro
 			return spec, nil, fmt.Errorf("%s 必填字段「%s」不能为空", spec.Name, f.Label)
 		}
 		if v != "" {
+			if f.EnvKey != GCloudSAKeyJSONKey && strings.ContainsAny(v, "\r\n\x00'") {
+				return spec, nil, fmt.Errorf("%s 字段「%s」包含非法控制字符或单引号", spec.Name, f.Label)
+			}
 			cleaned[f.EnvKey] = v
 		}
 	}

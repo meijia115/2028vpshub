@@ -8,7 +8,7 @@ export function mountNotifySection(container, { onRegisterActions } = {}) {
   container.innerHTML = `<div class="card"><span class="td-muted">正在加载邮件通知配置...</span></div>`;
 
   if (typeof onRegisterActions === "function") {
-    onRegisterActions([{ label: "↻ 刷新配置", onClick: () => load(true) }]);
+    onRegisterActions([{ label: "刷新配置", onClick: () => load(true) }]);
   }
 
   async function load(showToast = false) {
@@ -214,7 +214,7 @@ export function renderNotifyPage(container) {
   container.innerHTML = `
     <div class="page-header">
       <div>
-        <h1>邮件通知</h1>
+        <h1>邮件告警</h1>
         <p class="page-desc">配置通用 SMTP 服务器及 7 类独立告警事件开关。</p>
       </div>
       <div class="header-actions" id="nt-standalone-actions"></div>

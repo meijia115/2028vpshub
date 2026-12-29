@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -95,9 +96,11 @@ func ValidateAction(raw string) (string, error) {
 	}
 }
 
-// SanitizeComment 清理备注中的换行和引号，防止注入 nftables 配置语法。
+// SanitizeComment 清理备注中的换行、引号与反斜杠，防止注入 nftables 配置语法。
 func SanitizeComment(raw string) string {
-	s := strings.TrimSpace(commentControlRe.ReplaceAllString(raw, " "))
+	s := commentControlRe.ReplaceAllString(raw, " ")
+	s = strings.ReplaceAll(s, `\`, "")
+	s = strings.TrimSpace(s)
 	runes := []rune(s)
 	if len(runes) > 80 {
 		s = string(runes[:80])
@@ -105,10 +108,16 @@ func SanitizeComment(raw string) string {
 	return s
 }
 
-// ParseSSHPortsFromConfig 解析 sshd_config 文本中的 Port 指令（未匹配时返回 nil）。
+// ParseSSHPortsFromConfig 解析 sshd_config 文本中的 Port 与 ListenAddress host:port 指令（未匹配时返回 nil）。
 func ParseSSHPortsFromConfig(raw string) []int {
 	seen := map[int]bool{}
 	var ports []int
+	addPort := func(p int) {
+		if p >= 1 && p <= 65535 && !seen[p] {
+			seen[p] = true
+			ports = append(ports, p)
+		}
+	}
 	sc := bufio.NewScanner(strings.NewReader(raw))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -123,10 +132,19 @@ func ParseSSHPortsFromConfig(raw string) []int {
 			line = strings.TrimSpace(line[:idx])
 		}
 		fields := strings.Fields(line)
-		if len(fields) >= 2 && strings.EqualFold(fields[0], "port") {
-			if p, err := strconv.Atoi(fields[1]); err == nil && p >= 1 && p <= 65535 && !seen[p] {
-				seen[p] = true
-				ports = append(ports, p)
+		if len(fields) < 2 {
+			continue
+		}
+		switch strings.ToLower(fields[0]) {
+		case "port":
+			if p, err := strconv.Atoi(fields[1]); err == nil {
+				addPort(p)
+			}
+		case "listenaddress":
+			if _, portStr, err := net.SplitHostPort(fields[1]); err == nil {
+				if p, perr := strconv.Atoi(portStr); perr == nil {
+					addPort(p)
+				}
 			}
 		}
 	}
@@ -134,7 +152,43 @@ func ParseSSHPortsFromConfig(raw string) []int {
 	return ports
 }
 
-// DetectSSHPorts 读取主 sshd_config 及 drop-in 目录探测当前 SSH 端口，读不到时回退 22。
+// ParseSSHSocketPorts 解析 systemd ssh.socket 中的 ListenStream 端口（Ubuntu 24.04 等 socket-activated SSH）。
+func ParseSSHSocketPorts(raw string) []int {
+	seen := map[int]bool{}
+	var ports []int
+	sc := bufio.NewScanner(strings.NewReader(raw))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), "ListenStream") {
+			continue
+		}
+		val := strings.TrimSpace(v)
+		if val == "" {
+			// ListenStream= 空行表示清空前序继承值
+			ports = nil
+			seen = map[int]bool{}
+			continue
+		}
+		var portStr string
+		if _, ps, err := net.SplitHostPort(val); err == nil {
+			portStr = ps
+		} else {
+			portStr = val
+		}
+		if p, err := strconv.Atoi(strings.TrimSpace(portStr)); err == nil && p >= 1 && p <= 65535 && !seen[p] {
+			seen[p] = true
+			ports = append(ports, p)
+		}
+	}
+	sort.Ints(ports)
+	return ports
+}
+
+// DetectSSHPorts 读取主 sshd_config、drop-in 目录及 systemd ssh.socket 探测当前 SSH 端口，读不到时回退 22。
 func DetectSSHPorts(configPath, configDir string) []int {
 	seen := map[int]bool{}
 	var ports []int
@@ -160,6 +214,23 @@ func DetectSSHPorts(configPath, configDir string) []int {
 				}
 				if b, err := os.ReadFile(filepath.Join(configDir, e.Name())); err == nil {
 					add(ParseSSHPortsFromConfig(string(b)))
+				}
+			}
+		}
+	}
+	// 仅在检查真实系统配置路径时探测 Ubuntu 24.04+ systemd ssh.socket，避免污染隔离单元测试。
+	if configPath == DefaultSSHDConfig {
+		for _, sp := range []string{"/lib/systemd/system/ssh.socket", "/etc/systemd/system/ssh.socket"} {
+			if b, err := os.ReadFile(sp); err == nil {
+				add(ParseSSHSocketPorts(string(b)))
+			}
+		}
+		if entries, err := os.ReadDir("/etc/systemd/system/ssh.socket.d"); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".conf") {
+					if b, err := os.ReadFile(filepath.Join("/etc/systemd/system/ssh.socket.d", e.Name())); err == nil {
+						add(ParseSSHSocketPorts(string(b)))
+					}
 				}
 			}
 		}
@@ -215,12 +286,13 @@ func RenderNFTables(protected ProtectedPorts, rules []store.FirewallRule) string
 	b.WriteString("table inet vpshub {\n")
 	b.WriteString("    chain input {\n")
 	b.WriteString("        type filter hook input priority 0; policy drop;\n\n")
-	b.WriteString("        # 基础放行：本机回环、已建立连接、ICMP/ICMPv6\n")
+	b.WriteString("        # 基础放行：本机回环、已建立连接、ICMP/ICMPv6 与 DHCPv6 客户端\n")
 	b.WriteString("        iifname \"lo\" accept\n")
 	b.WriteString("        ct state established,related accept\n")
 	b.WriteString("        ct state invalid drop\n")
 	b.WriteString("        ip protocol icmp accept\n")
-	b.WriteString("        ip6 nexthdr ipv6-icmp accept\n\n")
+	b.WriteString("        ip6 nexthdr ipv6-icmp accept\n")
+	b.WriteString("        udp dport 546 accept comment \"vpshub-dhcpv6\"\n\n")
 
 	b.WriteString("        # 防锁死硬保护：无条件强制放行 SSH 与面板管理端口\n")
 	sshPorts := protected.SSHPorts
@@ -236,10 +308,13 @@ func RenderNFTables(protected ProtectedPorts, rules []store.FirewallRule) string
 	b.WriteString("\n        # 核心 Web 与代理端口（与 install.sh 保持一致，防重写规则时误删断网）\n")
 	b.WriteString("        tcp dport 80 accept comment \"vpshub-http-acme\"\n")
 	b.WriteString("        tcp dport 443 accept comment \"vpshub-xray-443\"\n")
-	b.WriteString("\n        # 自定义规则\n")
+	b.WriteString("\n        # 自定义规则（按端口区间宽度升序排列，精细规则优先于宽泛范围规则；同宽度 drop 优先于 accept）\n")
 
-	// 过滤掉任何可能尝试封禁 SSH/面板 TCP 端口的异常记录（规则生成层最后一道防线）
-	var drops, accepts []store.FirewallRule
+	type orderedRule struct {
+		rule store.FirewallRule
+		span int
+	}
+	var customOrdered []orderedRule
 	for _, r := range rules {
 		pr, normSpec, err := ParsePortSpec(r.PortSpec)
 		if err != nil {
@@ -255,6 +330,9 @@ func RenderNFTables(protected ProtectedPorts, rules []store.FirewallRule) string
 		}
 		if proto == "tcp" && act == "drop" {
 			if blocked, _ := protected.IsProtectedTCP(pr); blocked {
+				continue
+			}
+			if pr.Contains(80) || pr.Contains(443) {
 				continue
 			}
 		}
@@ -279,19 +357,23 @@ func RenderNFTables(protected ProtectedPorts, rules []store.FirewallRule) string
 		clean.PortSpec = normSpec
 		clean.Action = act
 		clean.Comment = SanitizeComment(r.Comment)
-		if act == "drop" {
-			drops = append(drops, clean)
-		} else {
-			accepts = append(accepts, clean)
-		}
+		customOrdered = append(customOrdered, orderedRule{
+			rule: clean,
+			span: pr.End - pr.Start,
+		})
 	}
 
-	// drop 规则置于自定义 accept 之前（且在系统 SSH/面板锁定规则之后），保证封禁语义清晰且永不锁死
-	for _, r := range drops {
-		writeRuleLine(&b, r)
-	}
-	for _, r := range accepts {
-		writeRuleLine(&b, r)
+	sort.SliceStable(customOrdered, func(i, j int) bool {
+		if customOrdered[i].span != customOrdered[j].span {
+			return customOrdered[i].span < customOrdered[j].span
+		}
+		if customOrdered[i].rule.Action != customOrdered[j].rule.Action {
+			return customOrdered[i].rule.Action == "drop"
+		}
+		return false
+	})
+	for _, item := range customOrdered {
+		writeRuleLine(&b, item.rule)
 	}
 
 	b.WriteString("    }\n\n")

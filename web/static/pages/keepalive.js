@@ -1,5 +1,5 @@
 import { apiDelete, apiGet, apiPost, apiPut } from "../api.js";
-import { bindAdvPanels, closeModal, confirmDialog, copyText, esc, formatBytes, formatTime, openModal, toast } from "../ui.js";
+import { bindAdvPanels, closeModal, confirmDialog, copyText, esc, formatBytes, formatTime, openModal, svgIcon, toast } from "../ui.js";
 
 const WEEKDAYS = [
   { v: 1, label: "周一" },
@@ -74,6 +74,13 @@ const PLUGIN_EXAMPLE = JSON.stringify(
   2
 );
 
+function runStatusLabel(status) {
+  if (status === "ok") return "成功";
+  if (status === "failed") return "失败";
+  if (status === "skipped") return "顺延/跳过";
+  return status || "未知";
+}
+
 function dwellRange(t) {
   const min = Number(t?.dwell_min_sec || 60);
   const max = Number(t?.dwell_max_sec || 600);
@@ -112,7 +119,7 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
       </div>
       <div class="header-actions">
         <button type="button" class="btn btn-sm" id="ka-btn-captcha">2Captcha 设置</button>
-        <button type="button" class="btn btn-sm" id="ka-btn-refresh">↻ 刷新</button>
+        <button type="button" class="btn btn-sm" id="ka-btn-refresh">${svgIcon("refresh")} 刷新</button>
         <button type="button" class="btn btn-sm btn-primary" id="ka-btn-add">+ 添加自定义站点</button>
       </div>
     </div>
@@ -389,14 +396,16 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
       else statusBadge = `<span class="badge">待首次运行</span>`;
     }
 
+    const shotVer = encodeURIComponent(existing?.last_run_at || "");
+    const shotURL = existing ? `./api/keepalive/tasks/${encodeURIComponent(existing.id)}/screenshot${shotVer ? `?v=${shotVer}` : ""}` : "";
     const screenshotHTML =
       existing && existing.has_screenshot
         ? `<div style="border:1px solid var(--border);border-radius:8px;padding:10px;background:var(--bg-inset);margin-top:12px">
              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
                <strong style="font-size:12.5px">最近一次运行凭证截图</strong>
-               <a class="btn btn-sm" href="/api/keepalive/tasks/${encodeURIComponent(existing.id)}/screenshot?t=${Date.now()}" target="_blank" rel="noopener noreferrer">原图 ↗</a>
+               <a class="btn btn-sm" href="${shotURL}" target="_blank" rel="noopener noreferrer">原图 ↗</a>
              </div>
-             <img src="/api/keepalive/tasks/${encodeURIComponent(existing.id)}/screenshot?t=${Date.now()}" alt="${esc(existing.name)} 凭证截图" style="display:block;width:100%;max-height:240px;object-fit:contain;border:1px solid var(--border);border-radius:6px;background:#000" />
+             <img src="${shotURL}" alt="${esc(existing.name)} 凭证截图" style="display:block;width:100%;max-height:240px;object-fit:contain;border:1px solid var(--border);border-radius:6px;background:#000" />
            </div>`
         : `<div class="empty-box" style="margin-top:12px;padding:16px">暂无凭证截图（首次运行完成后自动留存最近 1 张）。</div>`;
 
@@ -412,7 +421,7 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
         <div class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">${esc(info.label)}（精简 4 项）</h2>
+              <h2 class="card-title">${esc(info.label)}</h2>
               <p class="card-sub">${esc(info.loginHint)}</p>
             </div>
             ${existing ? `<span class="badge ${existing.enabled ? "ok" : ""}">${existing.enabled ? "已启用" : "已暂停"}</span>` : `<span class="badge">新建</span>`}
@@ -590,6 +599,12 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
 
     root.querySelector("#ka-p-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
+      const dmin = Number(root.querySelector("#ka-p-dmin")?.value);
+      const dmax = Number(root.querySelector("#ka-p-dmax")?.value);
+      if (!Number.isFinite(dmin) || !Number.isFinite(dmax) || dmin < 60 || dmax > 600 || dmin > dmax) {
+        toast("停留时间范围必须在 60–600 秒之间且最短不能大于最长", "warn", 4500);
+        return;
+      }
       const payload = {
         name: root.querySelector("#ka-p-name")?.value?.trim() || info.defaultName,
         template_id: tplId,
@@ -598,8 +613,8 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
         schedule_days: Array.from(root.querySelectorAll(".ka-p-day:checked")).map((el) => Number(el.value)),
         interval_days: Number(root.querySelector("#ka-p-interval")?.value) || 0,
         day_of_month: Number(root.querySelector("#ka-p-dom")?.value) || 1,
-        dwell_min_sec: Number(root.querySelector("#ka-p-dmin")?.value) || 60,
-        dwell_max_sec: Number(root.querySelector("#ka-p-dmax")?.value) || 600,
+        dwell_min_sec: dmin,
+        dwell_max_sec: dmax,
         window_start: root.querySelector("#ka-p-wstart")?.value || "08:00",
         window_end: root.querySelector("#ka-p-wend")?.value || "22:00",
         username: root.querySelector("#ka-p-user")?.value?.trim() || "",
@@ -620,15 +635,16 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
         await load(false);
       } catch (err) {
         toast(err.message, "danger", 5500);
+      } finally {
         if (btn) btn.disabled = false;
       }
     });
 
     if (existing) {
-      root.querySelector("#ka-p-run")?.addEventListener("click", () => runTask(existing));
+      root.querySelector("#ka-p-run")?.addEventListener("click", (ev) => runTask(existing, ev.currentTarget));
       root.querySelector("#ka-p-logs")?.addEventListener("click", () => openRunsModal(existing));
-      root.querySelector("#ka-p-reset")?.addEventListener("click", () => resetProfile(existing));
-      root.querySelector("#ka-p-del")?.addEventListener("click", () => deleteTask(existing));
+      root.querySelector("#ka-p-reset")?.addEventListener("click", (ev) => resetProfile(existing, ev.currentTarget));
+      root.querySelector("#ka-p-del")?.addEventListener("click", (ev) => deleteTask(existing, ev.currentTarget));
     }
   }
 
@@ -698,18 +714,19 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
         const id = btn.dataset.id;
         const task = tasks.find((x) => x.id === id);
         if (!task) return;
-        if (act === "run") await runTask(task);
+        if (act === "run") await runTask(task, btn);
         else if (act === "edit") openTaskModal(task);
         else if (act === "runs") await openRunsModal(task);
-        else if (act === "reset") await resetProfile(task);
-        else if (act === "delete") await deleteTask(task);
-        else if (act === "toggle") await toggleTask(task);
+        else if (act === "reset") await resetProfile(task, btn);
+        else if (act === "delete") await deleteTask(task, btn);
+        else if (act === "toggle") await toggleTask(task, btn);
       });
     });
   }
 
-  async function toggleTask(task) {
+  async function toggleTask(task, btn) {
     const dwell = dwellRange(task);
+    if (btn) btn.disabled = true;
     try {
       await apiPut(`/api/keepalive/tasks/${encodeURIComponent(task.id)}`, {
         name: task.name,
@@ -733,20 +750,23 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
       await load(false);
     } catch (err) {
       toast(err.message, "danger", 5000);
+      if (btn) btn.disabled = false;
     }
   }
 
-  async function runTask(task) {
+  async function runTask(task, btn) {
+    if (btn) btn.disabled = true;
     try {
       const res = await apiPost(`/api/keepalive/tasks/${encodeURIComponent(task.id)}/run`, {});
       toast(res.message || "已加入串行队列", "ok");
       await load(false);
     } catch (err) {
       toast(err.message, "warn", 5500);
+      if (btn) btn.disabled = false;
     }
   }
 
-  async function resetProfile(task) {
+  async function resetProfile(task, btn) {
     const ok = await confirmDialog({
       title: "重置任务隔离区",
       message: `确定清空「${task.name}」的 Cookie 与本地登录状态吗？默认保留固定设备指纹（UA/分辨率/语言/时区），下次保活将自动重新登录。`,
@@ -754,16 +774,18 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
       danger: true,
     });
     if (!ok) return;
+    if (btn) btn.disabled = true;
     try {
       await apiPost(`/api/keepalive/tasks/${encodeURIComponent(task.id)}/reset-profile`, { reset_identity: false });
       toast("已清空登录态，保留固定设备身份", "ok");
       await load(false);
     } catch (err) {
       toast(err.message, "danger");
+      if (btn) btn.disabled = false;
     }
   }
 
-  async function deleteTask(task) {
+  async function deleteTask(task, btn) {
     const ok = await confirmDialog({
       title: "删除保活任务",
       message: `确定删除「${task.name}」吗？该任务的运行日志与独立隔离区目录将被一并清理。`,
@@ -771,12 +793,14 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
       danger: true,
     });
     if (!ok) return;
+    if (btn) btn.disabled = true;
     try {
       await apiDelete(`/api/keepalive/tasks/${encodeURIComponent(task.id)}`);
       toast("已删除保活任务", "ok");
       await load(false);
     } catch (err) {
       toast(err.message, "danger");
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -805,13 +829,16 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
     `;
     openModal({
       title: "2Captcha 与调度设置",
+      size: "md",
+      closeOnBackdrop: false,
       bodyHTML,
       footerButtons: [
         {
           label: "查询余额 / 测试",
-          onClick: async () => {
+          onClick: async (_close, testBtn) => {
             const box = document.getElementById("ka-cap-test-result");
             if (box) box.innerHTML = `<span class="td-muted">正在查询 2Captcha 余额...</span>`;
+            testBtn.disabled = true;
             try {
               const keyInput = document.getElementById("ka-cap-key")?.value?.trim() || "";
               const res = await apiPost("/api/keepalive/captcha/test", { api_key: keyInput });
@@ -819,6 +846,8 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
               load(false);
             } catch (err) {
               if (box) box.innerHTML = `<div class="alert danger">${esc(err.message)}</div>`;
+            } finally {
+              testBtn.disabled = false;
             }
           },
         },
@@ -826,7 +855,8 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
         {
           label: "保存设置",
           className: "btn-primary",
-          onClick: async (close) => {
+          onClick: async (close, saveBtn) => {
+            saveBtn.disabled = true;
             try {
               await apiPut("/api/keepalive/settings", {
                 api_key: document.getElementById("ka-cap-key")?.value?.trim() || "",
@@ -839,6 +869,7 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
               await load(false);
             } catch (err) {
               toast(err.message, "danger");
+              saveBtn.disabled = false;
             }
           },
         },
@@ -850,20 +881,22 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
     try {
       const res = await apiGet(`/api/keepalive/tasks/${encodeURIComponent(task.id)}/runs`);
       const runs = res.runs || [];
+      const shotVer = encodeURIComponent(task?.last_run_at || "");
+      const shotURL = `./api/keepalive/tasks/${encodeURIComponent(task.id)}/screenshot${shotVer ? `?v=${shotVer}` : ""}`;
       const screenshotBlock = task.has_screenshot
         ? `<div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:10px;background:var(--bg-inset)">
              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
                <strong style="font-size:13px">最近一次运行凭证截图</strong>
-               <a class="btn btn-sm" href="/api/keepalive/tasks/${encodeURIComponent(task.id)}/screenshot?t=${Date.now()}" target="_blank" rel="noopener noreferrer">新窗口打开原图 ↗</a>
+               <a class="btn btn-sm" href="${shotURL}" target="_blank" rel="noopener noreferrer">新窗口打开原图 ↗</a>
              </div>
-             <img src="/api/keepalive/tasks/${encodeURIComponent(task.id)}/screenshot?t=${Date.now()}" alt="最近一次运行截图" style="display:block;width:100%;max-height:280px;object-fit:contain;border:1px solid var(--border);border-radius:6px;background:#000" />
+             <img src="${shotURL}" alt="最近一次运行截图" style="display:block;width:100%;max-height:280px;object-fit:contain;border:1px solid var(--border);border-radius:6px;background:#000" />
            </div>`
         : "";
       const bodyHTML =
         screenshotBlock +
         (runs.length === 0
           ? `<p class="td-muted">暂无运行记录。</p>`
-          : `<div style="display:grid;gap:10px;max-height:54vh;overflow:auto">
+          : `<div style="display:grid;gap:10px">
                ${runs
                  .map((r) => {
                    const bCls = r.status === "ok" ? "ok" : r.status === "failed" ? "danger" : "warn";
@@ -878,7 +911,7 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
                    return `
                      <div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px">
                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px">
-                         <span class="badge ${bCls}">${esc(r.status)}</span>
+                         <span class="badge ${bCls}">${esc(runStatusLabel(r.status))}</span>
                          <span class="badge">${r.trigger_mode === "manual" ? "手动" : "定时"}</span>
                          ${r.reused_session ? `<span class="badge accent">复用登录态</span>` : ""}
                          ${r.has_screenshot ? `<span class="badge ok">已存截图</span>` : ""}
@@ -899,6 +932,7 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
              </div>`);
       openModal({
         title: `运行日志：${task.name}`,
+        size: "lg",
         bodyHTML,
         footerButtons: [{ label: "关闭" }],
       });
@@ -1020,7 +1054,7 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
     let steps = Array.isArray(existing?.steps_override) ? existing.steps_override.map((s) => ({ ...s })) : [];
 
     const bodyHTML = `
-      <div style="display:grid;gap:12px;max-height:66vh;overflow:auto;padding-right:2px">
+      <div style="display:grid;gap:12px">
         <div class="form-row">
           <div class="field">
             <label>任务名称</label>
@@ -1145,13 +1179,21 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
 
     openModal({
       title: isEdit ? `编辑保活任务：${existing.name}` : "添加自定义网站保活任务",
+      size: "lg",
+      closeOnBackdrop: false,
       bodyHTML,
       footerButtons: [
         { label: "取消" },
         {
           label: isEdit ? "保存修改" : "创建任务",
           className: "btn-primary",
-          onClick: async (close) => {
+          onClick: async (close, saveBtn) => {
+            const dmin = Number(document.getElementById("ka-f-dmin")?.value);
+            const dmax = Number(document.getElementById("ka-f-dmax")?.value);
+            if (!Number.isFinite(dmin) || !Number.isFinite(dmax) || dmin < 60 || dmax > 600 || dmin > dmax) {
+              toast("停留时间范围必须在 60–600 秒之间且最短不能大于最长", "warn", 4500);
+              return;
+            }
             const payload = {
               name: document.getElementById("ka-f-name")?.value?.trim() || "",
               template_id: document.getElementById("ka-f-tpl")?.value || "custom",
@@ -1160,8 +1202,8 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
               schedule_days: Array.from(document.querySelectorAll(".ka-f-day:checked")).map((el) => Number(el.value)),
               interval_days: Number(document.getElementById("ka-f-interval")?.value) || 0,
               day_of_month: Number(document.getElementById("ka-f-dom")?.value) || 1,
-              dwell_min_sec: Number(document.getElementById("ka-f-dmin")?.value) || 60,
-              dwell_max_sec: Number(document.getElementById("ka-f-dmax")?.value) || 600,
+              dwell_min_sec: dmin,
+              dwell_max_sec: dmax,
               window_start: document.getElementById("ka-f-wstart")?.value || "08:00",
               window_end: document.getElementById("ka-f-wend")?.value || "22:00",
               username: document.getElementById("ka-f-user")?.value?.trim() || "",
@@ -1170,6 +1212,7 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
               check_url_override: document.getElementById("ka-f-checkurl")?.value?.trim() || "",
               steps_override: collectCleanSteps(steps),
             };
+            saveBtn.disabled = true;
             try {
               if (isEdit) {
                 await apiPut(`/api/keepalive/tasks/${encodeURIComponent(existing.id)}`, payload);
@@ -1187,6 +1230,7 @@ export function renderKeepalivePage(container, { navigate, initialTab = "status"
               await load(false);
             } catch (err) {
               toast(err.message, "danger", 5500);
+              saveBtn.disabled = false;
             }
           },
         },

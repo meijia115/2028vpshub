@@ -205,6 +205,9 @@ func ParseRecipients(raw string) ([]string, error) {
 		if !seen[lower] {
 			seen[lower] = true
 			out = append(out, parsed.Address)
+			if len(out) > 20 {
+				return nil, errors.New("单次最多配置 20 个收件人邮箱")
+			}
 		}
 	}
 	return out, nil
@@ -238,9 +241,11 @@ func (c *SMTPConfig) Validate(requireComplete bool) error {
 
 	if !requireComplete {
 		if c.From != "" {
-			if _, err := mail.ParseAddress(c.From); err != nil {
+			parsed, err := mail.ParseAddress(c.From)
+			if err != nil {
 				return fmt.Errorf("发件人邮箱格式不正确：%q", c.From)
 			}
+			c.From = parsed.Address
 		}
 		if c.To != "" {
 			if _, err := ParseRecipients(c.To); err != nil {
@@ -255,17 +260,19 @@ func (c *SMTPConfig) Validate(requireComplete bool) error {
 	}
 	if c.From == "" {
 		if c.Username != "" {
-			if _, err := mail.ParseAddress(c.Username); err == nil {
-				c.From = c.Username
+			if parsed, err := mail.ParseAddress(c.Username); err == nil {
+				c.From = parsed.Address
 			}
 		}
 	}
 	if c.From == "" {
 		return errors.New("请填写发件人邮箱地址")
 	}
-	if _, err := mail.ParseAddress(c.From); err != nil {
+	parsedFrom, err := mail.ParseAddress(c.From)
+	if err != nil {
 		return fmt.Errorf("发件人邮箱格式不正确：%q", c.From)
 	}
+	c.From = parsedFrom.Address
 	recipients, err := ParseRecipients(c.To)
 	if err != nil {
 		return err

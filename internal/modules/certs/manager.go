@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/meijia115/2028vpshub/internal/core/audit"
@@ -25,7 +26,9 @@ const (
 	DefaultAcmeWebroot = "/var/www/_acme"
 	DefaultCertDir     = "/etc/ssl/vpshub"
 	DefaultKeyLength   = "ec-384"
-	DefaultReloadCmd   = `/bin/sh -c 'chmod 644 /etc/ssl/vpshub/*.fullchain.pem 2>/dev/null || true; if getent group ssl-cert >/dev/null 2>&1; then chgrp ssl-cert /etc/ssl/vpshub/*.key.pem 2>/dev/null || true; fi; chmod 640 /etc/ssl/vpshub/*.key.pem 2>/dev/null || true; systemctl reload caddy 2>/dev/null || true; systemctl is-active --quiet xray && systemctl restart xray 2>/dev/null || true; systemctl is-active --quiet hysteria-server && systemctl restart hysteria-server 2>/dev/null || true'`
+	// DefaultReloadCmd 严禁同步重启 Xray（self_steal 模式下 Xray 不读证书，且同步重启会切断正在通过域名访问面板的 HTTPS 连接）。
+	// 仅平滑重载 Caddy；若检测到 Xray 显式引用证书目录或 Hysteria 2 在运行，则通过脱离主进程的后台延迟重启完成，避免中断 acme.sh --install-cert 收尾与面板响应。
+	DefaultReloadCmd   = `/bin/sh -c 'chmod 644 /etc/ssl/vpshub/*.fullchain.pem 2>/dev/null || true; if getent group ssl-cert >/dev/null 2>&1; then chgrp ssl-cert /etc/ssl/vpshub/*.key.pem 2>/dev/null || true; fi; chmod 640 /etc/ssl/vpshub/*.key.pem 2>/dev/null || true; systemctl reload caddy 2>/dev/null || true; if systemctl is-active --quiet hysteria-server || { grep -qF "/etc/ssl/vpshub" /usr/local/etc/xray/config.json 2>/dev/null && systemctl is-active --quiet xray; }; then nohup /bin/sh -c "sleep 3; if grep -qF /etc/ssl/vpshub /usr/local/etc/xray/config.json 2>/dev/null && systemctl is-active --quiet xray; then systemctl restart xray 2>/dev/null || true; fi; systemctl is-active --quiet hysteria-server && systemctl restart hysteria-server 2>/dev/null || true" </dev/null >/dev/null 2>&1 & fi'`
 
 	CALetsEncrypt = "letsencrypt"
 	CAGoogle      = "google"
@@ -175,15 +178,21 @@ type IssueRequest struct {
 
 // Manager 封装模块 4 证书管理全部核心业务逻辑。
 type Manager struct {
+	mu         sync.Mutex
 	Store      *store.Store
 	Audit      *audit.Logger
 	Runner     CmdRunner
 	LookPath   func(file string) (string, error) // 可注入命令探测函数（便于单测验证缺失 gcloud CLI 提示）
+	AlertFn    func(ctx context.Context, event, subject, body string) error
 	AcmeScript string
 	WebrootDir string
 	CertDir    string
 	ReloadCmd  string
 	Now        func() time.Time
+
+	stopCh chan struct{}
+	stopMu sync.Mutex
+	wg     sync.WaitGroup
 }
 
 // NewManager 创建默认证书管理器实例。
@@ -389,7 +398,12 @@ func (m *Manager) reloadCmd() string {
 	if strings.TrimSpace(m.ReloadCmd) != "" {
 		return m.ReloadCmd
 	}
-	return DefaultReloadCmd
+	dir := filepath.Clean(m.certDir())
+	if dir == DefaultCertDir {
+		return DefaultReloadCmd
+	}
+	sq := strings.ReplaceAll(dir, "'", `'\''`)
+	return fmt.Sprintf(`/bin/sh -c 'chmod 644 "%s"/*.fullchain.pem 2>/dev/null || true; if getent group ssl-cert >/dev/null 2>&1; then chgrp ssl-cert "%s"/*.key.pem 2>/dev/null || true; fi; chmod 640 "%s"/*.key.pem 2>/dev/null || true; systemctl reload caddy 2>/dev/null || true; if systemctl is-active --quiet hysteria-server || { grep -qF "%s" /usr/local/etc/xray/config.json 2>/dev/null && systemctl is-active --quiet xray; }; then nohup /bin/sh -c "sleep 3; if grep -qF '\''%s'\'' /usr/local/etc/xray/config.json 2>/dev/null && systemctl is-active --quiet xray; then systemctl restart xray 2>/dev/null || true; fi; systemctl is-active --quiet hysteria-server && systemctl restart hysteria-server 2>/dev/null || true" </dev/null >/dev/null 2>&1 & fi'`, sq, sq, sq, sq, sq)
 }
 
 // CertPathsForDomain 返回独立目录 /etc/ssl/vpshub/ 下的目标证书与私钥路径。
@@ -576,6 +590,12 @@ func (m *Manager) SaveGoogleCAConfig(ctx context.Context, req GoogleCAConfigRequ
 
 // RegisterGoogleAccount 调用 acme.sh --register-account --server google 完成一次性 EAB 账户绑定。
 func (m *Manager) RegisterGoogleAccount(ctx context.Context, email, kid, hmacKey, actor, clientIP string) (GoogleCAView, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.registerGoogleAccountLocked(ctx, email, kid, hmacKey, actor, clientIP)
+}
+
+func (m *Manager) registerGoogleAccountLocked(ctx context.Context, email, kid, hmacKey, actor, clientIP string) (GoogleCAView, string, error) {
 	installed, _ := m.IsAcmeInstalled()
 	if !installed {
 		return m.GetGoogleCAView(ctx), "", errors.New("尚未安装 acme.sh，请先前往「软件商城」一键安装后再绑定 Google Public CA 账户")
@@ -593,11 +613,14 @@ func (m *Manager) RegisterGoogleAccount(ctx context.Context, email, kid, hmacKey
 	if hmacKey == "" {
 		hmacKey = m.getSettingStr(ctx, settingGoogleCAHMAC)
 	}
-	if email == "" || !strings.Contains(email, "@") || strings.ContainsAny(email, " \t\r\n") {
+	if email == "" || !strings.Contains(email, "@") || strings.ContainsAny(email, " \t\r\n\x00") || strings.HasPrefix(email, "-") {
 		return m.GetGoogleCAView(ctx), "", errors.New("请填写有效的 Google Public CA 联系邮箱")
 	}
 	if kid == "" || hmacKey == "" {
 		return m.GetGoogleCAView(ctx), "", errors.New("尚未绑定 Google Public CA 账户，请填写一次性 EAB keyId 与 b64MacKey（可通过 gcloud services enable publicca.googleapis.com 与 gcloud publicca external-account-keys create 获取）")
+	}
+	if strings.ContainsAny(kid+hmacKey, " \t\r\n\x00") || strings.HasPrefix(kid, "-") || strings.HasPrefix(hmacKey, "-") {
+		return m.GetGoogleCAView(ctx), "", errors.New("EAB keyId 或 b64MacKey 包含非法字符")
 	}
 
 	redactEnv := []string{
@@ -625,14 +648,28 @@ func (m *Manager) RegisterGoogleAccount(ctx context.Context, email, kid, hmacKey
 	}
 
 	nowStr := m.now().UTC().Format(time.RFC3339)
-	_ = m.Store.SetSetting(ctx, settingGoogleCAEmail, email)
-	_ = m.Store.SetSetting(ctx, settingGoogleCAKIDMasked, MaskSecret(kid))
-	_ = m.Store.SetSetting(ctx, settingGoogleCAHMACReady, "true")
-	_ = m.Store.SetSetting(ctx, settingGoogleCARegistered, "true")
-	_ = m.Store.SetSetting(ctx, settingGoogleCARegAt, nowStr)
+	if err := m.Store.SetSetting(ctx, settingGoogleCAEmail, email); err != nil {
+		return m.GetGoogleCAView(ctx), logText, err
+	}
+	if err := m.Store.SetSetting(ctx, settingGoogleCAKIDMasked, MaskSecret(kid)); err != nil {
+		return m.GetGoogleCAView(ctx), logText, err
+	}
+	if err := m.Store.SetSetting(ctx, settingGoogleCAHMACReady, "true"); err != nil {
+		return m.GetGoogleCAView(ctx), logText, err
+	}
+	if err := m.Store.SetSetting(ctx, settingGoogleCARegistered, "true"); err != nil {
+		return m.GetGoogleCAView(ctx), logText, err
+	}
+	if err := m.Store.SetSetting(ctx, settingGoogleCARegAt, nowStr); err != nil {
+		return m.GetGoogleCAView(ctx), logText, err
+	}
 	// 注册成功后清除一次性 EAB 明文，防止长期落库留存敏感凭证。
-	_ = m.Store.SetSetting(ctx, settingGoogleCAKID, "")
-	_ = m.Store.SetSetting(ctx, settingGoogleCAHMAC, "")
+	if err := m.Store.SetSetting(ctx, settingGoogleCAKID, ""); err != nil {
+		return m.GetGoogleCAView(ctx), logText, fmt.Errorf("清除临时 EAB KID 失败: %w", err)
+	}
+	if err := m.Store.SetSetting(ctx, settingGoogleCAHMAC, ""); err != nil {
+		return m.GetGoogleCAView(ctx), logText, fmt.Errorf("清除临时 EAB HMAC 失败: %w", err)
+	}
 
 	m.audit(ctx, actor, clientIP, "cert_google_ca_register", fmt.Sprintf("成功绑定 Google Public CA 账户（%s）", email))
 	return m.GetGoogleCAView(ctx), logText, nil
@@ -752,14 +789,32 @@ func (m *Manager) SaveCredential(ctx context.Context, rootDomain, provider, labe
 	}
 	normRoot = ExtractRootDomain(normRoot)
 
+	// 仅拷贝当前服务商字段白名单，禁止调用方注入内部路径键（如 CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE）。
+	specDef, ok := FindProvider(provider)
+	if !ok {
+		return CredentialView{}, fmt.Errorf("不支持的 DNS 服务商：%q", provider)
+	}
+	allowedKeys := make(map[string]struct{}, len(specDef.Fields))
+	for _, f := range specDef.Fields {
+		allowedKeys[f.EnvKey] = struct{}{}
+	}
+
 	// 若同根域名已有记录且某密钥字段留空，则保留原有密钥，避免编辑备注时误清。
 	merged := map[string]string{}
-	if existing, err := m.Store.GetDNSCredentialByRoot(ctx, normRoot); err == nil && existing.Provider == provider {
-		for k, v := range existing.Secrets {
-			merged[k] = v
+	var prevGCloudKeyFile string
+	if existing, err := m.Store.GetDNSCredentialByRoot(ctx, normRoot); err == nil {
+		if existing.Provider == provider {
+			for k, v := range existing.Secrets {
+				merged[k] = v
+			}
+		} else if existing.Provider == ProviderGCloud {
+			prevGCloudKeyFile = existing.Secrets[GCloudAuthFileOverrideKey]
 		}
 	}
 	for k, v := range secrets {
+		if _, allowed := allowedKeys[k]; !allowed {
+			continue
+		}
 		if strings.TrimSpace(v) != "" {
 			merged[k] = strings.TrimSpace(v)
 		}
@@ -801,12 +856,17 @@ func (m *Manager) SaveCredential(ctx context.Context, rootDomain, provider, labe
 	if err != nil {
 		return CredentialView{}, err
 	}
+	if prevGCloudKeyFile != "" && prevGCloudKeyFile != cleaned[GCloudAuthFileOverrideKey] {
+		m.removeManagedGCloudSAKeyFile(prevGCloudKeyFile)
+	}
 	m.audit(ctx, actor, clientIP, "dns_credential_save", fmt.Sprintf("保存根域名 %s 的 %s DNS 凭证", normRoot, spec.Name))
 	return toCredentialView(saved), nil
 }
 
 // DeleteCredential 删除指定 DNS API 凭证。
 func (m *Manager) DeleteCredential(ctx context.Context, id int64, actor, clientIP string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	cred, err := m.Store.GetDNSCredential(ctx, id)
 	if err != nil {
 		return err
@@ -893,6 +953,9 @@ func (m *Manager) GetCertificateLog(ctx context.Context, id int64) (string, stri
 
 // Issue 使用 acme.sh 申请 ec-384 证书，并以 --ecc 安装至 /etc/ssl/vpshub/。
 func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	installed, _ := m.IsAcmeInstalled()
 	if !installed {
 		return CertView{}, errors.New("尚未安装 acme.sh，请先前往「软件商城」一键安装后再申请证书")
@@ -1026,7 +1089,7 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 				env = append(env, "__VPSHUB_REDACT__="+strings.TrimSpace(req.GoogleEABHMACKey))
 			}
 			logBuf.WriteString("[步骤 1/3] 正在注册并绑定 Google Public CA 账户（EAB 参数已脱敏）\n")
-			_, regLog, regErr := m.RegisterGoogleAccount(ctx, req.GoogleEmail, req.GoogleEABKID, req.GoogleEABHMACKey, req.Actor, req.ClientIP)
+			_, regLog, regErr := m.registerGoogleAccountLocked(ctx, req.GoogleEmail, req.GoogleEABKID, req.GoogleEABHMACKey, req.Actor, req.ClientIP)
 			logBuf.WriteString(redactSecrets(regLog, env))
 			if regErr != nil {
 				return CertView{}, &IssueError{
@@ -1077,6 +1140,15 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 	}
 
 	certPath, keyPath := m.CertPathsForDomain(domain)
+	existingCert, existingErr := m.Store.GetCertificateByDomain(ctx, domain)
+	hasValidExisting := existingErr == nil && existingCert.Status == "valid"
+	// 若用户显式切换了 CA（如 Let's Encrypt <-> Google），即使本机尚未到期也不得跳过签发，避免张冠李戴。
+	if caServer != m.getCertCAServer(ctx, domain) && !req.Force {
+		hasDifferentCA := existingErr == nil
+		if hasDifferentCA {
+			issueArgs = append(issueArgs, "--force")
+		}
+	}
 	// 传给 acme.sh 的真实环境变量需剔除仅用于日志脱敏的占位键。
 	execEnv := filterExecEnv(env)
 	issueRes := m.runAcme(ctx, execEnv, issueArgs...)
@@ -1085,19 +1157,23 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 		if isAcmeIssueSkipped(issueRes) {
 			logBuf.WriteString("[步骤 2/3] 检测到本机已存在有效证书，跳过重复签发，直接安装并登记\n")
 		} else {
-			_, _ = m.Store.UpsertCertificate(ctx, store.CertificateRecord{
-				Domain:          domain,
-				AltDomains:      altDomains,
-				RootDomain:      rootDomain,
-				Method:          method,
-				DNSProvider:     dnsProvider,
-				DNSCredentialID: credID,
-				KeyType:         DefaultKeyLength,
-				CertPath:        certPath,
-				KeyPath:         keyPath,
-				Status:          "error",
-				LastLog:         logBuf.String(),
-			})
+			if hasValidExisting {
+				_ = m.Store.UpdateCertificateLog(ctx, existingCert.ID, existingCert.Status, redactSecrets(logBuf.String(), env), "")
+			} else {
+				_, _ = m.Store.UpsertCertificate(ctx, store.CertificateRecord{
+					Domain:          domain,
+					AltDomains:      altDomains,
+					RootDomain:      rootDomain,
+					Method:          method,
+					DNSProvider:     dnsProvider,
+					DNSCredentialID: credID,
+					KeyType:         DefaultKeyLength,
+					CertPath:        certPath,
+					KeyPath:         keyPath,
+					Status:          "error",
+					LastLog:         redactSecrets(logBuf.String(), env),
+				})
+			}
 			m.audit(ctx, req.Actor, req.ClientIP, "cert_issue_failed", fmt.Sprintf("签发证书 %s（%s）失败", domain, method))
 			return CertView{}, &IssueError{
 				Message: fmt.Sprintf("证书签发失败：%s", tailString(redactSecrets(issueRes.Output, env), 400)),
@@ -1118,24 +1194,29 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 	}
 	logBuf.WriteString(fmt.Sprintf("[步骤 3/3] 安装 ECC 证书至 %s 与 %s\n", certPath, keyPath))
 	instRes := m.runAcme(ctx, nil, installArgs...)
-	logBuf.WriteString(instRes.Output + "\n")
+	safeInstOut := redactSecrets(instRes.Output, env)
+	logBuf.WriteString(safeInstOut + "\n")
 	if instRes.Err != nil {
-		_, _ = m.Store.UpsertCertificate(ctx, store.CertificateRecord{
-			Domain:          domain,
-			AltDomains:      altDomains,
-			RootDomain:      rootDomain,
-			Method:          method,
-			DNSProvider:     dnsProvider,
-			DNSCredentialID: credID,
-			KeyType:         DefaultKeyLength,
-			CertPath:        certPath,
-			KeyPath:         keyPath,
-			Status:          "error",
-			LastLog:         logBuf.String(),
-		})
+		if hasValidExisting {
+			_ = m.Store.UpdateCertificateLog(ctx, existingCert.ID, existingCert.Status, redactSecrets(logBuf.String(), env), "")
+		} else {
+			_, _ = m.Store.UpsertCertificate(ctx, store.CertificateRecord{
+				Domain:          domain,
+				AltDomains:      altDomains,
+				RootDomain:      rootDomain,
+				Method:          method,
+				DNSProvider:     dnsProvider,
+				DNSCredentialID: credID,
+				KeyType:         DefaultKeyLength,
+				CertPath:        certPath,
+				KeyPath:         keyPath,
+				Status:          "error",
+				LastLog:         redactSecrets(logBuf.String(), env),
+			})
+		}
 		m.audit(ctx, req.Actor, req.ClientIP, "cert_install_failed", fmt.Sprintf("安装证书 %s 到独立目录失败", domain))
 		return CertView{}, &IssueError{
-			Message: fmt.Sprintf("证书安装落盘失败：%s", tailString(instRes.Output, 400)),
+			Message: fmt.Sprintf("证书安装落盘失败：%s", tailString(safeInstOut, 400)),
 			Log:     redactSecrets(logBuf.String(), env),
 		}
 	}
@@ -1146,8 +1227,9 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 
 	nowStr := m.now().UTC().Format(time.RFC3339)
 	info := ParseCertFile(certPath, m.now())
-	status := "valid"
+	status := "missing"
 	if info.ValidFile {
+		status = "valid"
 		if info.DaysRemaining < 0 {
 			status = "expired"
 		} else if info.DaysRemaining <= 15 {
@@ -1166,7 +1248,7 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 		CertPath:        certPath,
 		KeyPath:         keyPath,
 		Status:          status,
-		LastLog:         logBuf.String(),
+		LastLog:         redactSecrets(logBuf.String(), env),
 		LastIssuedAt:    nowStr,
 		LastRenewedAt:   nowStr,
 	})
@@ -1194,6 +1276,9 @@ func (m *Manager) Issue(ctx context.Context, req IssueRequest) (CertView, error)
 
 // Renew 手动强制续签指定证书并重新解析到期时间。
 func (m *Manager) Renew(ctx context.Context, id int64, actor, clientIP string) (CertView, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	installed, _ := m.IsAcmeInstalled()
 	if !installed {
 		return CertView{}, errors.New("尚未安装 acme.sh，请先前往「软件商城」安装")
@@ -1212,13 +1297,15 @@ func (m *Manager) Renew(ctx context.Context, id int64, actor, clientIP string) (
 		}
 		var secrets map[string]string
 		if rec.DNSCredentialID > 0 {
-			if cred, err := m.Store.GetDNSCredential(ctx, rec.DNSCredentialID); err == nil {
-				secrets = cred.Secrets
-				if rec.DNSProvider == ProviderGCloud {
-					if keyFile := strings.TrimSpace(secrets[GCloudAuthFileOverrideKey]); keyFile != "" {
-						if _, statErr := os.Stat(keyFile); statErr != nil {
-							return CertView{}, fmt.Errorf("Google Cloud Service Account 密钥文件缺失（%s），请在「1. DNS 配置」重新上传或粘贴", keyFile)
-						}
+			cred, cerr := m.Store.GetDNSCredential(ctx, rec.DNSCredentialID)
+			if cerr != nil {
+				return CertView{}, fmt.Errorf("读取关联 DNS 凭证（ID=%d）失败: %w", rec.DNSCredentialID, cerr)
+			}
+			secrets = cred.Secrets
+			if rec.DNSProvider == ProviderGCloud {
+				if keyFile := strings.TrimSpace(secrets[GCloudAuthFileOverrideKey]); keyFile != "" {
+					if _, statErr := os.Stat(keyFile); statErr != nil {
+						return CertView{}, fmt.Errorf("Google Cloud Service Account 密钥文件缺失（%s），请在「1. DNS 配置」重新上传或粘贴", keyFile)
 					}
 				}
 			}
@@ -1233,12 +1320,14 @@ func (m *Manager) Renew(ctx context.Context, id int64, actor, clientIP string) (
 
 	var logBuf strings.Builder
 	logBuf.WriteString(fmt.Sprintf("[手动续签] %s — %s\n", m.now().UTC().Format(time.RFC3339), targetDomain))
-	res := m.runAcme(ctx, env, "--renew", "-d", targetDomain, "--ecc", "--force")
-	logBuf.WriteString(redactSecrets(res.Output, env) + "\n")
+	res := m.runAcme(ctx, filterExecEnv(env), "--renew", "-d", targetDomain, "--ecc", "--force")
+	safeRenewOut := redactSecrets(res.Output, env)
+	logBuf.WriteString(safeRenewOut + "\n")
 	if res.Err != nil {
-		_ = m.Store.UpdateCertificateLog(ctx, rec.ID, "error", logBuf.String(), "")
+		_ = m.Store.UpdateCertificateLog(ctx, rec.ID, "error", redactSecrets(logBuf.String(), env), "")
 		m.audit(ctx, actor, clientIP, "cert_renew_failed", fmt.Sprintf("手动续签证书 %s 失败", rec.Domain))
-		return CertView{}, fmt.Errorf("证书续签失败：%s", tailString(redactSecrets(res.Output, env), 400))
+		m.notifyRenewFailed(ctx, rec.Domain, tailString(safeRenewOut, 400))
+		return CertView{}, fmt.Errorf("证书续签失败：%s", tailString(safeRenewOut, 400))
 	}
 
 	// 续签后再次执行 --install-cert --ecc 保证落盘路径与重载命令一致。
@@ -1248,23 +1337,30 @@ func (m *Manager) Renew(ctx context.Context, id int64, actor, clientIP string) (
 		"--fullchain-file", rec.CertPath,
 		"--reloadcmd", m.reloadCmd(),
 	)
-	logBuf.WriteString(instRes.Output + "\n")
+	safeInstOut := redactSecrets(instRes.Output, env)
+	logBuf.WriteString(safeInstOut + "\n")
 	if instRes.Err != nil {
-		_ = m.Store.UpdateCertificateLog(ctx, rec.ID, "error", logBuf.String(), "")
-		return CertView{}, fmt.Errorf("续签后安装证书失败：%s", tailString(instRes.Output, 400))
+		_ = m.Store.UpdateCertificateLog(ctx, rec.ID, "error", redactSecrets(logBuf.String(), env), "")
+		m.audit(ctx, actor, clientIP, "cert_install_failed", fmt.Sprintf("续签后安装证书 %s 失败", rec.Domain))
+		m.notifyRenewFailed(ctx, rec.Domain, tailString(safeInstOut, 400))
+		return CertView{}, fmt.Errorf("续签后安装证书失败：%s", tailString(safeInstOut, 400))
 	}
+
+	_ = os.Chmod(rec.CertPath, 0o644)
+	_ = os.Chmod(rec.KeyPath, 0o640)
 
 	nowStr := m.now().UTC().Format(time.RFC3339)
 	info := ParseCertFile(rec.CertPath, m.now())
-	status := "valid"
+	status := "missing"
 	if info.ValidFile {
+		status = "valid"
 		if info.DaysRemaining < 0 {
 			status = "expired"
 		} else if info.DaysRemaining <= 15 {
 			status = "expiring"
 		}
 	}
-	_ = m.Store.UpdateCertificateLog(ctx, rec.ID, status, logBuf.String(), nowStr)
+	_ = m.Store.UpdateCertificateLog(ctx, rec.ID, status, redactSecrets(logBuf.String(), env), nowStr)
 	m.audit(ctx, actor, clientIP, "cert_renew", fmt.Sprintf("手动续签证书 %s 成功", rec.Domain))
 
 	updated, err := m.Store.GetCertificate(ctx, id)
@@ -1290,6 +1386,9 @@ func (m *Manager) Renew(ctx context.Context, id int64, actor, clientIP string) (
 
 // DeleteCertificate 删除证书记录（若正被站点引用则拦截，防止网站挂掉）。
 func (m *Manager) DeleteCertificate(ctx context.Context, id int64, deleteFiles bool, actor, clientIP string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	rec, err := m.Store.GetCertificate(ctx, id)
 	if err != nil {
 		return err
@@ -1305,11 +1404,107 @@ func (m *Manager) DeleteCertificate(ctx context.Context, id int64, deleteFiles b
 		return err
 	}
 	if deleteFiles {
-		_ = os.Remove(rec.CertPath)
-		_ = os.Remove(rec.KeyPath)
+		base := filepath.Clean(m.certDir()) + string(os.PathSeparator)
+		if cp := filepath.Clean(rec.CertPath); strings.HasPrefix(cp, base) {
+			_ = os.Remove(cp)
+		}
+		if kp := filepath.Clean(rec.KeyPath); strings.HasPrefix(kp, base) {
+			_ = os.Remove(kp)
+		}
 	}
 	m.audit(ctx, actor, clientIP, "cert_delete", fmt.Sprintf("删除证书记录 %s（delete_files=%v）", rec.Domain, deleteFiles))
 	return nil
+}
+
+func (m *Manager) notifyRenewFailed(ctx context.Context, domain, detail string) {
+	if m.AlertFn == nil {
+		return
+	}
+	alertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	subj := fmt.Sprintf("[VPS Hub 告警] SSL 证书续签失败：%s", domain)
+	body := fmt.Sprintf("域名：%s\n时间（UTC）：%s\n错误摘要：\n%s\n", domain, m.now().UTC().Format(time.RFC3339), detail)
+	_ = m.AlertFn(alertCtx, "cert_renew_failed", subj, body)
+}
+
+// Start 启动内建 SSL 证书自动续签调度器（弥补仅解压 acme.sh 时无系统 cron 的缺陷）。
+func (m *Manager) Start() {
+	m.stopMu.Lock()
+	if m.stopCh != nil {
+		m.stopMu.Unlock()
+		return
+	}
+	ch := make(chan struct{})
+	m.stopCh = ch
+	m.stopMu.Unlock()
+
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		// 启动后延迟 30 秒执行一次权限整理与系统 cron 自愈，之后每 12 小时触发 acme.sh --cron。
+		timer := time.NewTimer(30 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ch:
+			return
+		case <-timer.C:
+			m.ensureAcmeCronAndPerms()
+			m.runAutoRenewTick()
+		}
+
+		ticker := time.NewTicker(12 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ch:
+				return
+			case <-ticker.C:
+				m.runAutoRenewTick()
+			}
+		}
+	}()
+}
+
+// Stop 安全停止自动续签后台协程。
+func (m *Manager) Stop() {
+	m.stopMu.Lock()
+	ch := m.stopCh
+	m.stopCh = nil
+	m.stopMu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+	m.wg.Wait()
+}
+
+func (m *Manager) ensureAcmeCronAndPerms() {
+	if installed, _ := m.IsAcmeInstalled(); !installed {
+		return
+	}
+	home := m.acmeHome()
+	_ = os.Chmod(home, 0o700)
+	if info, err := os.Stat(filepath.Join(home, "account.conf")); err == nil && !info.IsDir() {
+		_ = os.Chmod(filepath.Join(home, "account.conf"), 0o600)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = m.runAcme(ctx, nil, "--install-cronjob")
+}
+
+func (m *Manager) runAutoRenewTick() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if installed, _ := m.IsAcmeInstalled(); !installed {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	res := m.runAcme(ctx, nil, "--cron")
+	if res.Err != nil {
+		safeOut := redactSecrets(res.Output, nil)
+		m.audit(ctx, "system", "", "cert_renew_failed", "自动续签任务 acme.sh --cron 失败："+tailString(safeOut, 300))
+		m.notifyRenewFailed(ctx, "acme.sh --cron", tailString(safeOut, 500))
+	}
 }
 
 // ParseCertFile 使用 Go crypto/x509 真实解析 PEM 证书文件并计算剩余有效天数。

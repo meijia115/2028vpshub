@@ -192,9 +192,21 @@ func (d *FTPDest) ListBackups(ctx context.Context, cfg FTPConfig) ([]BackupVersi
 	return items, nil
 }
 
-// DownloadFile 从 FTP/FTPS 下载指定加密备份包到本地路径。
+// DownloadFile 从 FTP/FTPS 下载指定加密备份包到本地路径（严格限定在 cfg.RemoteDir 且匹配备份包前后缀）。
 func (d *FTPDest) DownloadFile(ctx context.Context, cfg FTPConfig, remotePath, dstPath string) error {
+	if strings.ContainsAny(remotePath, "\r\n\x00") {
+		return errors.New("远端备份路径包含非法控制字符")
+	}
+	baseDir := NormalizeRemoteDir(cfg.RemoteDir)
 	clean := NormalizeRemoteDir(remotePath)
+	prefix := baseDir
+	if prefix != "/" {
+		prefix += "/"
+	}
+	baseName := path.Base(clean)
+	if !strings.HasPrefix(clean, prefix) || !strings.HasPrefix(baseName, ArchivePrefix) || !strings.HasSuffix(baseName, ArchiveSuffix) {
+		return fmt.Errorf("安全拦截：远端路径 %q 不在允许的备份目录 %q 内", clean, baseDir)
+	}
 	c, err := dialFTP(ctx, cfg, d.Timeout)
 	if err != nil {
 		return err

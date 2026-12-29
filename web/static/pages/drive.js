@@ -1,5 +1,5 @@
 import { apiGet, apiPost } from "../api.js";
-import { bindAdvPanels, confirmDialog, copyText, esc, openModal, toast } from "../ui.js";
+import { bindAdvPanels, confirmDialog, copyText, esc, openModal, svgIcon, toast } from "../ui.js";
 
 function randomAlnumPassword(len = 24) {
   const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -54,19 +54,19 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
     <div class="page-header">
       <div>
         <h1>网盘与离线下载向导</h1>
-        <p class="page-desc">四步打通 Telegram 无限网盘与离线下载闭环：Teldrive 2.0.17 → 专版 Rclone v1.76.1 + WebDAV → OpenList v4.2.10 → Aria2 1.37.0。</p>
+        <p class="page-desc">四步打通 Telegram 网盘与离线下载闭环：Teldrive → 专版 Rclone + WebDAV 桥接 → OpenList 聚合 → Aria2 离线下载。</p>
       </div>
       <div class="header-actions">
-        <button type="button" class="btn btn-sm" id="drv-refresh">↻ 刷新状态</button>
+        <button type="button" class="btn btn-sm" id="drv-refresh">${svgIcon("refresh")} 刷新状态</button>
       </div>
     </div>
 
     <div class="pill-tabs" role="tablist" aria-label="网盘四步向导">
       <button type="button" class="pill-tab ${activeStep === "teldrive" ? "active" : ""}" role="tab" data-drv-step="teldrive" aria-selected="${activeStep === "teldrive"}">
-        <span class="step-num">1</span>Teldrive 2.0
+        <span class="step-num">1</span>Teldrive
       </button>
       <button type="button" class="pill-tab ${activeStep === "rclone" ? "active" : ""}" role="tab" data-drv-step="rclone" aria-selected="${activeStep === "rclone"}">
-        <span class="step-num">2</span>专版 Rclone 与 WebDAV
+        <span class="step-num">2</span>Rclone 与 WebDAV
       </button>
       <button type="button" class="pill-tab ${activeStep === "openlist" ? "active" : ""}" role="tab" data-drv-step="openlist" aria-selected="${activeStep === "openlist"}">
         <span class="step-num">3</span>OpenList 聚合
@@ -77,7 +77,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
     </div>
 
     <div id="drv-root">
-      <div class="card"><span class="td-muted">正在检测 Teldrive 2.0.17、专版 Rclone v1.76.1 与宿主机内存状态...</span></div>
+      <div class="card"><span class="td-muted">正在检测网盘组件与宿主机内存状态...</span></div>
     </div>
   `;
 
@@ -147,19 +147,20 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
     const pgPreWarn = pgPre.status === "warn" || pgPre.status === "block";
     const allowedText = Array.isArray(td.allowed_users) ? td.allowed_users.join(", ") : "";
     const proxiesText = Array.isArray(td.trusted_proxies) ? td.trusted_proxies.join(", ") : "127.0.0.1/32";
+    const tgHashMasked = Boolean(!td.using_default_tg && String(td.tg_app_hash || "").includes("****"));
 
     root.innerHTML = `
       <div class="card">
         <div class="card-head">
           <div>
             <h2 class="card-title">
-              第一步：Teldrive 2.0（固定 2.0.17）
+              第一步：Teldrive 服务配置
               <span class="badge ${td.installed ? "ok" : "warn"}">${td.installed ? "已安装" : "未安装"}</span>
               <span class="badge ${td.service_active ? "ok" : ""}">${td.service_active ? "运行中" : esc(td.service_status || "未运行")}</span>
               ${td.healthy ? `<span class="badge ok">健康</span>` : ""}
               ${td.config_perm ? `<span class="badge ${td.config_perm === "0600" ? "ok" : "warn"}">${esc(td.config_perm)}</span>` : ""}
             </h2>
-            <p class="card-sub">对齐 2.0.17 官方 <span class="mono">config.toml</span> 结构${td.installed && td.health_message ? ` · ${esc(td.health_message)}` : ""}。</p>
+            <p class="card-sub">${td.installed && td.health_message ? `${esc(td.health_message)}` : "兼容 Teldrive 2.x 标准配置文件结构，自动管理数据库与安全密钥。"}</p>
           </div>
           <div class="btn-group">
             ${!td.installed
@@ -241,7 +242,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
             </div>
             <div class="field">
               <label for="td-tg-hash">app-hash</label>
-              <input type="text" id="td-tg-hash" class="mono" value="${esc(td.tg_app_hash || "8da85b0d5bfe62527e5b244c209159c3")}">
+              <input type="${tgHashMasked ? "password" : "text"}" id="td-tg-hash" class="mono" autocomplete="off" value="${tgHashMasked ? "" : esc(td.tg_app_hash || "8da85b0d5bfe62527e5b244c209159c3")}" placeholder="${tgHashMasked ? esc(`已保存专属凭证（${td.tg_app_hash}），留空保留原值`) : "粘贴 Telegram app_hash"}">
             </div>
             <div class="field">
               <label for="td-upload-threads">上传线程数（<span class="mono">upload-threads</span>）</label>
@@ -330,7 +331,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
         <div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
           <button type="button" class="btn btn-primary" id="td-save-btn">保存 Teldrive 配置并重启检测</button>
           <button type="button" class="btn btn-accent" id="td-bind-domain-btn">一键绑定域名（反代模板）</button>
-          ${td.bound_domain ? `<a class="btn btn-sm" href="https://${esc(td.bound_domain)}" target="_blank" rel="noopener">打开 https://${esc(td.bound_domain)} ↗</a>` : ""}
+          ${td.bound_domain ? `<a class="btn btn-sm" href="https://${esc(td.bound_domain)}" target="_blank" rel="noopener noreferrer">打开 https://${esc(td.bound_domain)} ↗</a>` : ""}
           <button type="button" class="btn btn-sm" id="td-next-step" style="margin-left:auto">下一步：配置专版 Rclone →</button>
         </div>
       </div>
@@ -369,13 +370,16 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
 
     // 服务控制
     for (const act of ["start", "restart", "stop"]) {
-      document.getElementById(`td-svc-${act}`)?.addEventListener("click", async () => {
+      document.getElementById(`td-svc-${act}`)?.addEventListener("click", async (ev) => {
+        const btn = ev.currentTarget;
+        btn.disabled = true;
         try {
           await apiPost("/api/drive/teldrive/service", { action: act });
           toast(`已对 Teldrive 执行 ${act}`, "ok");
           loadStatus(false);
         } catch (err) {
           toast(err.message, "danger");
+          btn.disabled = false;
         }
       });
     }
@@ -427,11 +431,13 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
     });
 
     // 测试数据库连接
-    document.getElementById("td-test-db")?.addEventListener("click", async () => {
+    document.getElementById("td-test-db")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const dsn = document.getElementById("td-db-url")?.value.trim() || "";
       const schema = document.getElementById("td-db-schema")?.value.trim() || "teldrive";
       const outEl = document.getElementById("td-db-test-out");
       if (outEl) outEl.innerHTML = `<span class="td-muted">正在连接测试（超时 10s）...</span>`;
+      btn.disabled = true;
       try {
         const res = await apiPost("/api/drive/teldrive/test-db", { db_url: dsn, db_schema: schema });
         lastDbTest = res.result || { ok: res.ok, message: res.ok ? "连接成功" : "连接失败" };
@@ -439,6 +445,8 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
       } catch (err) {
         lastDbTest = { ok: false, message: err.message };
         showDbTestOut(lastDbTest);
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -564,8 +572,11 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
             <input type="text" id="td-bind-domain" placeholder="td.example.com" value="${esc(td.bound_domain || "")}">
           </div>
           <div class="field">
-            <label for="td-bind-cert">关联 SSL 证书</label>
-            <select id="td-bind-cert">${certOpts}</select>
+            <label for="td-bind-cert">关联 SSL 证书（留空按域名自动匹配）</label>
+            <select id="td-bind-cert">
+              <option value="">自动匹配证书</option>
+              ${certOpts}
+            </select>
             <div class="field-hint">支持泛域名证书自动匹配（如 <span class="mono">*.example.com</span>）。</div>
           </div>
         `}
@@ -607,20 +618,21 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
   function renderRcloneStep(root) {
     const rc = snap.rclone || {};
     const wd = snap.webdav || {};
+    const wdPassMasked = Boolean(wd.has_password || String(wd.password || "").includes("****"));
     const chunkOpts = Array.isArray(rc.chunk_size_options) ? rc.chunk_size_options : ["64Mi", "128Mi"];
     const concOpts = Array.isArray(rc.concurrency_options) ? rc.concurrency_options : [1, 2];
 
     root.innerHTML = `
-      <!-- 卡片 1：专版 Rclone v1.76.1 -->
+      <!-- 卡片 1：专版 Rclone -->
       <div class="card">
         <div class="card-head">
           <div>
             <h2 class="card-title">
-              第二步（A）：专版 Rclone（固定 v1.76.1）
+              第二步（A）：专版 Rclone 配置
               <span class="badge ${rc.installed ? "ok" : "warn"}">${rc.installed ? "已安装" : "未安装"}</span>
               ${rc.config_perm ? `<span class="badge ${rc.config_perm === "0600" ? "ok" : "warn"}">${esc(rc.config_perm)}</span>` : ""}
             </h2>
-            <p class="card-sub">使用 <span class="mono">tgdrive/rclone v1.76.1</span> 新版 <span class="mono">api_key</span> 字段${rc.memory_tip ? ` · ${esc(rc.memory_tip)}` : ""}。</p>
+            <p class="card-sub">适配新版 <span class="mono">api_key</span> 鉴权字段${rc.memory_tip ? ` · ${esc(rc.memory_tip)}` : ""}。</p>
           </div>
           ${!rc.installed ? `<button type="button" class="btn btn-sm btn-primary" id="rc-goto-store">前往软件商城安装</button>` : ""}
         </div>
@@ -635,11 +647,11 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
             <div class="field">
               <label for="rc-api-key">Teldrive API 密钥（<span class="mono">api_key</span>）</label>
               <input type="password" id="rc-api-key" class="mono" placeholder="${rc.has_api_key ? esc("已保存：" + rc.masked_api_key + "（留空保持不变）") : "粘贴从 Teldrive 2.0 控制台复制的 API Key"}" value="">
-              <div class="field-hint">${rc.has_api_key ? "已加密脱敏回显，留空保存会继续保留原密钥。" : "注意：新版 v1.76.1 必须填 api_key，非旧版 access_token。"}</div>
+              <div class="field-hint">${rc.has_api_key ? "已加密脱敏回显，留空保存会继续保留原密钥。" : "注意：新版 Rclone 必须填 api_key，非旧版 access_token。"}</div>
             </div>
           </div>
           <div class="drv-subbox">
-            <div style="font-weight:600;margin-bottom:6px">3 步复制 API Key（大白话指引）</div>
+            <div style="font-weight:600;margin-bottom:6px">获取 Teldrive API Key 指引</div>
             <ol style="margin:0;padding-left:18px;font-size:13px;color:var(--text-muted);line-height:1.75">
               <li>打开第一步绑定的 Teldrive 网页并用 Telegram 登录。</li>
               <li>点击左侧/右上角进入「设置 / API Keys」，新增一个密钥并复制完整内容。</li>
@@ -698,7 +710,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
         <div class="card-head">
           <div>
             <h2 class="card-title">第二步（B）：透明化本机 WebDAV 桥接（对接后续 OpenList）</h2>
-            <p class="card-sub">OpenList v4.2.10 自带的旧版 Teldrive 驱动与 Teldrive 2.0 鉴权不兼容，通过本机 WebDAV 服务中转最稳妥、不掉线。</p>
+            <p class="card-sub">通过本机 WebDAV 服务中转对接 OpenList，避免直接驱动兼容性问题、连接更稳定。</p>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
             <span class="badge ${wd.service_active ? "ok" : "muted"}">${wd.service_active ? "桥接运行中" : esc(wd.service_status || "未运行")}</span>
@@ -707,7 +719,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
         </div>
 
         <div class="alert info" style="margin-bottom:12px">
-          <strong>凭据隔离与 1C1G 保护：</strong>账号密码独立写入 <span class="mono">${esc(wd.env_path || "/etc/rclone/webdav.env")}</span>（权限 <span class="mono">0600</span>），自动密码仅含字母与数字；启动参数固定附带 <span class="mono">--buffer-size 16M</span>（不启用 <span class="mono">--vfs-cache-mode full</span>），设置 <span class="mono">OOMScoreAdjust=${esc(String(wd.oom_score ?? -200))}</span>，避免小内存机爆内存或占满磁盘。
+          <strong>凭据隔离与低内存保护：</strong>账号密码独立写入 <span class="mono">${esc(wd.env_path || "/etc/rclone/webdav.env")}</span>（权限 <span class="mono">0600</span>），并已自动限制读写缓存大小，避免小内存机型发生内存溢出或占满磁盘。
         </div>
 
         <div class="grid-3">
@@ -721,10 +733,10 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
             <input type="text" id="wd-user" class="mono" value="${esc(wd.username || "openlist_dav")}">
           </div>
           <div class="field">
-            <label for="wd-pass">WebDAV 内部密码（可核对/修改）</label>
+            <label for="wd-pass">WebDAV 内部密码</label>
             <div style="display:flex;gap:6px">
-              <input type="${showWebdavPass ? "text" : "password"}" id="wd-pass" class="mono" value="${esc(wd.password || "")}">
-              <button type="button" class="btn btn-sm" id="wd-toggle-pass" title="显示或隐藏">${showWebdavPass ? "隐藏" : "查看"}</button>
+              <input type="${showWebdavPass ? "text" : "password"}" id="wd-pass" class="mono" autocomplete="new-password" value="${wdPassMasked ? "" : esc(wd.password || "")}" placeholder="${wdPassMasked ? esc(`已保存（${wd.password || "****"}），留空保持不变`) : "留空保存时自动生成"}">
+              <button type="button" class="btn btn-sm" id="wd-toggle-pass" title="显示或隐藏新输入密码">${showWebdavPass ? "隐藏" : "查看"}</button>
               <button type="button" class="btn btn-sm" id="wd-gen-pass" title="生成纯字母数字强密码">随机</button>
             </div>
           </div>
@@ -826,13 +838,16 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
     });
 
     for (const act of ["restart", "stop"]) {
-      document.getElementById(`wd-svc-${act}`)?.addEventListener("click", async () => {
+      document.getElementById(`wd-svc-${act}`)?.addEventListener("click", async (ev) => {
+        const btn = ev.currentTarget;
+        btn.disabled = true;
         try {
           await apiPost("/api/drive/webdav/service", { action: act });
           toast(`已对 WebDAV 桥接执行 ${act}`, "ok");
           loadStatus(false);
         } catch (err) {
           toast(err.message, "danger");
+          btn.disabled = false;
         }
       });
     }
@@ -840,7 +855,11 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
     document.getElementById("wd-copy-summary")?.addEventListener("click", () => {
       const addr = document.getElementById("wd-addr")?.value.trim() || wd.addr || "127.0.0.1:5245";
       const user = document.getElementById("wd-user")?.value.trim() || wd.username || "";
-      const pass = document.getElementById("wd-pass")?.value.trim() || wd.password || "";
+      const pass = document.getElementById("wd-pass")?.value.trim() || "";
+      if (!pass && wdPassMasked) {
+        copyText(`WebDAV 地址: http://${addr}\n用户名: ${user}`, "已复制地址与用户名（安全起见未回显旧密码，下一步挂载留空即可自动复用）");
+        return;
+      }
       copyText(`WebDAV 地址: http://${addr}\n用户名: ${user}\n密码: ${pass}`, "已复制 WebDAV 接入摘要");
     });
     document.getElementById("wd-next-step")?.addEventListener("click", () => setStep("openlist"));
@@ -849,6 +868,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
   function renderOpenListStep(root) {
     const ol = snap.openlist || {};
     const mp = ol.mount_preview || {};
+    const mpPassMasked = Boolean(!mp.password || String(mp.password).includes("****"));
     const certs = snap.certificates || [];
 
     root.innerHTML = `
@@ -856,7 +876,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
         <div class="card-head">
           <div>
             <h2 class="card-title">
-              第三步：OpenList（v4.2.10 musl 静态版）
+              第三步：OpenList 服务配置
               <span class="badge ${ol.installed ? "ok" : "warn"}">${ol.installed ? "已安装" : "未安装"}</span>
               <span class="badge ${ol.service_active ? "ok" : ""}">${ol.service_active ? "运行中" : esc(ol.service_status || "未运行")}</span>
               <span class="badge ${ol.locked_local ? "ok" : "warn"}">${ol.locked_local ? "仅本机回环" : "未锁本机"}</span>
@@ -908,7 +928,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
         <div class="card-head">
           <div>
             <h2 class="card-title">2. 透明化 WebDAV 挂载对照表单（对接第 2 步 Teldrive 2.0）</h2>
-            <p class="card-sub">因为 OpenList v4.2.10 内置旧版 teldrive 驱动与 Teldrive 2.0.17 鉴权不兼容且无原生 rclone 驱动，通过第 2 步本机 WebDAV（<span class="mono">127.0.0.1:5245</span>）对接最稳妥、不掉线。</p>
+            <p class="card-sub">OpenList 内置旧版 teldrive 驱动与 Teldrive 2.x 鉴权不兼容，通过第 2 步本机 WebDAV（<span class="mono">127.0.0.1:5245</span>）对接更稳妥。</p>
           </div>
           ${ol.last_mount_path ? `<span class="badge ok">已挂载 ${esc(ol.last_mount_path)}</span>` : `<span class="badge muted">待挂载</span>`}
         </div>
@@ -948,9 +968,9 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
             </div>
           </div>
           <div class="field">
-            <label for="ol-mount-pass">WebDAV 密码（自动带入第 2 步）</label>
+            <label for="ol-mount-pass">WebDAV 密码（留空自动沿用第 2 步密码）</label>
             <div style="display:flex;gap:6px">
-              <input type="${showOlDavPass ? "text" : "password"}" id="ol-mount-pass" class="mono" value="${esc(mp.password || "")}">
+              <input type="${showOlDavPass ? "text" : "password"}" id="ol-mount-pass" class="mono" autocomplete="new-password" value="${mpPassMasked ? "" : esc(mp.password || "")}" placeholder="${mpPassMasked ? esc(`已自动脱敏（${mp.password || "****"}），留空自动复用第 2 步密码`) : "输入 WebDAV 密码"}">
               <button type="button" class="btn btn-sm" id="ol-toggle-dav-pass">${showOlDavPass ? "隐藏" : "查看"}</button>
               <button type="button" class="btn btn-sm" data-ol-copy="ol-mount-pass" data-ol-label="WebDAV 密码">复制</button>
             </div>
@@ -1011,29 +1031,36 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
     document.getElementById("ol-prev-step")?.addEventListener("click", () => setStep("rclone"));
     document.getElementById("ol-next-step")?.addEventListener("click", () => setStep("aria2"));
 
-    document.getElementById("ol-lock-cfg")?.addEventListener("click", async () => {
+    document.getElementById("ol-lock-cfg")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
       try {
         const res = await apiPost("/api/drive/openlist/lock-config", {});
         toast(res.message || "已锁定本机监听 127.0.0.1:5244", "ok");
         await loadStatus(false);
       } catch (err) {
         toast(err.message, "danger", 5000);
+        btn.disabled = false;
       }
     });
 
     for (const act of ["start", "restart", "stop"]) {
-      document.getElementById(`ol-svc-${act}`)?.addEventListener("click", async () => {
+      document.getElementById(`ol-svc-${act}`)?.addEventListener("click", async (ev) => {
+        const btn = ev.currentTarget;
+        btn.disabled = true;
         try {
           await apiPost("/api/drive/openlist/service", { action: act });
           toast(`已对 openlist.service 执行 ${act}`, "ok");
           loadStatus(false);
         } catch (err) {
           toast(err.message, "danger");
+          btn.disabled = false;
         }
       });
     }
 
-    document.getElementById("ol-bind-btn")?.addEventListener("click", async () => {
+    document.getElementById("ol-bind-btn")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const domain = document.getElementById("ol-bind-domain")?.value.trim() || "";
       let certDomain = document.getElementById("ol-bind-cert")?.value || "";
       if (!domain) {
@@ -1041,6 +1068,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
         return;
       }
       if (!certDomain) certDomain = matchCertDomain(domain, certs);
+      btn.disabled = true;
       try {
         const res = await apiPost("/api/drive/openlist/bind-domain", { domain, cert_domain: certDomain });
         toast(res.message || "OpenList 域名绑定成功", "ok", 5000);
@@ -1048,6 +1076,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
         await loadStatus(false);
       } catch (err) {
         toast(err.message, "danger", 5500);
+        btn.disabled = false;
       }
     });
 
@@ -1069,6 +1098,8 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
     });
 
     document.getElementById("ol-copy-all")?.addEventListener("click", () => {
+      const passInputVal = document.getElementById("ol-mount-pass")?.value || "";
+      const passDisplay = passInputVal || (mpPassMasked ? "<留空即可自动沿用第 2 步已保存密码>" : "");
       const lines = [
         `驱动: WebDav`,
         `挂载路径: ${document.getElementById("ol-mount-path")?.value.trim() || "/Teldrive"}`,
@@ -1077,7 +1108,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
         `厂商: other`,
         `地址: ${document.getElementById("ol-mount-addr")?.value.trim() || "http://127.0.0.1:5245"}`,
         `用户名: ${document.getElementById("ol-mount-user")?.value.trim() || ""}`,
-        `密码: ${document.getElementById("ol-mount-pass")?.value || ""}`,
+        `密码: ${passDisplay}`,
         `根文件夹路径: ${document.getElementById("ol-mount-root")?.value.trim() || "/"}`,
       ];
       copyText(lines.join("\n"), "已复制全部 OpenList WebDAV 挂载参数");
@@ -1126,7 +1157,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
         <div class="card-head">
           <div>
             <h2 class="card-title">
-              第四步：Aria2 离线下载（1.37.0 静态版）
+              第四步：Aria2 离线下载
               <span class="badge ${ar.installed ? "ok" : "warn"}">${ar.installed ? "已安装" : "未安装"}</span>
               <span class="badge ${ar.service_active ? "ok" : ""}">${ar.service_active ? "运行中" : esc(ar.service_status || "未运行")}</span>
               <span class="badge ${ar.session_exists ? "ok" : "warn"}">${ar.session_exists ? "session 就绪" : "待建 session"}</span>
@@ -1280,13 +1311,16 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
     document.getElementById("ar-prev-step")?.addEventListener("click", () => setStep("openlist"));
 
     for (const act of ["start", "restart", "stop"]) {
-      document.getElementById(`ar-svc-${act}`)?.addEventListener("click", async () => {
+      document.getElementById(`ar-svc-${act}`)?.addEventListener("click", async (ev) => {
+        const btn = ev.currentTarget;
+        btn.disabled = true;
         try {
           await apiPost("/api/drive/aria2/service", { action: act });
           toast(`已对 aria2.service 执行 ${act}`, "ok");
           loadStatus(false);
         } catch (err) {
           toast(err.message, "danger");
+          btn.disabled = false;
         }
       });
     }
@@ -1315,9 +1349,11 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
       }
     });
 
-    document.getElementById("ar-test-rpc-btn")?.addEventListener("click", async () => {
+    document.getElementById("ar-test-rpc-btn")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const out = document.getElementById("ar-rpc-out");
       if (out) out.innerHTML = `<span class="td-muted">正在调用 aria2.getVersion...</span>`;
+      btn.disabled = true;
       try {
         const res = await apiPost("/api/drive/aria2/test-rpc", {});
         lastAria2Test = res.result || { ok: res.ok, message: res.ok ? "连通正常" : "检测失败" };
@@ -1325,6 +1361,8 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
       } catch (err) {
         lastAria2Test = { ok: false, message: err.message };
         showAria2TestOut(lastAria2Test);
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -1415,7 +1453,7 @@ export function renderDrivePage(container, { navigate, initialTab = "", onTabCha
       ? `<span style="color:var(--ok, #3fb950)">✓ ${esc(res.message || "RPC 连通正常")}</span>`
       : `<span style="color:var(--danger, #f85149)">✗ ${esc(res.message || "检测失败")}</span>`;
     if (res.disk_low && res.disk_warning) {
-      html += `<div style="color:var(--danger, #f85149);margin-top:4px;font-weight:600">⚠ ${esc(res.disk_warning)}</div>`;
+      html += `<div style="color:var(--danger, #f85149);margin-top:4px;font-weight:600">[磁盘告警] ${esc(res.disk_warning)}</div>`;
     }
     out.innerHTML = html;
   }

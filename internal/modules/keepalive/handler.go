@@ -3,6 +3,7 @@ package keepalive
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 
 	"github.com/meijia115/2028vpshub/internal/core/store"
@@ -60,7 +61,10 @@ func (h *Handler) HandleTestCaptcha(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		APIKey string `json:"api_key"`
 	}
-	_ = decodeJSON(w, r, &req)
+	if err := decodeJSONOptional(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
+		return
+	}
 	actor, ip := h.id(r)
 	bal, view, err := h.Service.TestTwoCaptcha(r.Context(), req.APIKey, actor, ip)
 	if err != nil {
@@ -147,7 +151,10 @@ func (h *Handler) HandleResetProfile(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ResetIdentity bool `json:"reset_identity"`
 	}
-	_ = decodeJSON(w, r, &req)
+	if err := decodeJSONOptional(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
+		return
+	}
 	actor, ip := h.id(r)
 	info, err := h.Service.ResetTaskProfile(r.Context(), id, req.ResetIdentity, actor, ip)
 	if err != nil {
@@ -218,10 +225,27 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	if r.Body == nil {
-		return nil
+		return errors.New("请求体为空")
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 512*1024)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("请求体包含多余数据")
+	}
+	return nil
+}
+
+func decodeJSONOptional(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil || r.ContentLength == 0 {
+		return nil
+	}
+	err := decodeJSON(w, r, dst)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }

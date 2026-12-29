@@ -229,7 +229,14 @@ func BuildMIMEMessageWithOptions(cfg SMTPConfig, recipients []string, subject, b
 		if filename == "" || filename == "." || filename == "/" {
 			filename = "attachment.bin"
 		}
-		ctype := strings.TrimSpace(att.ContentType)
+		ctype := strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(att.ContentType))
+		if ctype != "" {
+			if mt, _, err := mime.ParseMediaType(ctype); err == nil {
+				ctype = mt
+			} else {
+				ctype = ""
+			}
+		}
 		if ctype == "" {
 			ctype = mime.TypeByExtension(strings.ToLower(filepath.Ext(filename)))
 		}

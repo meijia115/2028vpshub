@@ -20,7 +20,7 @@ export function mountDaeSection(container, { navigate, onRegisterActions } = {})
   container.innerHTML = `<div class="card"><span class="td-muted">正在检测内核 eBPF/BTF 支持与 dae 分流状态...</span></div>`;
 
   if (typeof onRegisterActions === "function") {
-    onRegisterActions([{ label: "↻ 刷新状态", onClick: () => load(true) }]);
+    onRegisterActions([{ label: "刷新状态", icon: "refresh", onClick: () => load(true) }]);
   }
 
   async function load(showToast = false) {
@@ -73,7 +73,7 @@ export function mountDaeSection(container, { navigate, onRegisterActions } = {})
         <div class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">dae CDN 白名单透明分流（固定 ${esc(daeSnap.version || "v1.1.0")}）</h2>
+              <h2 class="card-title">dae CDN 白名单透明分流${daeSnap.version ? `（${esc(daeSnap.version)}）` : ""}</h2>
               <p class="card-sub">仅命中 <span class="mono">cdn.dat</span> 的出站流量走前置节点，其余流量 <span class="mono">fallback: direct</span>（零外部 geoip.dat 依赖）。</p>
             </div>
             <div class="btn-group">
@@ -224,13 +224,15 @@ export function mountDaeSection(container, { navigate, onRegisterActions } = {})
       if (span) span.textContent = e.target.checked ? "已开启" : "已关闭（推荐）";
     });
 
-    container.querySelector("#dae-test-node")?.addEventListener("click", async () => {
+    container.querySelector("#dae-test-node")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const link = container.querySelector("#dae-node-link")?.value.trim() || "";
       const box = container.querySelector("#dae-test-result");
       if (!link) {
         toast("请先粘贴前置节点链接", "warn");
         return;
       }
+      btn.disabled = true;
       if (box) box.innerHTML = `<span class="td-muted" style="font-size:12.5px">正在检测节点连通性...</span>`;
       try {
         const res = await apiPost("/api/routing/dae/test-node", { node_link: link });
@@ -242,6 +244,8 @@ export function mountDaeSection(container, { navigate, onRegisterActions } = {})
         if (box) {
           box.innerHTML = `<div class="alert danger" style="font-size:12.5px;margin-bottom:0">${esc(err.message)}</div>`;
         }
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -271,8 +275,10 @@ export function mountDaeSection(container, { navigate, onRegisterActions } = {})
 
     container.querySelector("#cdn-update-btn")?.addEventListener("click", () => updateCDNLists(""));
 
-    container.querySelector("#cdn-save-custom")?.addEventListener("click", async () => {
+    container.querySelector("#cdn-save-custom")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const text = container.querySelector("#cdn-custom-text")?.value || "";
+      btn.disabled = true;
       try {
         const res = await apiPost("/api/routing/dae/custom-cidrs", { text });
         daeSnap = res.data || daeSnap;
@@ -280,6 +286,7 @@ export function mountDaeSection(container, { navigate, onRegisterActions } = {})
         toast(res.message || "已保存自定义 CIDR 并重编 cdn.dat", "ok");
       } catch (err) {
         toast(`保存自定义 CIDR 失败：${err.message}`, "danger", 5500);
+        btn.disabled = false;
       }
     });
   }
@@ -336,7 +343,7 @@ export function mountTrafficSection(container, { onRegisterActions } = {}) {
     if (typeof onRegisterActions !== "function") return;
     const acts = [
       { label: "立即采样一次", onClick: () => sampleNow() },
-      { label: "↻ 刷新状态", onClick: () => load(true) },
+      { label: "刷新状态", icon: "refresh", onClick: () => load(true) },
     ];
     if (trafficSnap && trafficSnap.guard_active) {
       acts.push({ label: "解除限流保护", className: "btn-danger", onClick: () => handleRelease() });
@@ -361,7 +368,7 @@ export function mountTrafficSection(container, { onRegisterActions } = {}) {
   async function handleRelease() {
     const ok = await confirmDialog({
       title: "解除限流保护",
-      message: "确认立即删除独立 nftables 表 inet vpshub_traffic_guard 并恢复全部出站流量吗？",
+      message: "确认立即解除月度流量超限阻断规则并恢复全部出站流量吗？",
       confirmLabel: "确认解除",
     });
     if (!ok) return;
@@ -404,7 +411,7 @@ export function mountTrafficSection(container, { onRegisterActions } = {}) {
       ${trafficSnap.guard_active ? `
         <div class="alert danger m2-banner" style="margin-bottom:16px">
           <div>
-            <strong>⚠ 防超额出站阻断已生效：</strong>已通过独立 nftables 表 <span class="mono">inet vpshub_traffic_guard</span> 阻断非 SSH 与面板的出站流量。
+            <strong>防超额出站阻断已生效：</strong>已通过系统防火墙独立策略阻断非 SSH 与面板的出站流量。
             直连面板端口（<span class="mono">${esc(String(trafficSnap.protected_panel_port || ""))}</span>）与 SSH（<span class="mono">${esc(sshPorts.join(", ") || "22")}</span>）已强制放行。
           </div>
           <button type="button" class="btn btn-sm btn-danger" id="tr-release-top">立即解除限流保护</button>
@@ -535,6 +542,18 @@ export function mountTrafficSection(container, { onRegisterActions } = {}) {
       const iface = container.querySelector("#tr-iface")?.value.trim() || "";
       const overLimitAction = container.querySelector("#tr-action")?.value || "alert_only";
 
+      if (overLimitAction === "shutdown") {
+        const ok = await confirmDialog({
+          title: "确认启用超额自动关机",
+          message: "当月出站流量达到 100% 时，系统将发送告警邮件并自动关机（poweroff），关机后需在云服务商控制台手动开机。确定启用该高危动作吗？",
+          confirmLabel: "确认保存",
+          danger: true,
+        });
+        if (!ok) return;
+      }
+
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
       try {
         const res = await apiPut("/api/routing/traffic/config", {
           reset_day: resetDay,
@@ -549,6 +568,7 @@ export function mountTrafficSection(container, { onRegisterActions } = {}) {
         toast(res.message || "已保存流量策略", "ok");
       } catch (err) {
         toast(`保存失败：${err.message}`, "danger", 5000);
+        if (btn) btn.disabled = false;
       }
     });
   }

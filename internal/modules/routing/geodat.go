@@ -42,6 +42,9 @@ func NormalizeCIDRs(rawList []string) ([]string, error) {
 			p = netip.PrefixFrom(addr, addr.BitLen())
 		}
 		p = p.Masked()
+		if p.Bits() == 0 {
+			return nil, fmt.Errorf("出于安全限制，禁止使用全网段默认路由 CIDR %q", raw)
+		}
 		if _, dup := seen[p]; dup {
 			continue
 		}

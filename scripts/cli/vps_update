@@ -17,6 +17,13 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --source)
       OVERRIDE_SOURCE="${2:-}"
+      case "${OVERRIDE_SOURCE}" in
+        alwaysdata|github) ;;
+        *)
+          echo "[ERROR] 无效的下载源：${OVERRIDE_SOURCE}（仅支持 alwaysdata 或 github）" >&2
+          exit 1
+          ;;
+      esac
       shift 2
       ;;
     --data-dir)
@@ -215,8 +222,9 @@ fetch_manifest_with_confirm() {
   return 0
 }
 
-if ! fetch_manifest_with_confirm "${ACTIVE_SRC}"; then
-  rc=$?
+rc=0
+fetch_manifest_with_confirm "${ACTIVE_SRC}" || rc=$?
+if [ "${rc}" -ne 0 ]; then
   case "${rc}" in
     1) reason="下载 panel-manifest.json 失败" ;;
     2) reason="下载 panel-manifest.sig 失败" ;;
@@ -274,12 +282,30 @@ if [ "${LATEST_VER}" = "${CURRENT_VER}" ] && [ "${FORCE_REINSTALL}" -ne 1 ]; the
   exit 0
 fi
 
+if [ "${FORCE_REINSTALL}" -ne 1 ] && [ -n "${CURRENT_VER}" ] && [ "${CURRENT_VER}" != "unknown" ]; then
+  if ! python3 - "${CURRENT_VER}" "${LATEST_VER}" <<'PY'
+import re, sys
+def parse_ver(s):
+    s = s.strip().lower().lstrip('v')
+    core = s.split('-', 1)[0]
+    parts = [int(x) if x.isdigit() else 0 for x in re.split(r'[._]', core) if x != '']
+    return parts
+cur, lat = parse_ver(sys.argv[1]), parse_ver(sys.argv[2])
+if cur and lat and lat < cur:
+    raise SystemExit(1)
+PY
+  then
+    echo "[ERROR] 远端清单版本 (${LATEST_VER}) 低于当前版本 (${CURRENT_VER})，已拦截降级；如需强制安装请加 --force。" >&2
+    exit 1
+  fi
+fi
+
 fetch_binary() {
   local src="$1"
   local url
   url="$(download_asset_url "${src}" "${BIN_AD_PATH}" "${BIN_GH_PATH}")"
   echo "正在下载：${url}"
-  curl -fsSL --connect-timeout 15 --max-time 300 -o "${WORKDIR}/${BIN_NAME}" "${url}"
+  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -o "${WORKDIR}/${BIN_NAME}" "${url}"
 }
 
 if ! fetch_binary "${ACTIVE_SRC}"; then
@@ -305,8 +331,15 @@ mv -f "${BIN}.new" "${BIN}"
 
 echo "正在重启 vpshub 服务以应用新版本..."
 systemctl restart vpshub
-sleep 1
-if systemctl is-active --quiet vpshub; then
+UP_OK=0
+for _ in $(seq 1 10); do
+  if systemctl is-active --quiet vpshub; then
+    UP_OK=1
+    break
+  fi
+  sleep 0.5
+done
+if [ "${UP_OK}" -eq 1 ]; then
   echo "[OK] 面板已成功升级至 ${LATEST_VER}，所有数据与配置均已保留。"
   exit 0
 else

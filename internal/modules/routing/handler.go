@@ -3,6 +3,7 @@ package routing
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 )
@@ -83,11 +84,9 @@ func (h *Handler) HandleDaeUpdateLists(w http.ResponseWriter, r *http.Request) {
 		Source string `json:"source"`
 	}
 	// 允许空请求体（默认走首选源）
-	if r.ContentLength > 0 {
-		if err := decodeJSON(w, r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, "请求参数格式错误："+err.Error())
-			return
-		}
+	if err := decodeJSONOptional(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求参数格式错误："+err.Error())
+		return
 	}
 	actor, ip := h.identity(r)
 	snap, err := h.Dae.UpdateCDNLists(r.Context(), req.Source, actor, ip)
@@ -225,7 +224,24 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("请求体包含多余数据")
+	}
+	return nil
+}
+
+func decodeJSONOptional(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil || r.ContentLength == 0 {
+		return nil
+	}
+	err := decodeJSON(w, r, dst)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

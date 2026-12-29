@@ -21,16 +21,16 @@ type loginRequest struct {
 	CaptchaToken string `json:"captcha_token"`
 }
 
-func extractSessionToken(r *http.Request) string {
+func extractSessionToken(r *http.Request) (token string, viaCookie bool) {
 	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
 		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
-			return strings.TrimSpace(auth[7:])
+			return strings.TrimSpace(auth[7:]), false
 		}
 	}
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
-		return c.Value
+		return c.Value, true
 	}
-	return ""
+	return "", false
 }
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {
@@ -40,10 +40,16 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			writeError(w, http.StatusInternalServerError, "读取面板配置失败")
 			return
 		}
-		token := extractSessionToken(r)
+		token, viaCookie := extractSessionToken(r)
 		if token == "" {
 			writeError(w, http.StatusUnauthorized, "未登录或登录已过期")
 			return
+		}
+		if viaCookie && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
+			if !verifySameOriginCSRF(r) {
+				writeError(w, http.StatusForbidden, "CSRF 安全校验未通过，请刷新页面后重试")
+				return
+			}
 		}
 		sess, err := s.store.GetAndTouchSession(r.Context(), token, settings.SessionIdleMinutes)
 		if err != nil {
@@ -73,7 +79,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取认证状态失败")
 		return
 	}
-	token := extractSessionToken(r)
+	token, _ := extractSessionToken(r)
 	authed := false
 	username := ""
 	if token != "" {
@@ -181,8 +187,20 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		codeOK := false
+		var matchedStep int64
 		if strings.TrimSpace(req.TOTPCode) != "" {
-			codeOK = VerifyTOTPCode(secret, req.TOTPCode, time.Now())
+			ok, step := VerifyTOTPCodeWithStep(secret, req.TOTPCode, time.Now())
+			if ok {
+				lastStepStr, _, _ := s.store.GetSetting(r.Context(), "auth.totp_last_step")
+				if lastStepStr == "" || fmt.Sprintf("%d", step) != lastStepStr {
+					var lastStep int64
+					_, _ = fmt.Sscanf(lastStepStr, "%d", &lastStep)
+					if step > lastStep {
+						codeOK = true
+						matchedStep = step
+					}
+				}
+			}
 		} else if strings.TrimSpace(req.RecoveryCode) != "" {
 			ok, err := s.store.ConsumeRecoveryCode(r.Context(), req.RecoveryCode)
 			if err != nil {
@@ -194,18 +212,36 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		if !codeOK {
 			nextLock, _ := s.store.RecordLoginFailure(r.Context(), clientIP, settings.MaxLoginFailures, settings.LockoutMinutes)
-			_ = s.audit.Log(r.Context(), adminUser, clientIP, "auth", "login_2fa_failed",
-				fmt.Sprintf("2FA 动态码或应急恢复码错误（失败 %d/%d 次）", nextLock.FailCount, settings.MaxLoginFailures))
+			detail := fmt.Sprintf("2FA 动态码或应急恢复码错误（失败 %d/%d 次）", nextLock.FailCount, settings.MaxLoginFailures)
+			if nextLock.Locked {
+				detail += "，已触发临时锁定"
+			}
+			_ = s.audit.Log(r.Context(), adminUser, clientIP, "auth", "login_2fa_failed", detail)
+			if nextLock.Locked {
+				if s.onLoginBruteforce != nil {
+					go s.onLoginBruteforce(context.Background(), clientIP, adminUser, nextLock.FailCount, settings.LockoutMinutes)
+				}
+				remainSec := int(math.Ceil(time.Until(nextLock.LockedUntil).Seconds()))
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{
+					"ok":                  false,
+					"error":               fmt.Sprintf("连续失败次数已达上限，已临时锁定 %d 秒", remainSec),
+					"retry_after_seconds": remainSec,
+				})
+				return
+			}
 			writeError(w, http.StatusUnauthorized, "请提供正确的 6 位动态码或未使用过的一次性应急恢复码")
 			return
+		}
+		if matchedStep > 0 {
+			_ = s.store.SetSetting(r.Context(), "auth.totp_last_step", fmt.Sprintf("%d", matchedStep))
 		}
 	}
 
 	// 5. 登录成功：清除防爆破计数
 	_ = s.store.ResetLoginFailures(r.Context(), clientIP)
 
-	// 6. 判断本次是否通过已绑定的域名登录；若是，解锁“关闭原 IP+自签端口公网访问”开关
-	viaDomain := settings.BoundDomain != "" && strings.EqualFold(reqHost, settings.BoundDomain)
+	// 6. 判断本次是否通过已绑定的域名反代登录；若是，解锁“关闭原 IP+自签端口公网访问”开关
+	viaDomain := isLoopbackPeer(r.RemoteAddr) && settings.BoundDomain != "" && strings.EqualFold(reqHost, settings.BoundDomain)
 	if viaDomain && !settings.DomainLoginVerified {
 		_ = s.store.MarkDomainLoginVerified(r.Context())
 	}
@@ -242,12 +278,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	settings, _ := s.store.LoadSettings(r.Context())
-	token := extractSessionToken(r)
+	token, _ := extractSessionToken(r)
 	if token != "" {
-		_ = s.store.DeleteSession(r.Context(), token)
+		if sess, err := s.store.GetAndTouchSession(r.Context(), token, settings.SessionIdleMinutes); err == nil {
+			_ = s.store.DeleteSession(r.Context(), token)
+			_ = s.audit.Log(r.Context(), sess.Username, extractClientIP(r), "auth", "logout", "用户主动退出登录")
+		} else {
+			_ = s.store.DeleteSession(r.Context(), token)
+		}
 	}
 	s.clearSessionCookie(w, r, settings.EntryPath)
-	_ = s.audit.Log(r.Context(), settings.AdminUsername, extractClientIP(r), "auth", "logout", "用户主动退出登录")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

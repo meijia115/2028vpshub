@@ -1,24 +1,9 @@
 import { apiGet, apiPost, apiPut } from "../api.js";
-import { closeModal, confirmDialog, copyText, esc, formatTime, openModal, toast } from "../ui.js";
-
-function loadScriptOnce(src) {
-  return new Promise((resolve, reject) => {
-    if (document.querySelector(`script[src="${src}"]`)) {
-      resolve();
-      return;
-    }
-    const s = document.createElement("script");
-    s.src = src;
-    s.async = true;
-    s.defer = true;
-    s.onload = () => resolve();
-    s.onerror = () => reject(new Error("无法加载官方人机验证组件（请检查网络）"));
-    document.head.appendChild(s);
-  });
-}
+import { closeModal, confirmDialog, copyText, esc, formatTime, loadScriptOnce, openModal, toast } from "../ui.js";
 
 export function mountSettingsSection(container, { section = "entry", onUsernameChanged, onForceRelogin, onRegisterActions } = {}) {
   let stopped = false;
+  let activeCountdownTimer = null;
   let curSettings = null;
   let recoveryRemaining = 0;
   let canDisableIP = false;
@@ -28,7 +13,7 @@ export function mountSettingsSection(container, { section = "entry", onUsernameC
   container.innerHTML = `<div class="card"><div class="td-muted">正在读取配置...</div></div>`;
 
   if (typeof onRegisterActions === "function") {
-    onRegisterActions([{ label: "↻ 重新读取配置", onClick: () => loadSettings() }]);
+    onRegisterActions([{ label: "重新读取配置", onClick: () => loadSettings() }]);
   }
 
   async function loadSettings() {
@@ -150,29 +135,36 @@ export function mountSettingsSection(container, { section = "entry", onUsernameC
       });
     });
 
-    body.querySelector("#btn-save-source")?.addEventListener("click", async () => {
+    body.querySelector("#btn-save-source")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const checked = body.querySelector('input[name="pref-source"]:checked')?.value;
+      btn.disabled = true;
       try {
         await apiPut("/api/settings/source", { preferred_source: checked });
         toast("首选下载源已保存", "ok");
         await loadSettings();
       } catch (err) {
         toast(err.message || "保存失败", "danger");
+        btn.disabled = false;
       }
     });
 
     body.querySelector("#form-domain")?.addEventListener("submit", async (e) => {
       e.preventDefault();
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
       try {
         await apiPut("/api/settings/domain", { domain: body.querySelector("#set-domain").value.trim() });
         toast("绑定域名设置已更新", "ok");
         await loadSettings();
       } catch (err) {
         toast(err.message || "保存域名失败", "danger");
+        if (btn) btn.disabled = false;
       }
     });
 
-    body.querySelector("#btn-toggle-ip-access")?.addEventListener("click", async () => {
+    body.querySelector("#btn-toggle-ip-access")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const next = !s.disable_ip_access;
       const ok = await confirmDialog({
         title: next ? "确认关闭原 IP 访问" : "恢复原 IP 访问",
@@ -183,12 +175,14 @@ export function mountSettingsSection(container, { section = "entry", onUsernameC
         danger: next,
       });
       if (!ok) return;
+      btn.disabled = true;
       try {
         const res = await apiPut("/api/settings/ip-access", { disable_ip_access: next });
         toast(res.message || "已更新", "ok");
         await loadSettings();
       } catch (err) {
         toast(err.message || "更新失败", "danger");
+        btn.disabled = false;
       }
     });
 
@@ -243,6 +237,10 @@ export function mountSettingsSection(container, { section = "entry", onUsernameC
   }
 
   function startRedirectCountdown(updated) {
+    if (activeCountdownTimer) {
+      window.clearInterval(activeCountdownTimer);
+      activeCountdownTimer = null;
+    }
     let left = Number(updated.countdown_seconds || 5);
     const targetUrl = updated.new_url;
     const notice = updated.firewall_notice ? `<div class="alert warn" style="margin-top:10px;margin-bottom:0;">${esc(updated.firewall_notice)}</div>` : "";
@@ -259,17 +257,23 @@ export function mountSettingsSection(container, { section = "entry", onUsernameC
         <p style="margin:12px 0 0;color:var(--text-muted);" id="cd-timer-text">将在 <strong style="color:var(--accent)">${left}</strong> 秒后跳转至新地址...</p>
       `,
       footerButtons: [
-        { label: "留在本页手动访问", onClick: (close) => { clearInterval(cdTimer); close(); loadSettings(); } },
-        { label: "立即前往新地址", className: "btn-primary", onClick: () => { clearInterval(cdTimer); window.location.href = targetUrl; } },
+        { label: "留在本页手动访问", onClick: (close) => { window.clearInterval(activeCountdownTimer); activeCountdownTimer = null; close(); loadSettings(); } },
+        { label: "立即前往新地址", className: "btn-primary", onClick: () => { window.clearInterval(activeCountdownTimer); activeCountdownTimer = null; window.location.href = targetUrl; } },
       ],
     });
     box?.querySelector("#cd-copy-btn")?.addEventListener("click", () => copyText(targetUrl, "已复制新访问地址"));
 
-    const cdTimer = window.setInterval(() => {
+    activeCountdownTimer = window.setInterval(() => {
+      if (stopped) {
+        window.clearInterval(activeCountdownTimer);
+        activeCountdownTimer = null;
+        return;
+      }
       left -= 1;
       const el = document.getElementById("cd-timer-text");
       if (left <= 0) {
-        window.clearInterval(cdTimer);
+        window.clearInterval(activeCountdownTimer);
+        activeCountdownTimer = null;
         if (updated.restart_required) {
           if (el) el.innerHTML = `端口已更改，请先在终端执行 <code>systemctl restart vpshub</code> 或点击「立即前往新地址」。`;
         } else {
@@ -443,6 +447,8 @@ export function mountSettingsSection(container, { section = "entry", onUsernameC
 
     body.querySelector("#form-creds")?.addEventListener("submit", async (e) => {
       e.preventDefault();
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
       try {
         const res = await apiPut("/api/settings/credentials", {
           current_password: body.querySelector("#cred-cur-pw").value,
@@ -459,11 +465,14 @@ export function mountSettingsSection(container, { section = "entry", onUsernameC
         await loadSettings();
       } catch (err) {
         toast(err.message || "更新账密失败", "danger");
+        if (btn) btn.disabled = false;
       }
     });
 
     body.querySelector("#form-sec-policy")?.addEventListener("submit", async (e) => {
       e.preventDefault();
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
       try {
         await apiPut("/api/settings/security", {
           session_idle_minutes: parseInt(body.querySelector("#pol-idle").value, 10),
@@ -474,6 +483,7 @@ export function mountSettingsSection(container, { section = "entry", onUsernameC
         await loadSettings();
       } catch (err) {
         toast(err.message || "保存失败", "danger");
+        if (btn) btn.disabled = false;
       }
     });
 
@@ -756,6 +766,10 @@ export function mountSettingsSection(container, { section = "entry", onUsernameC
   loadSettings();
   return () => {
     stopped = true;
+    if (activeCountdownTimer) {
+      window.clearInterval(activeCountdownTimer);
+      activeCountdownTimer = null;
+    }
   };
 }
 

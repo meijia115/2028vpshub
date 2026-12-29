@@ -1,5 +1,5 @@
 import { apiGet, apiPost, apiPut } from "../api.js";
-import { confirmDialog, esc, formatBytes, formatRate, formatUptime, toast } from "../ui.js";
+import { confirmDialog, esc, formatBytes, formatRate, formatUptime, svgIcon, toast } from "../ui.js";
 
 const REFRESH_MS = 3000;
 
@@ -18,7 +18,7 @@ export function renderDashboardPage(container, { navigate }) {
       <div class="header-actions">
         <span class="badge accent" id="dash-refresh-badge"><span class="dot"></span>实时刷新中</span>
         <button type="button" class="btn btn-sm hidden" id="btn-reopen-onboarding">显示开箱引导</button>
-        <button type="button" class="btn btn-sm" id="btn-dash-refresh">立即刷新</button>
+        <button type="button" class="btn btn-sm" id="btn-dash-refresh">${svgIcon("refresh")} 立即刷新</button>
       </div>
     </div>
 
@@ -107,7 +107,7 @@ export function renderDashboardPage(container, { navigate }) {
           <h2 class="card-title">底座核心服务状态</h2>
           <p class="card-sub">展示当前已纳管的底座服务（VPS Hub 面板、Xray 443、Caddy 80/8443）；所有操作都会记入审计日志。</p>
         </div>
-        <button type="button" class="btn btn-sm" id="btn-services-refresh">刷新状态</button>
+        <button type="button" class="btn btn-sm" id="btn-services-refresh">${svgIcon("refresh")} 刷新状态</button>
       </div>
       <div class="grid-3" id="dash-services" style="margin-bottom:0">
         <div class="service-card"><div class="td-muted">正在查询服务状态...</div></div>
@@ -318,16 +318,20 @@ export function renderDashboardPage(container, { navigate }) {
   }
 
   async function loadSnapshot() {
+    const badge = container.querySelector("#dash-refresh-badge");
     try {
       const res = await apiGet("/api/dashboard/snapshot");
-      if (!stopped && res?.snapshot) renderSnapshot(res.snapshot);
-    } catch (err) {
-      if (!stopped) {
-        const badge = container.querySelector("#dash-refresh-badge");
+      if (!stopped && res?.snapshot) {
         if (badge) {
-          badge.className = "badge danger";
-          badge.textContent = "刷新失败";
+          badge.className = "badge accent";
+          badge.innerHTML = `<span class="dot"></span>实时刷新中`;
         }
+        renderSnapshot(res.snapshot);
+      }
+    } catch (err) {
+      if (!stopped && badge) {
+        badge.className = "badge danger";
+        badge.textContent = "刷新失败";
       }
     }
   }
@@ -414,7 +418,7 @@ export function renderDashboardPage(container, { navigate }) {
     }
   }
 
-  async function applySwap(preset, customMB = 0) {
+  async function applySwap(preset, customMB = 0, triggerBtn = null) {
     const label = preset === "off" ? "关闭并删除 /swapfile" : `将 Swap 设置为 ${preset === "custom" ? `${customMB} MB` : preset}`;
     const ok = await confirmDialog({
       title: "确认调整 Swap 虚拟内存",
@@ -423,12 +427,15 @@ export function renderDashboardPage(container, { navigate }) {
       danger: preset === "off",
     });
     if (!ok) return;
+    if (triggerBtn) triggerBtn.disabled = true;
     try {
       const res = await apiPost("/api/dashboard/swap", { preset, custom_mb: customMB });
       toast(res.message || "Swap 已更新", "ok");
       await loadSnapshot();
     } catch (err) {
       toast(err.message || "调整 Swap 失败", "danger", 5000);
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
     }
   }
 
@@ -456,15 +463,15 @@ export function renderDashboardPage(container, { navigate }) {
   });
 
   container.querySelectorAll(".swap-preset").forEach((btn) => {
-    btn.addEventListener("click", () => applySwap(btn.dataset.preset));
+    btn.addEventListener("click", () => applySwap(btn.dataset.preset, 0, btn));
   });
-  container.querySelector("#btn-swap-custom")?.addEventListener("click", () => {
+  container.querySelector("#btn-swap-custom")?.addEventListener("click", (ev) => {
     const val = parseInt(container.querySelector("#swap-custom-mb").value, 10);
     if (!Number.isFinite(val) || val < 256 || val > 16384) {
       toast("请输入 256–16384 之间的整数（单位 MB）", "warn");
       return;
     }
-    applySwap("custom", val);
+    applySwap("custom", val, ev.currentTarget);
   });
 
   loadSnapshot();

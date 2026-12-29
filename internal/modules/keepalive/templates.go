@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -234,25 +235,51 @@ func ValidateStep(s Step) error {
 	return nil
 }
 
-func validateSafeURLTemplate(raw string) error {
+// ValidateConcreteHTTPURL 严格校验实际发起跳转的目标 URL：仅允许公网 http/https，拦截内嵌凭据、本机回环、内网与云元数据地址。
+func ValidateConcreteHTTPURL(raw string) error {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "{{site_url}}" {
-		return nil
+	if trimmed == "" {
+		return errors.New("目标 URL 不能为空")
 	}
-	if strings.HasPrefix(trimmed, "{{") && strings.Contains(trimmed, "}}") {
-		return nil
+	if strings.ContainsAny(trimmed, "\r\n\x00") {
+		return errors.New("URL 包含非法换行或空字节")
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return fmt.Errorf("URL 格式不正确：%q", raw)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
 		return fmt.Errorf("仅允许 http/https 协议 URL，拒绝 %q", u.Scheme)
 	}
-	if u.Host == "" {
+	if u.User != nil {
+		return errors.New("目标 URL 禁止内嵌用户名或密码")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
 		return fmt.Errorf("URL 缺少主机名：%q", raw)
 	}
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		return fmt.Errorf("安全策略拦截：保活任务禁止访问本机地址 %q", host)
+	}
+	if ip, ierr := netip.ParseAddr(host); ierr == nil {
+		ip = ip.Unmap()
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || host == "100.100.100.200" {
+			return fmt.Errorf("安全策略拦截：保活任务禁止访问回环、内网或云元数据 IP %q", host)
+		}
+	}
 	return nil
+}
+
+func validateSafeURLTemplate(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "{{site_url}}" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "{{site_url}}/") {
+		return ValidateConcreteHTTPURL("https://example.com" + strings.TrimPrefix(trimmed, "{{site_url}}"))
+	}
+	return ValidateConcreteHTTPURL(trimmed)
 }
 
 // ValidateSteps 校验步骤数组（限制数量防恶意超大 JSON）。

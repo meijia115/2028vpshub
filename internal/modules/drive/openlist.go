@@ -293,7 +293,7 @@ func (m *Manager) buildOpenListView(ctx context.Context, cfg OpenListConfig, wdC
 		Vendor:              "other",
 		Address:             "http://" + addr,
 		Username:            wdCfg.Username,
-		Password:            wdCfg.Password,
+		Password:            maskSecret(wdCfg.Password),
 		RootFolderPath:      "/",
 		TLSSkipVerify:       false,
 		WebProxyExplain:     "必须开启！否则浏览器点击下载时会被跳转到本机 127.0.0.1:5245 内网地址导致打不开。",
@@ -538,12 +538,23 @@ func (m *Manager) MountOpenListWebDAV(ctx context.Context, req MountWebDAVReques
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return MountWebDAVResult{}, fmt.Errorf("WebDAV 地址 %q 格式不正确（示例 http://127.0.0.1:5245）", davAddr)
 	}
+	if u.User != nil {
+		return MountWebDAVResult{}, errors.New("WebDAV 地址严禁内嵌用户名或密码")
+	}
+	hostOnly := strings.TrimSpace(u.Hostname())
+	hostIP := net.ParseIP(hostOnly)
+	if !strings.EqualFold(hostOnly, "localhost") && (hostIP == nil || !hostIP.IsLoopback()) {
+		return MountWebDAVResult{}, errors.New("安全策略限制：OpenList WebDAV 挂载目标仅允许本机回环地址（127.0.0.1 / ::1 / localhost），防止本地密码外泄或内网代理")
+	}
+	cleanURL := &url.URL{Scheme: u.Scheme, Host: u.Host, Path: strings.TrimRight(u.Path, "/")}
+	sanitizedDavAddr := cleanURL.String()
+
 	davUser := strings.TrimSpace(req.Username)
 	if davUser == "" {
 		davUser = wdCfg.Username
 	}
 	davPass := req.Password
-	if davPass == "" {
+	if davPass == "" || davPass == maskSecret(wdCfg.Password) {
 		davPass = wdCfg.Password
 	}
 	rootFolder := strings.TrimSpace(req.RootFolder)
@@ -596,7 +607,7 @@ func (m *Manager) MountOpenListWebDAV(ctx context.Context, req MountWebDAVReques
 	// OpenList v4.2.10 WebDav 标准 addition 仅保留 6 个字段，且须为 JSON 编码后的字符串
 	additionMap := map[string]any{
 		"vendor":                   "other",
-		"address":                  strings.TrimRight(davAddr, "/"),
+		"address":                  sanitizedDavAddr,
 		"username":                 davUser,
 		"password":                 davPass,
 		"root_folder_path":         rootFolder,
@@ -640,7 +651,7 @@ func (m *Manager) MountOpenListWebDAV(ctx context.Context, req MountWebDAVReques
 
 	if m.Audit != nil {
 		_ = m.Audit.Log(ctx, req.Actor, req.ClientIP, "drive", "openlist_mount_webdav",
-			fmt.Sprintf("action=%s mount_path=%s address=%s web_proxy=%t policy=%s", action, mountPath, davAddr, webProxy, webdavPolicy))
+			fmt.Sprintf("action=%s mount_path=%s address=%s web_proxy=%t policy=%s", action, mountPath, sanitizedDavAddr, webProxy, webdavPolicy))
 	}
 
 	msg := fmt.Sprintf("已成功挂载 WebDAV 存储 %s（web_proxy=%t，policy=%s）", mountPath, webProxy, webdavPolicy)
@@ -652,7 +663,7 @@ func (m *Manager) MountOpenListWebDAV(ctx context.Context, req MountWebDAVReques
 		MountPath:    mountPath,
 		WebProxy:     webProxy,
 		WebDAVPolicy: webdavPolicy,
-		Address:      davAddr,
+		Address:      sanitizedDavAddr,
 		Message:      msg,
 	}, nil
 }

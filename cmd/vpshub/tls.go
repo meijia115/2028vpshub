@@ -16,6 +16,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/meijia115/2028vpshub/internal/core/atomic"
 )
 
 // EnsureSelfSignedCert 确保面板自签 ECDSA TLS 证书与私钥存在且有效。
@@ -46,10 +48,18 @@ func EnsureSelfSignedCert(certPath, keyPath string, extraSANs []string) (tls.Cer
 	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
 		return tls.Certificate{}, false, fmt.Errorf("创建私钥目录失败: %w", err)
 	}
-	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+	if err := atomic.AtomicWriteAndReload(atomic.WriteOptions{
+		Path:    certPath,
+		Content: certPEM,
+		Perm:    0o644,
+	}); err != nil {
 		return tls.Certificate{}, false, fmt.Errorf("写入自签证书失败: %w", err)
 	}
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+	if err := atomic.AtomicWriteAndReload(atomic.WriteOptions{
+		Path:    keyPath,
+		Content: keyPEM,
+		Perm:    0o600,
+	}); err != nil {
 		return tls.Certificate{}, false, fmt.Errorf("写入自签私钥失败: %w", err)
 	}
 
@@ -81,11 +91,11 @@ func generateSelfSignedECDSACert(extraSANs []string) (certPEM, keyPEM []byte, er
 			Organization: []string{"VPS Hub"},
 		},
 		NotBefore:             now.Add(-1 * time.Hour),
-		NotAfter:              now.Add(10 * 365 * 24 * time.Hour),
-		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		NotAfter:              now.Add(825 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
-		IsCA:                  true,
+		IsCA:                  false,
 		DNSNames:              dnsNames,
 		IPAddresses:           ipAddrs,
 	}

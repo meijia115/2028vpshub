@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -221,6 +223,7 @@ type StatusSnapshot struct {
 
 // Manager 封装 M4.1（Teldrive 2.0.17 + 专版 Rclone v1.76.1 + 透明 WebDAV 桥接）与 M4.2（OpenList v4.2.10 + Aria2 1.37.0）核心能力。
 type Manager struct {
+	mu                 sync.Mutex
 	Store              *store.Store
 	Audit              *audit.Logger
 	AppStore           *appstore.Service
@@ -515,7 +518,12 @@ func (m *Manager) Snapshot(ctx context.Context) (StatusSnapshot, error) {
 		HTTPAddress:            tdCfg.HTTPAddress,
 		TrustedProxies:         tdCfg.TrustedProxies,
 		TGAppID:                tdCfg.TGAppID,
-		TGAppHash:              tdCfg.TGAppHash,
+		TGAppHash:              func() string {
+			if tdCfg.TGAppID == DefaultTGAppID && tdCfg.TGAppHash == DefaultTGAppHash {
+				return tdCfg.TGAppHash
+			}
+			return maskSecret(tdCfg.TGAppHash)
+		}(),
 		UsingDefaultTG:         tdCfg.TGAppID == DefaultTGAppID && tdCfg.TGAppHash == DefaultTGAppHash,
 		TGRateLimit:            tdCfg.TGRateLimit,
 		TGRateInterval:         tdCfg.TGRateInterval,
@@ -710,11 +718,14 @@ func NormalizeAllowedUsers(raw []string) []string {
 	return out
 }
 
-// ValidatePostgresDSN 校验 PostgreSQL 连接串基础格式。
+// ValidatePostgresDSN 校验 PostgreSQL 连接串基础格式，并拦截本机文件读取/云元数据探测参数。
 func ValidatePostgresDSN(raw string) (string, error) {
 	dsn := strings.TrimSpace(raw)
 	if dsn == "" {
 		return "", errors.New("PostgreSQL 连接串不能为空")
+	}
+	if strings.ContainsAny(dsn, "\r\n\x00") {
+		return "", errors.New("连接串包含非法换行或空字节")
 	}
 	if !strings.HasPrefix(dsn, "postgres://") && !strings.HasPrefix(dsn, "postgresql://") {
 		return "", errors.New("连接串必须以 postgres:// 或 postgresql:// 开头")
@@ -723,8 +734,31 @@ func ValidatePostgresDSN(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("连接串格式不正确：%w", err)
 	}
-	if strings.TrimSpace(u.Host) == "" {
+	h := strings.TrimSpace(u.Hostname())
+	if h == "" {
 		return "", errors.New("连接串缺少数据库主机地址")
+	}
+	if strings.HasPrefix(h, "/") {
+		return "", errors.New("安全策略拦截：禁止使用 Unix Socket 文件路径作为数据库主机")
+	}
+	if ip, ierr := netip.ParseAddr(h); ierr == nil {
+		ip = ip.Unmap()
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || h == "100.100.100.200" {
+			return "", fmt.Errorf("安全策略拦截：禁止连接链路本地或云元数据地址 %q", h)
+		}
+	}
+	for k, vals := range u.Query() {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		switch lk {
+		case "sslkey", "sslcert", "sslrootcert", "sslpassword", "passfile", "service", "servicefile", "krbsrvname":
+			return "", fmt.Errorf("安全策略拦截：禁止在连接串中使用本机凭据文件参数 %q", k)
+		case "host":
+			for _, v := range vals {
+				if strings.HasPrefix(strings.TrimSpace(v), "/") {
+					return "", errors.New("安全策略拦截：禁止使用 Unix Socket 路径连接数据库")
+				}
+			}
+		}
 	}
 	return dsn, nil
 }
@@ -954,6 +988,9 @@ func ValidateTeldriveTOML(content string) error {
 
 // SaveTeldrive 保存 Teldrive 2.0.17 配置（默认保留原有 signing-key / data-key）、原子落盘 0600 并重启检测健康状态。
 func (m *Manager) SaveTeldrive(ctx context.Context, req SaveTeldriveRequest) (TeldriveView, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	facts := m.hostFacts()
 	cfg := m.loadTeldriveConfig(ctx, facts)
 
@@ -996,25 +1033,40 @@ func (m *Manager) SaveTeldrive(ctx context.Context, req SaveTeldriveRequest) (Te
 		cfg.AutoMigrateLegacy = *req.AutoMigrateLegacy
 	}
 
-	// HTTP 监听与反代信任
+	// HTTP 监听与反代信任（强制回环，避免无 HTTPS 暴露后端端口）
 	if strings.TrimSpace(req.HTTPAddress) != "" {
 		addr := strings.TrimSpace(req.HTTPAddress)
 		host, portStr, err := net.SplitHostPort(addr)
 		if err != nil {
 			return TeldriveView{}, fmt.Errorf("监听地址 %q 格式错误（示例 127.0.0.1:8080）", addr)
 		}
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return TeldriveView{}, errors.New("为防止明文暴露服务，Teldrive 仅允许监听本机回环地址（如 127.0.0.1:8080）")
+		}
 		p, err := strconv.Atoi(portStr)
 		if err != nil || p < 1 || p > 65535 {
 			return TeldriveView{}, errors.New("监听端口必须在 1–65535 之间")
 		}
-		cfg.HTTPAddress = net.JoinHostPort(host, strconv.Itoa(p))
+		cfg.HTTPAddress = net.JoinHostPort(ip.String(), strconv.Itoa(p))
 	}
 	if len(req.TrustedProxies) > 0 {
 		cleaned := make([]string, 0, len(req.TrustedProxies))
 		for _, item := range req.TrustedProxies {
 			t := strings.TrimSpace(item)
-			if t != "" {
-				cleaned = append(cleaned, t)
+			if t == "" {
+				continue
+			}
+			if strings.ContainsAny(t, "\r\n\x00\"\\") {
+				return TeldriveView{}, fmt.Errorf("trusted_proxies 包含非法字符：%q", item)
+			}
+			if p, perr := netip.ParsePrefix(t); perr == nil {
+				cleaned = append(cleaned, p.Masked().String())
+			} else if a, aerr := netip.ParseAddr(t); aerr == nil {
+				a = a.Unmap()
+				cleaned = append(cleaned, netip.PrefixFrom(a, a.BitLen()).String())
+			} else {
+				return TeldriveView{}, fmt.Errorf("trusted_proxies 项 %q 不是合法的 IP 或 CIDR 网段", item)
 			}
 		}
 		if len(cleaned) > 0 {
@@ -1026,8 +1078,8 @@ func (m *Manager) SaveTeldrive(ctx context.Context, req SaveTeldriveRequest) (Te
 	if req.TGAppID > 0 {
 		cfg.TGAppID = req.TGAppID
 	}
-	if strings.TrimSpace(req.TGAppHash) != "" {
-		cfg.TGAppHash = strings.TrimSpace(req.TGAppHash)
+	if h := strings.TrimSpace(req.TGAppHash); h != "" && h != maskSecret(cfg.TGAppHash) {
+		cfg.TGAppHash = h
 	}
 	if req.TGRateLimit != nil {
 		cfg.TGRateLimit = *req.TGRateLimit
@@ -1141,6 +1193,14 @@ func (m *Manager) SaveTeldrive(ctx context.Context, req SaveTeldriveRequest) (Te
 		return TeldriveView{}, err
 	}
 
+	cfgSnap := takeFileSnapshot(m.teldriveConfigPath())
+	unitSnap := takeFileSnapshot(m.teldriveUnitPath())
+	rollbackFiles := func() {
+		restoreFileSnapshot(m.teldriveConfigPath(), cfgSnap)
+		restoreFileSnapshot(m.teldriveUnitPath(), unitSnap)
+		_ = m.daemonReload(ctx)
+	}
+
 	// 原子写入 /etc/teldrive/config.toml（0600 保护密钥与连接串）
 	if err := atomic.AtomicWriteAndReload(atomic.WriteOptions{
 		Path:    m.teldriveConfigPath(),
@@ -1160,12 +1220,9 @@ func (m *Manager) SaveTeldrive(ctx context.Context, req SaveTeldriveRequest) (Te
 	// 确保 systemd 单元存在且参数与 appstore / 配置手册一致（--config /etc/teldrive/config.toml）
 	if fileExists(m.teldriveBin()) {
 		if err := m.ensureTeldriveUnit(ctx); err != nil {
+			rollbackFiles()
 			return TeldriveView{}, err
 		}
-	}
-
-	if err := m.persistTeldriveConfig(ctx, cfg); err != nil {
-		return TeldriveView{}, err
 	}
 
 	startSvc := true
@@ -1175,8 +1232,14 @@ func (m *Manager) SaveTeldrive(ctx context.Context, req SaveTeldriveRequest) (Te
 	if startSvc && fileExists(m.teldriveBin()) {
 		m.enableUnit(ctx, m.teldriveUnit())
 		if err := m.controlUnit(ctx, m.teldriveUnit(), "restart"); err != nil {
-			return TeldriveView{}, fmt.Errorf("配置已写入（0600），但重启 %s 失败：%w", m.teldriveUnit(), err)
+			rollbackFiles()
+			return TeldriveView{}, fmt.Errorf("配置已回滚，重启 %s 失败：%w", m.teldriveUnit(), err)
 		}
+	}
+
+	if err := m.persistTeldriveConfig(ctx, cfg); err != nil {
+		rollbackFiles()
+		return TeldriveView{}, err
 	}
 
 	if m.Audit != nil {
@@ -1491,7 +1554,34 @@ func parseExistingTeldriveKeys(path string) (signingKey, dataKey, dbURL string) 
 }
 
 func tomlQuote(s string) string {
-	return strconv.Quote(s)
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04X`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func tomlStringArray(items []string) string {
@@ -1500,9 +1590,43 @@ func tomlStringArray(items []string) string {
 	}
 	quoted := make([]string, 0, len(items))
 	for _, it := range items {
-		quoted = append(quoted, strconv.Quote(it))
+		quoted = append(quoted, tomlQuote(it))
 	}
 	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+type fileSnapshot struct {
+	existed bool
+	perm    os.FileMode
+	data    []byte
+}
+
+func takeFileSnapshot(path string) fileSnapshot {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileSnapshot{}
+	}
+	b, rerr := os.ReadFile(path)
+	if rerr != nil {
+		return fileSnapshot{}
+	}
+	return fileSnapshot{existed: true, perm: info.Mode().Perm(), data: b}
+}
+
+func restoreFileSnapshot(path string, snap fileSnapshot) {
+	if !snap.existed {
+		_ = os.Remove(path)
+		return
+	}
+	perm := snap.perm
+	if perm == 0 {
+		perm = 0o600
+	}
+	_ = atomic.AtomicWriteAndReload(atomic.WriteOptions{
+		Path:    path,
+		Content: snap.data,
+		Perm:    perm,
+	})
 }
 
 func defaultStr(v, fallback string) string {

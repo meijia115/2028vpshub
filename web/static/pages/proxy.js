@@ -1,5 +1,5 @@
 import { apiGet, apiPost } from "../api.js";
-import { copyText, esc, toast } from "../ui.js";
+import { copyText, esc, svgIcon, toast } from "../ui.js";
 import { mountHysteriaSection } from "./proxy_hysteria.js";
 import { mountDaeSection, mountTrafficSection } from "./routing.js";
 
@@ -32,7 +32,11 @@ function renderHeaderActions(el, actions) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `btn btn-sm ${a.className || ""}`.trim();
-    btn.textContent = a.label;
+    if (a.icon) {
+      btn.innerHTML = `${svgIcon(a.icon)} ${esc(a.label)}`;
+    } else {
+      btn.textContent = a.label;
+    }
     btn.disabled = Boolean(a.disabled);
     btn.addEventListener("click", a.onClick);
     el.appendChild(btn);
@@ -47,14 +51,20 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
 
   container.innerHTML = `<div class="card"><span class="td-muted">正在加载 Xray 运行状态与本机公开站点...</span></div>`;
 
+  let generatingSecrets = false;
+
   if (typeof onRegisterActions === "function") {
     onRegisterActions([
-      { label: "↻ 刷新状态", onClick: () => loadStatus(true) },
-      { label: "🎲 预览生成新密钥", onClick: () => generateSecrets() },
+      { label: "刷新状态", icon: "refresh", onClick: () => loadStatus(true) },
+      { label: "预览生成新密钥", icon: "dice", onClick: () => generateSecrets() },
     ]);
   }
 
   async function generateSecrets(targetMode = "simple") {
+    if (generatingSecrets) return;
+    generatingSecrets = true;
+    const genBtns = [container.querySelector("#px-gen-btn"), container.querySelector("#px-adv-gen-keys")].filter(Boolean);
+    genBtns.forEach((b) => { b.disabled = true; });
     try {
       const res = await apiPost("/api/proxy/xray/generate", {});
       draftSecrets = res.data;
@@ -81,6 +91,9 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
       }
     } catch (err) {
       toast(`生成密钥失败：${err.message}`, "danger");
+    } finally {
+      generatingSecrets = false;
+      genBtns.forEach((b) => { b.disabled = false; });
     }
   }
 
@@ -118,7 +131,7 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
   function renderClientRow(c, idx) {
     const flowVal = c.flow || "";
     return `
-      <div class="px-client-row" data-client-row style="display:grid;grid-template-columns:1.5fr 1fr 1fr auto auto;gap:8px;align-items:center">
+      <div class="px-client-row" data-client-row>
         <input type="text" class="mono" data-client-uuid placeholder="UUID（留空点右侧按钮生成）" value="${esc(c.id || "")}" />
         <input type="text" data-client-email placeholder="用户备注（选填）" value="${esc(c.email || "")}" />
         <select data-client-flow title="Vision 模式下流控选项；XHTTP 模式下自动留空">
@@ -134,11 +147,15 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
 
   function randomUUIDFallback() {
     if (crypto && typeof crypto.randomUUID === "function") return crypto.randomUUID();
-    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (ch) => {
-      const r = (Math.random() * 16) | 0;
-      const v = ch === "x" ? r : (r & 0x3) | 0x8;
-      return v.toString(16);
-    });
+    if (crypto && typeof crypto.getRandomValues === "function") {
+      const b = new Uint8Array(16);
+      crypto.getRandomValues(b);
+      b[6] = (b[6] & 0x0f) | 0x40;
+      b[8] = (b[8] & 0x3f) | 0x80;
+      const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+      return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+    }
+    throw new Error("当前浏览器环境不支持安全随机数生成");
   }
 
   function renderAll() {
@@ -203,8 +220,9 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
       `);
     }
 
+    const hasActiveSelfCandidate = Boolean(defaultSelfSteal && candidates.some((c) => c.domain === defaultSelfSteal));
     const shareBodyHTML = snap.configured
-      ? `${snap.server_address_missing ? `<div class="alert warn" style="margin-bottom:10px">当前使用外部公共伪装目标，且尚未填写「连接地址」。请先在左侧填写后保存，再生成完整二维码。</div>` : ""}
+      ? `${snap.server_address_missing ? `<div class="alert warn" style="margin-bottom:10px">当前使用外部公共伪装目标，且尚未填写「连接地址」。请先在上方填写后保存，再生成完整二维码。</div>` : ""}
         <div class="px-links-grid">
           ${links.map((item, idx) => `
             <div class="px-link-card">
@@ -213,7 +231,7 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
                   <strong>用户 ${idx + 1}${item.email ? `（${esc(item.email)}）` : ""}</strong>
                   <div class="mono td-muted" style="font-size:11px;margin-top:2px;word-break:break-all">UUID：${esc(item.uuid)}</div>
                 </div>
-                <button type="button" class="btn btn-sm btn-primary" data-copy-link="${idx}">复制链接</button>
+                <button type="button" class="btn btn-sm btn-primary" data-copy-link="${idx}">${svgIcon("copy")} 复制链接</button>
               </div>
               <div class="px-link-row">
                 <div class="mono px-link-text">${esc(item.link)}</div>
@@ -224,12 +242,27 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
             </div>
           `).join("")}
         </div>
-        <div class="status-list" style="margin-top:12px">
-          <div class="status-kv"><span class="k">公钥（pbk）</span><span class="v" style="font-size:11.5px">${esc(st.public_key || "—")}</span></div>
-          <div class="status-kv"><span class="k">SNI / 回落</span><span class="v" style="font-size:11.5px">${esc((st.server_names || []).join(", ") || "—")} → ${esc(st.target || "—")} (xver=${esc(st.xver)})</span></div>
-          <div class="status-kv"><span class="k">ShortID（sid）</span><span class="v" style="font-size:11.5px">${esc((st.short_ids || [])[0] || "—")}</span></div>
+        <div class="px-kv-grid-3">
+          <div class="px-kv-stack">
+            <div class="k">
+              <span>公钥（pbk）</span>
+              ${st.public_key ? `<button type="button" class="btn btn-sm" data-copy-text="${esc(st.public_key)}" data-copy-label="已复制公钥">${svgIcon("copy")} 复制</button>` : ""}
+            </div>
+            <div class="v mono">${esc(st.public_key || "—")}</div>
+          </div>
+          <div class="px-kv-stack">
+            <div class="k"><span>SNI / 回落目标</span></div>
+            <div class="v mono">${esc((st.server_names || []).join(", ") || "—")} → ${esc(st.target || "—")}${Number(st.xver) > 0 ? ` (xver=${esc(st.xver)})` : ""}</div>
+          </div>
+          <div class="px-kv-stack">
+            <div class="k">
+              <span>ShortID（sid）</span>
+              ${(st.short_ids || [])[0] ? `<button type="button" class="btn btn-sm" data-copy-text="${esc((st.short_ids || [])[0])}" data-copy-label="已复制 ShortID">${svgIcon("copy")} 复制</button>` : ""}
+            </div>
+            <div class="v mono">${esc((st.short_ids || [])[0] || "—")}</div>
+          </div>
         </div>`
-      : `<div class="empty-box">保存配置后，此处将自动展示分享链接、纯 Go 离线二维码及关键参数摘要。</div>`;
+      : `<div class="empty-box">保存配置后，此处将自动展示分享链接、离线二维码及关键参数摘要。</div>`;
 
     container.innerHTML = `
       ${banners.join("")}
@@ -238,15 +271,15 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
         <div class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">Xray 小白一键强抗审查模式（443/TCP）</h2>
-              <p class="card-sub">自偷本机站点时自动开启 <span class="mono">127.0.0.1:8443</span> + <span class="mono">xver: 1</span> 透传真实访客 IP。</p>
+              <h2 class="card-title">Xray REALITY 快捷配置</h2>
+              <p class="card-sub">443/TCP 端口复用：选择本机已签发证书的自建站点作为伪装目标，或指定外部域名进行回落伪装。</p>
             </div>
-            <button type="button" class="btn btn-sm" id="px-gen-btn">🎲 生成新密钥</button>
+            <button type="button" class="btn btn-sm" id="px-gen-btn">${svgIcon("dice")} 生成新密钥</button>
           </div>
 
           <form id="px-simple-form">
             <div class="form-group">
-              <label>选择抗审查方案</label>
+              <label>传输方案</label>
               <div class="m2-radio-row">
                 <label class="m2-radio-card ${activeScheme === "vision" ? "active" : ""}" data-px-scheme="vision">
                   <input type="radio" name="px-scheme" value="vision" ${activeScheme === "vision" ? "checked" : ""} />
@@ -266,20 +299,20 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
             </div>
 
             <div class="form-group">
-              <label>选择 REALITY 伪装目标</label>
+              <label>REALITY 伪装目标</label>
               <div class="m2-radio-row">
-                <label class="m2-radio-card ${defaultTargetType === "self_steal" ? "active" : ""} ${candidates.length === 0 ? "is-disabled" : ""}" data-px-ttype="self_steal">
-                  <input type="radio" name="px-ttype" value="self_steal" ${defaultTargetType === "self_steal" ? "checked" : ""} ${candidates.length === 0 ? "disabled" : ""} />
+                <label class="m2-radio-card ${defaultTargetType === "self_steal" ? "active" : ""} ${candidates.length === 0 && !defaultSelfSteal ? "is-disabled" : ""}" data-px-ttype="self_steal">
+                  <input type="radio" name="px-ttype" value="self_steal" ${defaultTargetType === "self_steal" ? "checked" : ""} ${candidates.length === 0 && !defaultSelfSteal ? "disabled" : ""} />
                   <div>
-                    <strong>自偷本机公开站点（推荐）</strong>
-                    <div class="field-hint"><span class="mono">127.0.0.1:8443</span> + <span class="mono">xver: 1</span>，多站点共存。</div>
+                    <strong>本机自建站点 <span class="badge ok">推荐</span></strong>
+                    <div class="field-hint">自动启用 PROXY Protocol（<span class="mono">127.0.0.1:8443</span>），与站点共存</div>
                   </div>
                 </label>
                 <label class="m2-radio-card ${defaultTargetType === "external" ? "active" : ""}" data-px-ttype="external">
                   <input type="radio" name="px-ttype" value="external" ${defaultTargetType === "external" ? "checked" : ""} />
                   <div>
-                    <strong>外部公共伪装目标（免建站）</strong>
-                    <div class="field-hint">自动写入 <span class="mono">xver: 0</span>，开箱即用。</div>
+                    <strong>外部公共域名（免建站）</strong>
+                    <div class="field-hint">回落到受信任的公共 TLS 站点，开箱即用</div>
                   </div>
                 </label>
               </div>
@@ -288,10 +321,16 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
             <div id="px-self-steal-box" class="form-group ${defaultTargetType === "self_steal" ? "" : "hidden"}">
               <label for="px-self-domain">本机公开站点（已自动排除面板后台域名）</label>
               <select id="px-self-domain">
-                ${candidates.length === 0
+                ${defaultSelfSteal && !hasActiveSelfCandidate
+                  ? `<option value="${esc(defaultSelfSteal)}" selected>${esc(defaultSelfSteal)}（当前配置，站点已禁用或证书不可用）</option>`
+                  : ""}
+                ${candidates.length === 0 && !defaultSelfSteal
                   ? `<option value="">暂无已启用且有证书的公开站点</option>`
                   : candidates.map((c) => `<option value="${esc(c.domain)}" ${c.domain === defaultSelfSteal ? "selected" : ""}>${esc(c.domain)}（${esc(c.mode === "php" ? "PHP 站点" : c.mode === "proxy" ? "反向代理" : "静态站点")}）</option>`).join("")}
               </select>
+              ${defaultTargetType === "self_steal" && defaultSelfSteal && !hasActiveSelfCandidate
+                ? `<div class="alert warn" style="margin-top:8px">当前绑定的自建域名 <strong>${esc(defaultSelfSteal)}</strong> 不在可用候选站点列表中（可能已禁用或证书缺失），请检查站点与证书状态或更换目标。</div>`
+                : ""}
               ${blockedDomains.length > 0 ? `<div class="field-hint">安全策略已自动屏蔽面板后台域名：<span class="mono">${esc(blockedDomains.join(", "))}</span></div>` : ""}
             </div>
 
@@ -332,9 +371,8 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
 
             <div class="btn-row">
               <button type="submit" class="btn btn-primary" id="px-simple-save">
-                ${snap.configured ? "保存并应用配置（1.5s 后平滑重启）" : "一键生成并保存配置（1.5s 后平滑重启）"}
+                ${snap.configured ? "保存并应用配置" : "生成并保存配置"}
               </button>
-              <button type="button" class="btn btn-sm btn-jump-adv" id="px-jump-adv">展开专业配置 ↓</button>
             </div>
           </form>
         </div>
@@ -342,35 +380,47 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
         <div class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">运行状态与分享链接</h2>
+              <h2 class="card-title">服务运行状态</h2>
               <p class="card-sub">${snap.configured ? (st.scheme === "xhttp" ? "VLESS + REALITY + XHTTP" : "VLESS + REALITY + Vision") : "尚未生成节点"}</p>
             </div>
             <span class="badge ${snap.service_active ? "ok" : "warn"}"><i class="dot"></i>${snap.service_active ? "运行中" : esc(snap.service_status || "未运行")}</span>
           </div>
 
-          <div class="status-list" style="margin-bottom:12px">
+          <div class="status-list">
             <div class="status-kv">
               <span class="k">节点配置</span>
-              <span class="v">${snap.configured ? `<span class="badge ok">已配置（443）</span>` : `<span class="badge">初始无节点</span>`}</span>
+              <span class="v">${snap.configured ? `<span class="badge ok">已配置（443/TCP）</span>` : `<span class="badge">未配置</span>`}</span>
             </div>
             <div class="status-kv">
               <span class="k">Xray 版本</span>
-              <span class="v" style="font-size:11.5px">${esc(snap.xray_version || "未检测到二进制")}</span>
+              <span class="v mono" style="font-size:11.5px">${esc(snap.xray_version || "未检测到二进制")}</span>
             </div>
             <div class="status-kv">
               <span class="k">配置文件</span>
-              <span class="v" style="font-size:11.5px">${esc(snap.config_path || "/usr/local/etc/xray/config.json")}</span>
+              <span class="v mono" style="font-size:11.5px">${esc(snap.config_path || "/usr/local/etc/xray/config.json")}</span>
+            </div>
+            <div class="status-kv">
+              <span class="k">客户端数量</span>
+              <span class="v">${snap.configured ? `${links.length} 个` : "0 个"}</span>
             </div>
           </div>
-
-          ${shareBodyHTML}
         </div>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">客户端分享与连接信息</h2>
+            <p class="card-sub">离线生成本地二维码，不经过任何第三方接口。</p>
+          </div>
+        </div>
+        ${shareBodyHTML}
       </div>
 
       <div class="adv-panel" id="px-adv-details" data-adv-panel style="margin-top:16px">
         <button type="button" class="adv-panel-head" data-adv-toggle aria-expanded="false" aria-controls="px-adv-details-body">
           <span class="adv-panel-arrow" aria-hidden="true">▸</span>
-          <span class="adv-panel-label">专业化配置模式（dest / SNI / ShortID / 指纹 / spiderX / flow / xver / sniffing / domainStrategy / 后量子）</span>
+          <span class="adv-panel-label">专业参数配置</span>
           <span class="badge">进阶</span>
         </button>
         <div class="adv-panel-body" id="px-adv-details-body">
@@ -510,14 +560,20 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
               <div class="form-group">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
                   <label for="px-adv-priv" style="margin:0">X25519 私钥（留空保留现有私钥）</label>
-                  <button type="button" class="btn btn-sm" id="px-adv-gen-keys">🎲 重新生成密钥对</button>
+                  <button type="button" class="btn btn-sm" id="px-adv-gen-keys">${svgIcon("dice")} 重新生成密钥对</button>
                 </div>
-                <input id="px-adv-priv" class="mono" type="text" value="${esc(st.private_key || "")}" placeholder="43 位 Base64URL 私钥" />
+                <div class="pwd-wrap">
+                  <input id="px-adv-priv" class="mono" type="password" autocomplete="off" value="${esc(st.private_key || "")}" placeholder="43 位 Base64URL 私钥" />
+                  <button type="button" class="pwd-toggle" data-pwd-toggle="px-adv-priv" aria-label="显示或隐藏私钥" title="显示或隐藏">${svgIcon("eye")}</button>
+                </div>
                 <div class="field-hint">当前公钥（pbk）：<span id="px-adv-pub-preview" class="mono">${esc(st.public_key || "保存或点击生成后显示")}</span></div>
               </div>
               <div class="form-group">
                 <label for="px-adv-mldsa">后量子参数 mldsa65Seed（选填）</label>
-                <input id="px-adv-mldsa" class="mono" type="text" value="${esc(st.mldsa65_seed || "")}" placeholder="留空不启用后量子签名校验" />
+                <div class="pwd-wrap">
+                  <input id="px-adv-mldsa" class="mono" type="password" autocomplete="off" value="${esc(st.mldsa65_seed || "")}" placeholder="留空不启用后量子签名校验" />
+                  <button type="button" class="pwd-toggle" data-pwd-toggle="px-adv-mldsa" aria-label="显示或隐藏 Seed" title="显示或隐藏">${svgIcon("eye")}</button>
+                </div>
               </div>
             </div>
 
@@ -631,6 +687,21 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
         const idx = Number(btn.dataset.copyLink);
         const item = (snap.share_links || [])[idx];
         if (item?.link) copyText(item.link, "已复制 VLESS 分享链接");
+      });
+    });
+
+    container.querySelectorAll("[data-copy-text]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = btn.dataset.copyText || "";
+        if (val) copyText(val, btn.dataset.copyLabel || "已复制");
+      });
+    });
+
+    container.querySelectorAll("[data-pwd-toggle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const inp = container.querySelector(`#${btn.dataset.pwdToggle}`);
+        if (!inp) return;
+        inp.type = inp.type === "password" ? "text" : "password";
       });
     });
 
@@ -874,6 +945,8 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
       }
     });
 
+    const rawValBtn = container.querySelector("#px-raw-validate");
+    const rawSaveBtn = container.querySelector("#px-raw-save");
     const submitRaw = async (validateOnly) => {
       const rawText = container.querySelector("#px-raw-json")?.value || "";
       const payload = {
@@ -883,10 +956,12 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
         fingerprint: container.querySelector("#px-fp")?.value || "chrome",
         remark: container.querySelector("#px-remark")?.value.trim() || "",
       };
+      if (rawValBtn) rawValBtn.disabled = true;
+      if (rawSaveBtn) rawSaveBtn.disabled = true;
       try {
         const res = await apiPost("/api/proxy/xray/raw", payload);
         if (validateOnly) {
-          toast("JSON 语法、安全规则与 xray run -test 校验全部通过", "ok", 3500);
+          toast("JSON 语法、安全规则与配置自检全部通过", "ok", 3500);
           return;
         }
         snap = res.data || snap;
@@ -895,10 +970,13 @@ function mountRealitySection(container, { navigate, onRegisterActions } = {}) {
         schedulePostReloadRefresh(res.reload_delay_ms || 1500);
       } catch (err) {
         toast(`原始 JSON 校验失败：${err.message}`, "danger", 6000);
+      } finally {
+        if (rawValBtn) rawValBtn.disabled = false;
+        if (rawSaveBtn) rawSaveBtn.disabled = false;
       }
     };
-    container.querySelector("#px-raw-validate")?.addEventListener("click", () => submitRaw(true));
-    container.querySelector("#px-raw-save")?.addEventListener("click", () => submitRaw(false));
+    rawValBtn?.addEventListener("click", () => submitRaw(true));
+    rawSaveBtn?.addEventListener("click", () => submitRaw(false));
   }
 
   loadStatus(false);

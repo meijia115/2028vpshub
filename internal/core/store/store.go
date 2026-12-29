@@ -33,8 +33,9 @@ var (
 
 // Store 封装基于纯 Go modernc.org/sqlite 的持久化层。
 type Store struct {
-	db     *sql.DB
-	dbPath string
+	db      *sql.DB
+	dbPath  string
+	sealKey []byte
 }
 
 // Defaults 用于首次启动初始化数据库默认项。
@@ -75,6 +76,7 @@ func Open(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("创建数据库目录 %s 失败: %w", dir, err)
 	}
+	_ = os.Chmod(dir, 0o700)
 
 	dsn := fmt.Sprintf(
 		"file:%s?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)",
@@ -89,11 +91,17 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxIdleConns(1)
 
 	s := &Store{db: db, dbPath: dbPath}
+	if err := s.initSealKey(dir); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := s.migrate(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	_ = os.Chmod(dbPath, 0o600)
+	_ = os.Chmod(dbPath+"-wal", 0o600)
+	_ = os.Chmod(dbPath+"-shm", 0o600)
 	return s, nil
 }
 
@@ -397,15 +405,23 @@ func (s *Store) GetSetting(ctx context.Context, key string) (string, bool, error
 	if err != nil {
 		return "", false, err
 	}
-	return val, true, nil
+	unsealed, err := s.unsealSettingValue(key, val)
+	if err != nil {
+		return "", false, err
+	}
+	return unsealed, true, nil
 }
 
 // SetSetting 写入单个键值配置。
 func (s *Store) SetSetting(ctx context.Context, key, value string) error {
-	_, err := s.db.ExecContext(ctx, `
+	stored, err := s.sealSettingValue(key, value)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-	`, key, value, nowUTC())
+	`, key, stored, nowUTC())
 	return err
 }
 
@@ -428,7 +444,11 @@ func (s *Store) SetSettings(ctx context.Context, kv map[string]string) error {
 	defer stmt.Close()
 
 	for k, v := range kv {
-		if _, err := stmt.ExecContext(ctx, k, v, ts); err != nil {
+		stored, err := s.sealSettingValue(k, v)
+		if err != nil {
+			return err
+		}
+		if _, err := stmt.ExecContext(ctx, k, stored, ts); err != nil {
 			return err
 		}
 	}
@@ -572,6 +592,9 @@ func (s *Store) LoadSettings(ctx context.Context) (config.Settings, error) {
 		var k, v string
 		if err := rows.Scan(&k, &v); err != nil {
 			return config.Settings{}, err
+		}
+		if uv, uerr := s.unsealSettingValue(k, v); uerr == nil {
+			v = uv
 		}
 		m[k] = v
 	}
@@ -928,12 +951,13 @@ func (s *Store) GetAndTouchSession(ctx context.Context, token string, idleMinute
 		return Session{}, err
 	}
 	sess.LoginViaDomain = viaInt == 1
+	var errParse error
 	sess.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 	sess.LastActiveAt, _ = time.Parse(time.RFC3339Nano, active)
-	sess.ExpiresAt, _ = time.Parse(time.RFC3339Nano, expires)
+	sess.ExpiresAt, errParse = time.Parse(time.RFC3339Nano, expires)
 
 	now := time.Now().UTC()
-	if !sess.ExpiresAt.IsZero() && now.After(sess.ExpiresAt) {
+	if errParse != nil || sess.ExpiresAt.IsZero() || now.After(sess.ExpiresAt) || (!sess.CreatedAt.IsZero() && now.Sub(sess.CreatedAt) > 30*24*time.Hour) {
 		_ = s.DeleteSession(ctx, token)
 		return Session{}, ErrNotFound
 	}
@@ -997,7 +1021,7 @@ func (s *Store) GetLockout(ctx context.Context, clientIP string) (LockoutInfo, e
 	return info, nil
 }
 
-// RecordLoginFailure 记录一次登录失败；达到阈值时触发临时锁定。
+// RecordLoginFailure 记录一次登录失败；达到阈值时触发临时锁定（单事务原子更新并在上次锁定过期后重置计数）。
 func (s *Store) RecordLoginFailure(ctx context.Context, clientIP string, maxFailures, lockoutMinutes int) (LockoutInfo, error) {
 	if maxFailures < 3 {
 		maxFailures = config.DefaultMaxLoginFailures
@@ -1005,12 +1029,28 @@ func (s *Store) RecordLoginFailure(ctx context.Context, clientIP string, maxFail
 	if lockoutMinutes < 1 {
 		lockoutMinutes = config.DefaultLockoutMinutes
 	}
-	cur, err := s.GetLockout(ctx, clientIP)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return LockoutInfo{}, err
 	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curCount int
+	var curLockedStr string
+	err = tx.QueryRowContext(ctx, `SELECT fail_count, locked_until FROM login_attempts WHERE client_ip = ?`, clientIP).Scan(&curCount, &curLockedStr)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return LockoutInfo{}, err
+	}
+
 	now := time.Now().UTC()
-	nextCount := cur.FailCount + 1
+	// 若此前触发的锁定已过期，重新开始计数，避免之后错一次就永久立即重锁。
+	if curLockedStr != "" {
+		if t, perr := time.Parse(time.RFC3339Nano, curLockedStr); perr == nil && !now.Before(t) {
+			curCount = 0
+		}
+	}
+
+	nextCount := curCount + 1
 	lockedStr := ""
 	info := LockoutInfo{
 		ClientIP:  clientIP,
@@ -1022,18 +1062,31 @@ func (s *Store) RecordLoginFailure(ctx context.Context, clientIP string, maxFail
 		info.LockedUntil = until
 		info.Locked = true
 	}
-	_, err = s.db.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO login_attempts (client_ip, fail_count, locked_until, last_attempt_at)
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(client_ip) DO UPDATE SET
 			fail_count = excluded.fail_count,
 			locked_until = excluded.locked_until,
 			last_attempt_at = excluded.last_attempt_at
-	`, clientIP, nextCount, lockedStr, now.Format(time.RFC3339Nano))
-	if err != nil {
+	`, clientIP, nextCount, lockedStr, now.Format(time.RFC3339Nano)); err != nil {
+		return LockoutInfo{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return LockoutInfo{}, err
 	}
 	return info, nil
+}
+
+// CleanupExpiredLockouts 清理已过期且不再处于锁定窗口的失败记录。
+func (s *Store) CleanupExpiredLockouts(ctx context.Context) error {
+	now := time.Now().UTC()
+	cutoff := now.Add(-24 * time.Hour).Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM login_attempts
+		WHERE (locked_until != '' AND locked_until <= ?) OR (locked_until = '' AND last_attempt_at <= ?)
+	`, now.Format(time.RFC3339Nano), cutoff)
+	return err
 }
 
 // ResetLoginFailures 登录成功后清除指定 IP 的失败计数。

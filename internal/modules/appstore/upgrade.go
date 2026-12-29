@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -65,7 +66,7 @@ func (s *Service) CheckUpgrade(ctx context.Context, id, sourceOverride string) (
 	}
 
 	curVer := s.readInstalledVersion(ctx, spec)
-	hasUpdate := normalizeVerForCompare(pkg.Version) != normalizeVerForCompare(curVer)
+	hasUpdate := isNewerVersion(pkg.Version, curVer)
 	msg := fmt.Sprintf("当前已安装 %s，远端稳定版 %s。", displayVer(curVer), pkg.Version)
 	if !hasUpdate {
 		msg = fmt.Sprintf("当前已是仓库最新稳定版（%s），无需升级。", pkg.Version)
@@ -190,6 +191,40 @@ func (s *Service) executeUpgradeTask(ctx context.Context, spec AppSpec, taskID, 
 		return s.failUpgradeTask(taskID, appErr, false), appErr
 	}
 
+	// 防降级与防清单重放保护
+	oldVer := s.readInstalledVersion(ctx, spec)
+	if oldVer != "" {
+		if cmp, ok := compareSemver(pkg.Version, oldVer); ok && cmp < 0 {
+			appErr := &AppError{
+				Code:       "DOWNGRADE_REJECTED",
+				Message:    fmt.Sprintf("安全策略拦截：远端版本 %s 低于当前已安装版本 %s，禁止降级。", pkg.Version, oldVer),
+				HTTPStatus: 409,
+			}
+			return s.failUpgradeTask(taskID, appErr, false), appErr
+		}
+	}
+	var manifestTS time.Time
+	if strings.TrimSpace(manifest.GeneratedAt) != "" {
+		parsedTS, perr := time.Parse(time.RFC3339, strings.TrimSpace(manifest.GeneratedAt))
+		if perr != nil {
+			appErr := &AppError{Code: "INVALID_MANIFEST_TIME", Message: "清单 generated_at 时间格式非法", HTTPStatus: 400}
+			return s.failUpgradeTask(taskID, appErr, false), appErr
+		}
+		manifestTS = parsedTS
+		if s.Store != nil {
+			if prevRaw, ok, gerr := s.Store.GetSetting(ctx, "appstore.manifest_ts."+spec.ID); gerr == nil && ok && strings.TrimSpace(prevRaw) != "" {
+				if prevTS, terr := time.Parse(time.RFC3339, strings.TrimSpace(prevRaw)); terr == nil && manifestTS.Before(prevTS) {
+					appErr := &AppError{
+						Code:       "STALE_MANIFEST",
+						Message:    fmt.Sprintf("安全策略拦截：远端清单生成时间 (%s) 早于已安装清单 (%s)，疑似过期回放。", manifest.GeneratedAt, prevRaw),
+						HTTPStatus: 409,
+					}
+					return s.failUpgradeTask(taskID, appErr, false), appErr
+				}
+			}
+		}
+	}
+
 	tmpDir, err := os.MkdirTemp("", "vpshub-upgrade-*")
 	if err != nil {
 		appErr := &AppError{Code: "TMP_FAILED", Message: err.Error(), HTTPStatus: 500}
@@ -225,14 +260,14 @@ func (s *Service) executeUpgradeTask(ctx context.Context, spec AppSpec, taskID, 
 		t.Message = fmt.Sprintf("校验通过，正在备份旧版 %s...", spec.Name)
 	})
 
-	// 1. 备份旧文件（保持在临时目录或同级备份文件中，升级失败可立即原子还原）
+	// 1. 备份旧文件与附属目录（主程序 + ExtraBinaries + ShareDir .dat + acme.sh 脚本文件）
 	backupDir := filepath.Join(tmpDir, "backup")
 	backupBin := filepath.Join(backupDir, filepath.Base(binPath)+".bak")
 	if err := installFileAtomic(binPath, backupBin, 0o755); err != nil {
 		appErr := &AppError{Code: "BACKUP_FAILED", Message: fmt.Sprintf("备份旧版 %s 失败: %v", spec.Name, err), HTTPStatus: 500}
 		return s.failUpgradeTask(taskID, appErr, false), appErr
 	}
-	oldVer := s.readInstalledVersion(ctx, spec)
+	backupState := s.backupUpgradeArtifacts(spec, backupDir)
 
 	// 同时留存一份同目录带时间戳备份方便排错追溯
 	stampedBak := fmt.Sprintf("%s.bak.%s", binPath, s.now().UTC().Format("20060102-150405"))
@@ -241,6 +276,7 @@ func (s *Service) executeUpgradeTask(ctx context.Context, spec AppSpec, taskID, 
 	// 2. 解压并原子替换新二进制
 	if err := s.deployPackage(ctx, spec, dlPath, tmpDir); err != nil {
 		_ = installFileAtomic(backupBin, binPath, 0o755)
+		s.restoreUpgradeArtifacts(spec, backupState)
 		appErr := &AppError{
 			Code:       "UPGRADE_ROLLED_BACK",
 			Message:    fmt.Sprintf("替换新版本失败，已自动回滚至旧版本：%v", err),
@@ -259,8 +295,9 @@ func (s *Service) executeUpgradeTask(ctx context.Context, spec AppSpec, taskID, 
 			t.Message = fmt.Sprintf("正在重启 %s 并等待服务就绪...", spec.Unit)
 		})
 		if err := s.restartAndVerifyService(ctx, spec); err != nil {
-			// 自动回滚旧二进制并尝试重新拉起旧服务
+			// 自动回滚旧二进制、附属资产并尝试重新拉起旧服务
 			_ = installFileAtomic(backupBin, binPath, 0o755)
+			s.restoreUpgradeArtifacts(spec, backupState)
 			_ = sysops.ControlUnitWithRunner(ctx, spec.Unit, "restart", s.SysRunner)
 			appErr := &AppError{
 				Code:       "UPGRADE_ROLLED_BACK",
@@ -273,10 +310,13 @@ func (s *Service) executeUpgradeTask(ctx context.Context, spec AppSpec, taskID, 
 		}
 	}
 
-	// 升级成功，更新记录版本并清理临时时间戳备份（仅保留最新 1 份亦可，此处直接清理防占空间）
+	// 升级成功，更新记录版本、清单时间戳并清理临时时间戳备份
 	_ = os.Remove(stampedBak)
 	if s.Store != nil {
 		_ = s.Store.SetSetting(ctx, "appstore.version."+spec.ID, pkg.Version)
+		if !manifestTS.IsZero() {
+			_ = s.Store.SetSetting(ctx, "appstore.manifest_ts."+spec.ID, manifestTS.UTC().Format(time.RFC3339))
+		}
 	}
 	final := s.updateTask(taskID, func(t *TaskStatus) {
 		t.State = "succeeded"
@@ -366,6 +406,144 @@ func normalizeVerForCompare(v string) string {
 	s = strings.TrimPrefix(s, "app/")
 	s = strings.TrimPrefix(s, "v")
 	return s
+}
+
+func isNewerVersion(candidate, current string) bool {
+	if strings.TrimSpace(current) == "" {
+		return true
+	}
+	if cmp, ok := compareSemver(candidate, current); ok {
+		return cmp > 0
+	}
+	return normalizeVerForCompare(candidate) != normalizeVerForCompare(current)
+}
+
+func compareSemver(a, b string) (int, bool) {
+	na := normalizeVerForCompare(a)
+	nb := normalizeVerForCompare(b)
+	if na == "" || nb == "" {
+		return 0, false
+	}
+	coreA, preA := splitSemverParts(na)
+	coreB, preB := splitSemverParts(nb)
+	if len(coreA) == 0 || len(coreB) == 0 {
+		return 0, false
+	}
+	n := len(coreA)
+	if len(coreB) > n {
+		n = len(coreB)
+	}
+	for i := 0; i < n; i++ {
+		var va, vb int
+		if i < len(coreA) {
+			va = coreA[i]
+		}
+		if i < len(coreB) {
+			vb = coreB[i]
+		}
+		if va < vb {
+			return -1, true
+		}
+		if va > vb {
+			return 1, true
+		}
+	}
+	if preA == "" && preB != "" {
+		return 1, true
+	}
+	if preA != "" && preB == "" {
+		return -1, true
+	}
+	if preA < preB {
+		return -1, true
+	}
+	if preA > preB {
+		return 1, true
+	}
+	return 0, true
+}
+
+func splitSemverParts(s string) ([]int, string) {
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
+	coreStr, pre, _ := strings.Cut(s, "-")
+	fields := strings.Split(coreStr, ".")
+	nums := make([]int, 0, len(fields))
+	for _, f := range fields {
+		v, err := strconv.Atoi(f)
+		if err != nil {
+			return nil, ""
+		}
+		nums = append(nums, v)
+	}
+	return nums, pre
+}
+
+type upgradeArtifactsBackup struct {
+	extras   map[string]string
+	shareDir string
+	acmeDir  string
+}
+
+func (s *Service) backupUpgradeArtifacts(spec AppSpec, backupDir string) upgradeArtifactsBackup {
+	res := upgradeArtifactsBackup{extras: map[string]string{}}
+	destBin := s.targetPath(spec.BinaryPath)
+	for _, extra := range spec.ExtraBinaries {
+		src := filepath.Join(filepath.Dir(destBin), extra)
+		if info, err := os.Stat(src); err == nil && !info.IsDir() {
+			dst := filepath.Join(backupDir, "extras", extra)
+			if err := installFileAtomic(src, dst, info.Mode().Perm()); err == nil {
+				res.extras[src] = dst
+			}
+		}
+	}
+	if spec.ShareDir != "" {
+		shareSrc := s.targetPath(spec.ShareDir)
+		if entries, err := os.ReadDir(shareSrc); err == nil {
+			shareBak := filepath.Join(backupDir, "share")
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".dat") {
+					continue
+				}
+				_ = installFileAtomic(filepath.Join(shareSrc, e.Name()), filepath.Join(shareBak, e.Name()), 0o644)
+			}
+			res.shareDir = shareBak
+		}
+	}
+	if spec.ID == "acme" && spec.InstallDir != "" {
+		acmeSrc := s.targetPath(spec.InstallDir)
+		if info, err := os.Stat(acmeSrc); err == nil && info.IsDir() {
+			acmeBak := filepath.Join(backupDir, "acme")
+			if err := copyDirRecursive(acmeSrc, acmeBak); err == nil {
+				res.acmeDir = acmeBak
+			}
+		}
+	}
+	return res
+}
+
+func (s *Service) restoreUpgradeArtifacts(spec AppSpec, bak upgradeArtifactsBackup) {
+	for orig, tmp := range bak.extras {
+		_ = installFileAtomic(tmp, orig, 0o755)
+	}
+	if bak.shareDir != "" && spec.ShareDir != "" {
+		shareDest := s.targetPath(spec.ShareDir)
+		if entries, err := os.ReadDir(bak.shareDir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				_ = installFileAtomic(filepath.Join(bak.shareDir, e.Name()), filepath.Join(shareDest, e.Name()), 0o644)
+			}
+		}
+	}
+	if bak.acmeDir != "" && spec.ID == "acme" && spec.InstallDir != "" {
+		destRoot := s.targetPath(spec.InstallDir)
+		_ = copyDirRecursive(bak.acmeDir, destRoot)
+		_ = os.Chmod(destRoot, 0o700)
+		_ = os.Chmod(s.targetPath(spec.BinaryPath), 0o755)
+	}
 }
 
 func displayVer(v string) string {

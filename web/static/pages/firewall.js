@@ -1,5 +1,5 @@
 import { apiDelete, apiGet, apiPost } from "../api.js";
-import { confirmDialog, esc, formatTime, toast } from "../ui.js";
+import { confirmDialog, esc, formatTime, svgIcon, toast } from "../ui.js";
 
 export function mountFirewallSection(container, { onRegisterActions } = {}) {
   let stopped = false;
@@ -40,7 +40,7 @@ export function mountFirewallSection(container, { onRegisterActions } = {}) {
         <div class="card-head">
           <div>
             <h2 class="card-title">快速新增端口规则</h2>
-            <p class="card-sub">独立管理 <code>table inet vpshub</code>，支持单端口（<code>443</code>）或端口段（<code>20000-50000</code>），保存前自动 <code>nft -c -f</code> 校验。</p>
+            <p class="card-sub">支持单端口（<code>443</code>）或端口段（<code>20000-50000</code>），保存前自动执行语法校验。</p>
           </div>
         </div>
         <form id="fw-add-form">
@@ -75,7 +75,7 @@ export function mountFirewallSection(container, { onRegisterActions } = {}) {
   `;
 
   if (typeof onRegisterActions === "function") {
-    onRegisterActions([{ label: "↻ 刷新规则", onClick: () => loadRules() }]);
+    onRegisterActions([{ label: "刷新规则", onClick: () => loadRules() }]);
   }
 
   async function loadRules() {
@@ -99,7 +99,7 @@ export function mountFirewallSection(container, { onRegisterActions } = {}) {
         if (noticeEl) {
           noticeEl.innerHTML = `
             <div class="alert warn">
-              当前主机未检测到 <code>nft</code> 命令（本地开发机或未安装 nftables 的环境）。规则增删会执行真实 <code>nft -c -f</code> 校验并诚实报错回滚，不会伪造成功。配置文件路径：<code>${esc(res.nft_path || "/etc/nftables.d/vpshub.nft")}</code>。
+              当前系统未安装 <code>nftables</code>，无法实时应用防火墙规则（配置路径：<code>${esc(res.nft_path || "/etc/nftables.d/vpshub.nft")}</code>）。
             </div>`;
         }
       }
@@ -125,7 +125,7 @@ export function mountFirewallSection(container, { onRegisterActions } = {}) {
           <td>
             ${
               r.locked
-                ? `<span class="badge accent" title="防锁死硬保护">🔒 已锁定</span>`
+                ? `<span class="badge accent" title="防锁死硬保护">${svgIcon("lock", 12)} 已锁定</span>`
                 : `<span class="badge">自定义</span>`
             }
           </td>
@@ -211,7 +211,7 @@ export function renderFirewallPage(container) {
     <div class="page-header">
       <div>
         <h1>防火墙管理</h1>
-        <p class="page-desc">统一使用独立的 <code>nftables</code> 表（<code>table inet vpshub</code>）管理入站端口规则。</p>
+        <p class="page-desc">统一管理服务器入站端口策略，SSH 与面板端口受系统强制锁定保护。</p>
       </div>
       <div class="header-actions" id="fw-standalone-actions"></div>
     </div>

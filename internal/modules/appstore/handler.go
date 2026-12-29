@@ -3,6 +3,7 @@ package appstore
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -70,11 +71,9 @@ func (h *Handler) HandleInstall(w http.ResponseWriter, r *http.Request) {
 		SourceOverride string `json:"source_override"`
 		ConfirmRisk    bool   `json:"confirm_risk"`
 	}
-	if r.ContentLength > 0 {
-		if err := decodeJSON(w, r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, "请求参数格式错误")
-			return
-		}
+	if err := decodeJSONOptional(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求参数格式错误")
+		return
 	}
 	actor, ip := h.actorAndIP(r)
 	task, err := h.Service.StartInstall(r.Context(), id, InstallOptions{
@@ -178,11 +177,9 @@ func (h *Handler) HandleUninstall(w http.ResponseWriter, r *http.Request) {
 	req := struct {
 		KeepData *bool `json:"keep_data"`
 	}{}
-	if r.ContentLength > 0 {
-		if err := decodeJSON(w, r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, "请求参数格式错误")
-			return
-		}
+	if err := decodeJSONOptional(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求参数格式错误")
+		return
 	}
 	keepData := true
 	if req.KeepData != nil {
@@ -211,11 +208,9 @@ func (h *Handler) HandleCheckUpgrade(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SourceOverride string `json:"source_override"`
 	}
-	if r.ContentLength > 0 {
-		if err := decodeJSON(w, r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, "请求参数格式错误")
-			return
-		}
+	if err := decodeJSONOptional(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求参数格式错误")
+		return
 	}
 	res, err := h.Service.CheckUpgrade(r.Context(), id, req.SourceOverride)
 	if err != nil {
@@ -234,11 +229,9 @@ func (h *Handler) HandleUpgrade(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SourceOverride string `json:"source_override"`
 	}
-	if r.ContentLength > 0 {
-		if err := decodeJSON(w, r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, "请求参数格式错误")
-			return
-		}
+	if err := decodeJSONOptional(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求参数格式错误")
+		return
 	}
 	actor, ip := h.actorAndIP(r)
 	task, err := h.Service.StartUpgrade(r.Context(), id, InstallOptions{
@@ -326,5 +319,22 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("请求体包含多余数据")
+	}
+	return nil
+}
+
+func decodeJSONOptional(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil || r.ContentLength == 0 {
+		return nil
+	}
+	err := decodeJSON(w, r, dst)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }

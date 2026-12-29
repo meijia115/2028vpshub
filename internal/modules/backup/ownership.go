@@ -17,8 +17,8 @@ import (
 const defaultWebUser = "www-data"
 
 func fileUIDGID(path string) (uid, gid int, ok bool) {
-	info, err := os.Stat(path)
-	if err != nil {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
 		return 0, 0, false
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
@@ -48,7 +48,7 @@ func syncSQLiteSidecarOwnership(srcDBPath string, targetUID, targetGID int) erro
 	if os.Geteuid() != 0 {
 		return nil
 	}
-	return syncSQLiteSidecarOwnershipWith(srcDBPath, targetUID, targetGID, os.Chown)
+	return syncSQLiteSidecarOwnershipWith(srcDBPath, targetUID, targetGID, os.Lchown)
 }
 
 func syncSQLiteSidecarOwnershipWith(srcDBPath string, targetUID, targetGID int, chownFn func(path string, uid, gid int) error) error {
@@ -79,7 +79,7 @@ func normalizeRestoredSitesOwnership(srcWWW, webRoot string, logf func(format st
 	uid, gid, hasUser := lookupWebUserIDs(defaultWebUser)
 	var chownFn func(path string, uid, gid int) error
 	if hasUser && os.Geteuid() == 0 {
-		chownFn = os.Chown
+		chownFn = os.Lchown
 	} else if !hasUser && logf != nil {
 		logf("提示：系统未找到 %s 用户，已跳过网站属主 chown，仅修正目录/数据库权限", defaultWebUser)
 	}
@@ -107,8 +107,8 @@ func normalizeRestoredSitesOwnershipWith(srcWWW, webRoot string, uid, gid int, c
 			return
 		}
 		seenDirs[cleanDir] = true
-		fi, serr := os.Stat(cleanDir)
-		if serr != nil || !fi.IsDir() {
+		fi, serr := os.Lstat(cleanDir)
+		if serr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 			return
 		}
 		if fi.Mode().Perm() != 0o750 {
@@ -151,7 +151,7 @@ func normalizeRestoredSitesOwnershipWith(srcWWW, webRoot string, uid, gid int, c
 		for parent := filepath.Dir(target); filepath.Clean(parent) != cleanWebRoot && strings.HasPrefix(filepath.Clean(parent), cleanWebRoot+string(filepath.Separator)); parent = filepath.Dir(parent) {
 			ensureDir(parent)
 		}
-		if _, serr := os.Stat(target); serr != nil {
+		if lfi, serr := os.Lstat(target); serr != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
 			return nil
 		}
 		if IsSQLiteFile(target) && IsRealSQLiteFile(target) {

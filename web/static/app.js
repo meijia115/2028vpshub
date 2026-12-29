@@ -1,5 +1,5 @@
 import { apiGet, apiPost, setUnauthorizedHandler } from "./api.js";
-import { esc, toast } from "./ui.js";
+import { closeModal, esc, svgIcon, toast } from "./ui.js";
 import { renderLoginPage } from "./pages/login.js";
 import { renderDashboardPage } from "./pages/dashboard.js";
 import { renderAppstorePage } from "./pages/appstore.js";
@@ -37,6 +37,17 @@ const NAV_GROUPS = [
     ],
   },
 ];
+
+const ROUTE_META = {
+  dashboard: { title: "首页仪表盘" },
+  appstore: { title: "软件商城" },
+  sites: { title: "网站与证书" },
+  proxy: { title: "代理与分流" },
+  drive: { title: "网盘与下载" },
+  keepalive: { title: "网站自动保活" },
+  backup: { title: "备份与还原" },
+  system: { title: "系统与安全" },
+};
 
 const NAV_IDS = NAV_GROUPS.flatMap((g) => g.items.map((it) => it.id));
 
@@ -181,6 +192,7 @@ function teardownCurrentPage() {
 
 async function boot() {
   setUnauthorizedHandler(() => {
+    closeModal();
     if (!state.authenticated) return;
     state.authenticated = false;
     teardownCurrentPage();
@@ -231,7 +243,9 @@ async function refreshAuthAndRender() {
 }
 
 function showLogin() {
+  closeModal();
   teardownCurrentPage();
+  document.title = "登录 — VPS Hub";
   const root = document.getElementById("app");
   root.className = "";
   renderLoginPage(root, state.authStatus || {}, async (loginRes) => {
@@ -294,7 +308,7 @@ function renderShell() {
 
       <div class="main-wrap">
         <div class="mobile-bar">
-          <button type="button" class="btn btn-sm" id="btn-menu-toggle">☰ 菜单</button>
+          <button type="button" class="btn btn-sm" id="btn-menu-toggle">${svgIcon("menu")} 菜单</button>
           <span class="brand-title">VPS Hub</span>
           <span class="brand-ver">${esc(state.version)}</span>
         </div>
@@ -447,14 +461,22 @@ function renderSystemPage(container, { initialTab = "firewall", onTabChange } = 
 }
 
 function navigate(target) {
+  closeModal();
   const { page: pageId, tab } = parseRoute(target);
   teardownCurrentPage();
   state.currentPage = pageId;
   state.currentTab = tab;
   syncHash(pageId, tab, { replace: true });
+  window.scrollTo(0, 0);
+
+  const meta = ROUTE_META[pageId];
+  document.title = meta ? `${meta.title} — VPS Hub` : "VPS Hub";
 
   document.querySelectorAll("#nav-enabled .nav-item").forEach((el) => {
-    el.classList.toggle("active", el.dataset.page === pageId);
+    const active = el.dataset.page === pageId;
+    el.classList.toggle("active", active);
+    if (active) el.setAttribute("aria-current", "page");
+    else el.removeAttribute("aria-current");
   });
 
   const container = document.getElementById("page-root");

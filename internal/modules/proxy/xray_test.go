@@ -631,6 +631,7 @@ func TestProxyHTTPRoutes(t *testing.T) {
 		}
 		req := httptest.NewRequest(method, "/testpanel"+path, rdr)
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-VPSHub-Request", "1")
 		req.AddCookie(cookie)
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, req)

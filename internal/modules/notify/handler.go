@@ -2,6 +2,8 @@ package notify
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 )
 
@@ -65,11 +67,9 @@ type testMailRequest struct {
 // HandleSendTest 发送测试邮件。
 func (h *Handler) HandleSendTest(w http.ResponseWriter, r *http.Request) {
 	var req testMailRequest
-	if r.ContentLength > 0 {
-		if err := decodeJSON(w, r, &req); err != nil {
-			writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
-			return
-		}
+	if err := decodeJSONOptional(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
+		return
 	}
 	actor, ip := h.id(r)
 	if err := h.Service.SendTest(r.Context(), req.To, actor, ip); err != nil {
@@ -86,7 +86,24 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("请求体包含多余数据")
+	}
+	return nil
+}
+
+func decodeJSONOptional(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil || r.ContentLength == 0 {
+		return nil
+	}
+	err := decodeJSON(w, r, dst)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

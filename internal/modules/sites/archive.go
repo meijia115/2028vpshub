@@ -227,19 +227,21 @@ func extractZipSafe(archivePath, destDir string) (ExtractResult, error) {
 }
 
 func extractTarSafe(archivePath, destDir, compression string) (ExtractResult, error) {
-	openTar := func() (*tar.Reader, func(), error) {
+	maxTarStreamBytes := int64(MaxTotalExtractedBytes) + int64(MaxExtractedEntries)*1024 + 1
+	openTar := func() (*tar.Reader, *io.LimitedReader, func(), error) {
 		f, err := os.Open(archivePath)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		switch compression {
 		case "gzip":
 			gr, err := gzip.NewReader(f)
 			if err != nil {
 				_ = f.Close()
-				return nil, nil, fmt.Errorf("解压 gzip 流失败: %w", err)
+				return nil, nil, nil, fmt.Errorf("解压 gzip 流失败: %w", err)
 			}
-			return tar.NewReader(gr), func() {
+			lr := &io.LimitedReader{R: gr, N: maxTarStreamBytes}
+			return tar.NewReader(lr), lr, func() {
 				_ = gr.Close()
 				_ = f.Close()
 			}, nil
@@ -247,28 +249,34 @@ func extractTarSafe(archivePath, destDir, compression string) (ExtractResult, er
 			xr, err := xz.NewReader(f)
 			if err != nil {
 				_ = f.Close()
-				return nil, nil, fmt.Errorf("解压 xz 流失败: %w", err)
+				return nil, nil, nil, fmt.Errorf("解压 xz 流失败: %w", err)
 			}
-			return tar.NewReader(xr), func() {
+			lr := &io.LimitedReader{R: xr, N: maxTarStreamBytes}
+			return tar.NewReader(lr), lr, func() {
 				_ = f.Close()
 			}, nil
 		default:
 			_ = f.Close()
-			return nil, nil, fmt.Errorf("不支持的压缩格式: %s", compression)
+			return nil, nil, nil, fmt.Errorf("不支持的压缩格式: %s", compression)
 		}
 	}
 
-	// 第一遍扫描：严格校验所有条目路径与类型，并判断单层套娃前缀。
-	tr, closeFn, err := openTar()
+	// 第一遍扫描：严格校验所有条目路径、类型、单文件/总体积声明上限，并判断单层套娃前缀。
+	tr, lr, closeFn, err := openTar()
 	if err != nil {
 		return ExtractResult{}, err
 	}
 	var cleanPaths []string
 	count := 0
+	var totalDeclaredBytes int64
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
+		}
+		if lr.N <= 0 {
+			closeFn()
+			return ExtractResult{}, fmt.Errorf("压缩包解压流体积超过安全上限 %d MiB", MaxTotalExtractedBytes/(1024*1024))
 		}
 		if err != nil {
 			closeFn()
@@ -283,6 +291,17 @@ func extractTarSafe(archivePath, destDir, compression string) (ExtractResult, er
 			closeFn()
 			return ExtractResult{}, err
 		}
+		if hdr.Size > MaxSingleExtractedBytes {
+			closeFn()
+			return ExtractResult{}, fmt.Errorf("压缩包条目 %q 声明大小超过单文件上限 %d MiB", hdr.Name, MaxSingleExtractedBytes/(1024*1024))
+		}
+		if hdr.Size > 0 {
+			totalDeclaredBytes += hdr.Size
+			if totalDeclaredBytes > MaxTotalExtractedBytes {
+				closeFn()
+				return ExtractResult{}, fmt.Errorf("压缩包声明总解压大小超过安全上限 %d MiB", MaxTotalExtractedBytes/(1024*1024))
+			}
+		}
 		clean, err := validateArchiveEntryPath(hdr.Name)
 		if err != nil {
 			closeFn()
@@ -292,6 +311,10 @@ func extractTarSafe(archivePath, destDir, compression string) (ExtractResult, er
 			continue
 		}
 		cleanPaths = append(cleanPaths, clean)
+	}
+	if lr.N <= 0 {
+		closeFn()
+		return ExtractResult{}, fmt.Errorf("压缩包解压流体积超过安全上限 %d MiB", MaxTotalExtractedBytes/(1024*1024))
 	}
 	closeFn()
 
@@ -303,7 +326,7 @@ func extractTarSafe(archivePath, destDir, compression string) (ExtractResult, er
 	defer os.RemoveAll(stageDir)
 
 	// 第二遍流式解压写入隔离临时目录。
-	tr, closeFn, err = openTar()
+	tr, _, closeFn, err = openTar()
 	if err != nil {
 		return ExtractResult{}, err
 	}
@@ -437,10 +460,16 @@ func syncStageIntoDest(stageDir, destDir string) error {
 			return err
 		}
 		if d.IsDir() {
+			if info, lerr := os.Lstat(dst); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("检测到符号链接目标目录，已拒绝写入：%s", dst)
+			}
 			return os.MkdirAll(dst, 0o755)
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
+		}
+		if info, lerr := os.Lstat(dst); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("检测到符号链接目标文件，已拒绝覆盖：%s", dst)
 		}
 		in, err := os.Open(src)
 		if err != nil {

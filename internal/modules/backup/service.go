@@ -46,9 +46,11 @@ type Service struct {
 	tasks        map[string]*TaskStatus
 	activeTaskID string
 
-	schedMu      sync.Mutex
-	schedRunning bool
-	schedCancel  context.CancelFunc
+	schedMu         sync.Mutex
+	schedRunning    bool
+	schedCancel     context.CancelFunc
+	metaMu          sync.Mutex
+	lastDiskAlertAt time.Time
 }
 
 // NewService 创建默认配置的多地加密备份服务。
@@ -144,6 +146,12 @@ func (s *Service) LoadConfig(ctx context.Context) (Config, error) {
 
 // LoadLastRunMeta 读取最近一次备份运行元信息。
 func (s *Service) LoadLastRunMeta(ctx context.Context) (LastRunMeta, error) {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	return s.loadLastRunMetaUnlocked(ctx)
+}
+
+func (s *Service) loadLastRunMetaUnlocked(ctx context.Context) (LastRunMeta, error) {
 	var meta LastRunMeta
 	if s.Store == nil {
 		return meta, nil
@@ -157,6 +165,12 @@ func (s *Service) LoadLastRunMeta(ctx context.Context) (LastRunMeta, error) {
 }
 
 func (s *Service) saveLastRunMeta(ctx context.Context, meta LastRunMeta) error {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	return s.saveLastRunMetaUnlocked(ctx, meta)
+}
+
+func (s *Service) saveLastRunMetaUnlocked(ctx context.Context, meta LastRunMeta) error {
 	if s.Store == nil {
 		return nil
 	}
@@ -165,6 +179,14 @@ func (s *Service) saveLastRunMeta(ctx context.Context, meta LastRunMeta) error {
 		return err
 	}
 	return s.Store.SetSetting(ctx, SettingKeyLastRunMeta, string(b))
+}
+
+func (s *Service) updateLastRunMeta(ctx context.Context, fn func(*LastRunMeta)) error {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	meta, _ := s.loadLastRunMetaUnlocked(ctx)
+	fn(&meta)
+	return s.saveLastRunMetaUnlocked(ctx, meta)
 }
 
 // UpdateConfigRequest 保存备份配置请求体（敏感字段留空代表保留旧值）。
@@ -305,18 +327,23 @@ func (s *Service) Snapshot(ctx context.Context) (StatusSnapshot, error) {
 	}, nil
 }
 
-// MergeTempGitHubConfig 将请求中的临时字段与已保存配置合并（留空 Token 时复用已存值）。
+// MergeTempGitHubConfig 将请求中的临时字段与已保存配置合并（仅当仓库目标一致时才复用已存 Token，防凭据外带）。
 func (s *Service) MergeTempGitHubConfig(ctx context.Context, in GitHubConfig) (GitHubConfig, error) {
 	saved, _ := s.LoadConfig(ctx)
 	out := in
-	if strings.TrimSpace(out.Token) == "" {
-		out.Token = saved.GitHub.Token
-	}
 	if strings.TrimSpace(out.Owner) == "" {
 		out.Owner = saved.GitHub.Owner
 	}
 	if strings.TrimSpace(out.Repo) == "" {
 		out.Repo = saved.GitHub.Repo
+	}
+	if strings.TrimSpace(out.Token) == "" {
+		if strings.EqualFold(strings.TrimSpace(out.Owner), strings.TrimSpace(saved.GitHub.Owner)) &&
+			strings.EqualFold(strings.TrimSpace(out.Repo), strings.TrimSpace(saved.GitHub.Repo)) {
+			out.Token = saved.GitHub.Token
+		} else if strings.TrimSpace(saved.GitHub.Token) != "" {
+			return GitHubConfig{}, errors.New("修改 GitHub 仓库归属或仓库名时，请重新填写 Token（禁止将已保存凭据发送至新仓库）")
+		}
 	}
 	if strings.TrimSpace(out.LogPath) == "" {
 		out.LogPath = saved.GitHub.LogPath
@@ -327,7 +354,7 @@ func (s *Service) MergeTempGitHubConfig(ctx context.Context, in GitHubConfig) (G
 	return out, nil
 }
 
-// MergeTempFTPConfig 将请求中的临时字段与已保存配置合并（留空密码时复用已存值）。
+// MergeTempFTPConfig 将请求中的临时字段与已保存配置合并（仅当目标主机、端口、协议、账号一致且未降级 TLS 时才复用已存密码）。
 func (s *Service) MergeTempFTPConfig(ctx context.Context, in FTPConfig) (FTPConfig, error) {
 	saved, _ := s.LoadConfig(ctx)
 	out := in
@@ -354,7 +381,24 @@ func (s *Service) MergeTempFTPConfig(ctx context.Context, in FTPConfig) (FTPConf
 		out.Username = saved.FTP.Username
 	}
 	if out.Password == "" {
-		out.Password = saved.FTP.Password
+		savedPort := saved.FTP.Port
+		if savedPort <= 0 {
+			if saved.FTP.Protocol == FTPProtoFTPSImplicit {
+				savedPort = 990
+			} else {
+				savedPort = 21
+			}
+		}
+		sameTarget := strings.EqualFold(strings.TrimSpace(out.Host), strings.TrimSpace(saved.FTP.Host)) &&
+			out.Port == savedPort &&
+			strings.EqualFold(strings.TrimSpace(out.Username), strings.TrimSpace(saved.FTP.Username)) &&
+			strings.EqualFold(strings.TrimSpace(out.Protocol), strings.TrimSpace(saved.FTP.Protocol)) &&
+			!(out.InsecureSkipVerify && !saved.FTP.InsecureSkipVerify)
+		if sameTarget {
+			out.Password = saved.FTP.Password
+		} else if saved.FTP.Password != "" {
+			return FTPConfig{}, errors.New("修改 FTP 主机、端口、协议、用户名或禁用 TLS 校验时，请重新填写密码（禁止向新地址外带已保存凭据）")
+		}
 	}
 	if strings.TrimSpace(out.RemoteDir) == "" {
 		out.RemoteDir = saved.FTP.RemoteDir
@@ -408,12 +452,19 @@ func (s *Service) StartBackup(ctx context.Context, triggerMode string, modulesOv
 	if requiredBytes < MinFreeDiskBytes {
 		requiredBytes = MinFreeDiskBytes
 	}
-	freeBytes, derr := s.freeDiskBytes(s.Paths.DataDir)
-	if derr == nil && freeBytes < requiredBytes {
+	if freeBytes, derr := s.freeDiskBytes(s.Paths.DataDir); derr == nil && freeBytes < requiredBytes {
 		s.HeavyLock.Release(HeavyLockOwner)
 		msg := fmt.Sprintf("磁盘剩余空间不足（剩余 %s，建议预留 %s），已拦截本次备份以防撑爆硬盘。",
 			formatBytesHuman(int64(freeBytes)), formatBytesHuman(int64(requiredBytes)))
-		s.sendAlert(ctx, notify.EventBackupFailed, "[VPS Hub 告警] 加密备份因空间不足已拦截", msg)
+		s.metaMu.Lock()
+		shouldAlert := s.lastDiskAlertAt.IsZero() || s.now().Sub(s.lastDiskAlertAt) >= 6*time.Hour
+		if shouldAlert {
+			s.lastDiskAlertAt = s.now()
+		}
+		s.metaMu.Unlock()
+		if shouldAlert {
+			s.sendAlert(ctx, notify.EventBackupFailed, "[VPS Hub 告警] 加密备份因空间不足已拦截", msg)
+		}
 		return TaskStatus{}, &BackupError{
 			HTTPStatus: 400,
 			Code:       ErrCodeDiskLow,
@@ -430,6 +481,11 @@ func (s *Service) runBackupJob(taskID string, cfg Config, modules []string, trig
 	defer s.HeavyLock.Release(HeavyLockOwner)
 	ctx := context.Background()
 	started := s.now()
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.finishBackupFailed(ctx, taskID, started, triggerMode, modules, "", 0, "", fmt.Sprintf("备份任务异常中断: %v", rec), actor, clientIP)
+		}
+	}()
 
 	tmpDir, err := os.MkdirTemp(ensureParentDir(s.Paths.DataDir), "vpshub-backup-*")
 	if err != nil {
@@ -528,17 +584,17 @@ func (s *Service) runBackupJob(taskID string, cfg Config, modules []string, trig
 		summary = "全部目的地上传失败：" + strings.Join(errMsgs, "；")
 	}
 
-	meta, _ := s.LoadLastRunMeta(ctx)
-	meta.LastRunAt = finished.UTC().Format(time.RFC3339)
-	meta.LastStatus = status
-	meta.LastArchive = archiveName
-	meta.LastSHA256 = shaHex
-	meta.LastSizeBytes = sizeBytes
-	meta.LastMessage = summary
-	if status == "ok" || status == "partial" {
-		meta.LastSuccessAt = finished.UTC().Format(time.RFC3339)
-	}
-	_ = s.saveLastRunMeta(ctx, meta)
+	_ = s.updateLastRunMeta(ctx, func(meta *LastRunMeta) {
+		meta.LastRunAt = finished.UTC().Format(time.RFC3339)
+		meta.LastStatus = status
+		meta.LastArchive = archiveName
+		meta.LastSHA256 = shaHex
+		meta.LastSizeBytes = sizeBytes
+		meta.LastMessage = summary
+		if status == "ok" || status == "partial" {
+			meta.LastSuccessAt = finished.UTC().Format(time.RFC3339)
+		}
+	})
 
 	var logsJoined string
 	s.updateTask(taskID, func(t *TaskStatus) {
@@ -597,11 +653,11 @@ func (s *Service) finishBackupFailed(ctx context.Context, taskID string, started
 		t.UpdatedAt = finished.UTC().Format(time.RFC3339)
 		logsJoined = strings.Join(t.Logs, "\n")
 	})
-	meta, _ := s.LoadLastRunMeta(ctx)
-	meta.LastRunAt = finished.UTC().Format(time.RFC3339)
-	meta.LastStatus = "failed"
-	meta.LastMessage = msg
-	_ = s.saveLastRunMeta(ctx, meta)
+	_ = s.updateLastRunMeta(ctx, func(meta *LastRunMeta) {
+		meta.LastRunAt = finished.UTC().Format(time.RFC3339)
+		meta.LastStatus = "failed"
+		meta.LastMessage = msg
+	})
 	if s.Store != nil {
 		_, _ = s.Store.InsertBackupRun(ctx, store.BackupRunRecord{
 			Kind:        "backup",
@@ -715,6 +771,11 @@ func (s *Service) runRestoreJob(taskID string, req RemoteRestoreRequest) {
 	defer s.HeavyLock.Release(HeavyLockOwner)
 	ctx := context.Background()
 	started := s.now()
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.failRestoreTask(ctx, taskID, started, req, fmt.Sprintf("还原任务异常中断: %v", rec))
+		}
+	}()
 
 	tmpDir, err := os.MkdirTemp(ensureParentDir(s.Paths.DataDir), "vpshub-dl-restore-*")
 	if err != nil {
@@ -892,6 +953,16 @@ func (s *Service) createTask(kind, msg string) *TaskStatus {
 	s.tasksMu.Lock()
 	if s.tasks == nil {
 		s.tasks = map[string]*TaskStatus{}
+	}
+	if len(s.tasks) >= 30 {
+		for k, old := range s.tasks {
+			if k != s.activeTaskID && old != nil && old.State != "running" {
+				delete(s.tasks, k)
+				if len(s.tasks) < 30 {
+					break
+				}
+			}
+		}
 	}
 	s.tasks[id] = t
 	s.activeTaskID = id

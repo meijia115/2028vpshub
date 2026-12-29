@@ -193,6 +193,11 @@ func (c *ftpClient) login() error {
 }
 
 func (c *ftpClient) cmd(expect int, format string, args ...any) (int, string, error) {
+	for _, a := range args {
+		if s, ok := a.(string); ok && strings.ContainsAny(s, "\r\n\x00") {
+			return 0, "", errors.New("FTP 参数包含非法控制字符")
+		}
+	}
 	_ = c.conn.SetDeadline(time.Now().Add(c.timeout))
 	id, err := c.tp.Cmd(format, args...)
 	if err != nil {
@@ -204,6 +209,11 @@ func (c *ftpClient) cmd(expect int, format string, args ...any) (int, string, er
 }
 
 func (c *ftpClient) cmdAny(format string, args ...any) (int, string, error) {
+	for _, a := range args {
+		if s, ok := a.(string); ok && strings.ContainsAny(s, "\r\n\x00") {
+			return 0, "", errors.New("FTP 参数包含非法控制字符")
+		}
+	}
 	_ = c.conn.SetDeadline(time.Now().Add(c.timeout))
 	id, err := c.tp.Cmd(format, args...)
 	if err != nil {

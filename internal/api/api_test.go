@@ -295,11 +295,19 @@ func TestDomainUnlockGateAndAuditAPI(t *testing.T) {
 		t.Fatalf("expected 403 before domain login verified, got %d", rec.Code)
 	}
 
-	// 模拟通过新域名登录一次
-	rec = doJSON(t, srv, http.MethodPost, "/secret-entry/api/auth/login", "panel.example.com", "", map[string]any{
+	// 模拟通过 Caddy 反代从新域名登录一次（对端为回环地址 + Host=panel.example.com）
+	var loginBuf bytes.Buffer
+	_ = json.NewEncoder(&loginBuf).Encode(map[string]any{
 		"username": "admin",
 		"password": "InitPass123!",
 	})
+	loginReq := httptest.NewRequest(http.MethodPost, "/secret-entry/api/auth/login", &loginBuf)
+	loginReq.RemoteAddr = "127.0.0.1:41234"
+	loginReq.Host = "panel.example.com"
+	loginReq.Header.Set("X-Real-IP", "203.0.113.99")
+	loginReq.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, loginReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("domain login failed: %d", rec.Code)
 	}
@@ -315,18 +323,31 @@ func TestDomainUnlockGateAndAuditAPI(t *testing.T) {
 		t.Fatalf("expected 200 disabling ip access after verified domain login, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 原 IP 访问直接返回 404，域名仍可正常访问
+	// 原 IP 访问以及公网直连伪造 Host 头访问均必须返回 404，经回环反代的绑定域名可正常访问
 	rec = doJSON(t, srv, http.MethodGet, "/secret-entry/api/health", "1.2.3.4:18443", "", nil)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on direct IP after disable_ip_access, got %d", rec.Code)
 	}
 	rec = doJSON(t, srv, http.MethodGet, "/secret-entry/api/health", "panel.example.com", "", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on direct non-loopback spoofed Host header, got %d", rec.Code)
+	}
+	proxyReq := httptest.NewRequest(http.MethodGet, "/secret-entry/api/health", nil)
+	proxyReq.RemoteAddr = "127.0.0.1:41235"
+	proxyReq.Host = "panel.example.com"
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, proxyReq)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 on bound domain, got %d", rec.Code)
+		t.Fatalf("expected 200 on proxied bound domain, got %d", rec.Code)
 	}
 
-	// 审计日志接口有完整记录
-	rec = doJSON(t, srv, http.MethodGet, "/secret-entry/api/audit?module=settings", "panel.example.com", tok, nil)
+	// 审计日志接口有完整记录（需经回环反代访问）
+	auditReq := httptest.NewRequest(http.MethodGet, "/secret-entry/api/audit?module=settings", nil)
+	auditReq.RemoteAddr = "127.0.0.1:41236"
+	auditReq.Host = "panel.example.com"
+	auditReq.Header.Set("Authorization", "Bearer "+tok)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, auditReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("audit api failed: %d", rec.Code)
 	}

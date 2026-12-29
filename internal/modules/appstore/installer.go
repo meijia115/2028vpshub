@@ -212,6 +212,17 @@ func (s *Service) runCmd(ctx context.Context, name string, args ...string) ([]by
 	return exec.CommandContext(ctx, name, args...).CombinedOutput()
 }
 
+func (s *Service) runCmdWithEnv(ctx context.Context, extraEnv []string, name string, args ...string) ([]byte, error) {
+	if s.SysRunner != nil {
+		return s.SysRunner(ctx, name, args...)
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	return cmd.CombinedOutput()
+}
+
 // targetPath 在测试模式下把绝对路径重定向到 RootDir 下，生产环境原样返回。
 func (s *Service) targetPath(absPath string) string {
 	if s.RootDir == "" {
@@ -589,6 +600,10 @@ func aptQueryPatterns(spec AppSpec) []string {
 
 // aptPurgePatterns 返回卸载 APT 软件时用于动态发现已安装关联包的通配列表。
 func aptPurgePatterns(spec AppSpec) []string {
+	if spec.ID == "chromium" {
+		// Chromium 卸载严禁连带 purge fonts-noto-cjk/libnss3/libgbm1 等系统共享库
+		return []string{"chromium"}
+	}
 	if spec.ID == "postgresql" {
 		return []string{
 			"postgresql",
@@ -648,6 +663,9 @@ func (s *Service) isAPTInstalled(ctx context.Context, spec AppSpec) (known bool,
 }
 
 func (s *Service) resolveAPTUninstallPackages(ctx context.Context, spec AppSpec) []string {
+	if spec.ID == "chromium" {
+		return []string{"chromium"}
+	}
 	seen := map[string]bool{}
 	out := make([]string, 0, len(spec.APTPackages))
 	for _, p := range spec.APTPackages {
@@ -1289,17 +1307,26 @@ func (s *Service) deployAcme(ctx context.Context, spec AppSpec, archivePath, tmp
 	if err := copyDirRecursive(srcRoot, destRoot); err != nil {
 		return fmt.Errorf("复制 acme.sh 至 %s 失败: %w", destRoot, err)
 	}
+	_ = os.Chmod(destRoot, 0o700)
 	destBin := s.targetPath(spec.BinaryPath)
 	_ = os.Chmod(destBin, 0o755)
+	if accInfo, statErr := os.Stat(filepath.Join(destRoot, "account.conf")); statErr == nil && !accInfo.IsDir() {
+		_ = os.Chmod(filepath.Join(destRoot, "account.conf"), 0o600)
+	}
 
 	// 确保独立证书输出目录存在（严禁直接引用 ~/.acme.sh 内部路径）
 	_ = os.MkdirAll(s.targetPath("/etc/ssl/vpshub"), 0o755)
 
-	// 切换到 Let's Encrypt 作为默认 CA（避开 ZeroSSL 注册邮箱坑）
+	// 切换到 Let's Encrypt 作为默认 CA（避开 ZeroSSL 注册邮箱坑）并尝试安装系统级 cron 续签任务
 	if s.RootDir == "" {
 		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		_, _ = s.runCmd(cctx, destBin, "--set-default-ca", "--server", "letsencrypt")
+		if out, caErr := s.runCmdWithEnv(cctx, []string{"HOME=/root"}, destBin, "--home", destRoot, "--set-default-ca", "--server", "letsencrypt"); caErr != nil {
+			return fmt.Errorf("初始化 acme.sh 默认 CA 失败: %v（%s）", caErr, strings.TrimSpace(out))
+		}
+		cronCtx, cronCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cronCancel()
+		_, _ = s.runCmdWithEnv(cronCtx, []string{"HOME=/root"}, destBin, "--home", destRoot, "--install-cronjob")
 	}
 	return nil
 }
@@ -1694,18 +1721,6 @@ func (s *Service) executeUninstallTask(ctx context.Context, spec AppSpec, taskID
 		args := append([]string{"DEBIAN_FRONTEND=noninteractive", "apt-get", cmd, "-y"}, pkgs...)
 		if out, err := s.runCmd(actx, "env", args...); err != nil {
 			return failTask(&AppError{Code: "UNINSTALL_FAILED", Message: fmt.Sprintf("卸载 %s 失败：%s", spec.Name, tailText(string(out), 300)), HTTPStatus: 500})
-		}
-		if !keepData {
-			s.updateTask(taskID, func(t *TaskStatus) {
-				t.Step = "正在清理无用依赖"
-				t.Progress = 75
-				t.Message = fmt.Sprintf("正在执行 apt-get autoremove 清理 %s 关联依赖...", spec.Name)
-			})
-			arCtx, arCancel := context.WithTimeout(ctx, aptUninstallTimeout)
-			defer arCancel()
-			if out, err := s.runCmd(arCtx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "autoremove", "--purge", "-y"); err != nil {
-				return failTask(&AppError{Code: "UNINSTALL_FAILED", Message: fmt.Sprintf("清理 %s 依赖失败：%s", spec.Name, tailText(string(out), 300)), HTTPStatus: 500})
-			}
 		}
 		if s.SysRunner != nil || s.RootDir == "" {
 			if known, remaining := s.listInstalledAPTPackages(ctx, aptQueryPatterns(spec)); known && len(remaining) > 0 {

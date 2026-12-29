@@ -30,8 +30,13 @@ const (
 	maxWSFramePayload           = 32 * 1024 * 1024 // 32 MiB，兼容高清页面 PNG base64 截图
 )
 
-// BuildChromiumArgs 生成低内存瘦身版无头 Chromium 启动参数。
+// BuildChromiumArgs 生成低内存瘦身版无头 Chromium 启动参数（默认附带 --no-sandbox 兼容容器/root）。
 func BuildChromiumArgs(profileDir string, id DeviceIdentity) []string {
+	return BuildChromiumArgsWithOptions(profileDir, id, true)
+}
+
+// BuildChromiumArgsWithOptions 生成无头 Chromium 启动参数，按权限环境决定是否附加 --no-sandbox。
+func BuildChromiumArgsWithOptions(profileDir string, id DeviceIdentity, noSandbox bool) []string {
 	lang := defaultLocale(id.Locale)
 	w, h := id.Width, id.Height
 	if w < 800 {
@@ -42,7 +47,11 @@ func BuildChromiumArgs(profileDir string, id DeviceIdentity) []string {
 	}
 	args := []string{
 		"--headless=new",
-		"--no-sandbox",
+	}
+	if noSandbox {
+		args = append(args, "--no-sandbox")
+	}
+	args = append(args,
 		"--disable-gpu",
 		"--disable-dev-shm-usage",
 		"--disable-software-rasterizer",
@@ -96,11 +105,8 @@ func LaunchChromium(ctx context.Context, binaryPath, profileDir string, id Devic
 	// 真机防串端口：启动前先彻底清理旧 DevToolsActivePort 与残留 Singleton*
 	CleanupStaleLaunchFiles(profileDir)
 
-	args := BuildChromiumArgs(profileDir, id)
-	cmd := exec.Command(binaryPath, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	env := append(os.Environ(), "TZ="+defaultTimezone(id.Timezone))
-	cmd.Env = env
+	args := BuildChromiumArgsWithOptions(profileDir, id, false)
+	cmd, _ := configureChromiumExec(binaryPath, profileDir, args, id)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 
@@ -108,8 +114,6 @@ func LaunchChromium(ctx context.Context, binaryPath, profileDir string, id Devic
 		return nil, fmt.Errorf("启动 Chromium 失败: %w", err)
 	}
 	pgid := cmd.Process.Pid
-	// 尽力提高临时 Chromium 的 OOM 分值，绝不抢核心代理与面板内存（权限不足则静默忽略）
-	_ = os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", pgid), []byte("500"), 0o644)
 
 	sess := &ChromiumSession{
 		cmd:        cmd,

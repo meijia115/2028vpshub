@@ -3,6 +3,7 @@ package drive
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -70,11 +71,9 @@ func (h *Handler) HandleInstallPG(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ConfirmRisk bool `json:"confirm_risk"`
 	}
-	if r.ContentLength > 0 {
-		if err := decodeJSON(w, r, &req); err != nil {
-			writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
-			return
-		}
+	if err := decodeJSONOptional(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
+		return
 	}
 	if h.Manager.AppStore == nil {
 		writeErr(w, http.StatusInternalServerError, "软件商城服务未初始化")
@@ -113,11 +112,9 @@ func (h *Handler) HandleInitLocalPG(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		DBSchema string `json:"db_schema"`
 	}
-	if r.ContentLength > 0 {
-		if err := decodeJSON(w, r, &req); err != nil {
-			writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
-			return
-		}
+	if err := decodeJSONOptional(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
+		return
 	}
 	actor, ip := h.id(r)
 	dsn, testRes, err := h.Manager.InitLocalPG(r.Context(), req.DBSchema, actor, ip)
@@ -465,11 +462,9 @@ func (h *Handler) HandleAria2UpdateTrackers(w http.ResponseWriter, r *http.Reque
 	var req struct {
 		Source string `json:"source"`
 	}
-	if r.ContentLength > 0 {
-		if err := decodeJSON(w, r, &req); err != nil {
-			writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
-			return
-		}
+	if err := decodeJSONOptional(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求参数格式不正确："+err.Error())
+		return
 	}
 	actor, ip := h.id(r)
 	view, err := h.Manager.UpdateAria2Trackers(r.Context(), req.Source, actor, ip)
@@ -515,7 +510,24 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("请求体包含多余数据")
+	}
+	return nil
+}
+
+func decodeJSONOptional(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil || r.ContentLength == 0 {
+		return nil
+	}
+	err := decodeJSON(w, r, dst)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

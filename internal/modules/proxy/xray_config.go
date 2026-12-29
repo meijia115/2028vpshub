@@ -317,7 +317,7 @@ func ParseXrayConfig(raw []byte) (ParsedXrayState, error) {
 		target = strings.TrimSpace(rs.Dest)
 	}
 	targetType := TargetExternal
-	if target == DefaultSelfStealTarget && rs.Xver == 1 {
+	if target == DefaultSelfStealTarget && (rs.Xver == 1 || rs.Xver == 2) {
 		targetType = TargetSelfSteal
 	}
 
@@ -575,6 +575,11 @@ func ValidateServerNames(names []string, blocked map[string]string) ([]string, e
 // 2. 禁止出现已过时的 splithttp 配置；
 // 3. 严格拦截任何入站 serverNames / target / dest 中的通配符 * 与面板后台域名。
 func ValidateRawXrayJSON(raw []byte, blocked map[string]string) ([]byte, error) {
+	return ValidateRawXrayJSONWithReserved(raw, blocked, 0)
+}
+
+// ValidateRawXrayJSONWithReserved 校验原始 Xray JSON，并拦截面板后台域名、保留端口碰撞（80/8443/面板端口）与本机回环面板回落。
+func ValidateRawXrayJSONWithReserved(raw []byte, blocked map[string]string, panelPort int) ([]byte, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, errors.New("原始 JSON 配置不能为空")
@@ -596,6 +601,12 @@ func ValidateRawXrayJSON(raw []byte, blocked map[string]string) ([]byte, error) 
 			inb, ok := item.(map[string]any)
 			if !ok {
 				continue
+			}
+			if portFloat, ok := inb["port"].(float64); ok {
+				p := int(portFloat)
+				if p == 80 || p == 8443 || (panelPort > 0 && p == panelPort) {
+					return nil, fmt.Errorf("入站 #%d 的监听端口 %d 与系统/面板保留端口冲突，严禁占用", i+1, p)
+				}
 			}
 			ss, ok := inb["streamSettings"].(map[string]any)
 			if !ok {
@@ -633,9 +644,16 @@ func ValidateRawXrayJSON(raw []byte, blocked map[string]string) ([]byte, error) 
 			}
 			for _, field := range []string{"target", "dest"} {
 				if val, _ := rs[field].(string); strings.TrimSpace(val) != "" {
-					host := extractHostOnly(val)
-					if reason, isBlocked := blocked[strings.ToLower(host)]; isBlocked {
+					host := strings.TrimSuffix(strings.ToLower(extractHostOnly(val)), ".")
+					if reason, isBlocked := blocked[host]; isBlocked {
 						return nil, fmt.Errorf("入站 #%d 的 realitySettings.%s 严禁指向面板后台域名 %q：%s", i+1, field, host, reason)
+					}
+					if panelPort > 0 {
+						if _, pStr, err := net.SplitHostPort(strings.TrimSpace(val)); err == nil && pStr == strconv.Itoa(panelPort) {
+							if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+								return nil, fmt.Errorf("入站 #%d 的 realitySettings.%s 严禁回落至本机面板端口 %d", i+1, field, panelPort)
+							}
+						}
 					}
 				}
 			}
@@ -808,7 +826,7 @@ func BuildXrayConfig(spec BuildXrayConfigSpec) ([]byte, error) {
 		Inbounds: []XrayInbound{
 			{
 				Tag:      tag,
-				Listen:   "0.0.0.0",
+				Listen:   "::",
 				Port:     443,
 				Protocol: "vless",
 				Settings: XrayVLESSSettings{

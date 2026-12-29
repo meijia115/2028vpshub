@@ -3,6 +3,7 @@ package backup
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 )
@@ -59,7 +60,24 @@ func writeErr(w http.ResponseWriter, err error) {
 func decode(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	dec := json.NewDecoder(r.Body)
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("请求体包含多余数据")
+	}
+	return nil
+}
+
+func decodeOptional(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil || r.ContentLength == 0 {
+		return nil
+	}
+	err := decode(w, r, dst)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }
 
 // HandleStatus GET /api/backup/status
@@ -113,7 +131,10 @@ func (h *Handler) HandleValidatePassword(w http.ResponseWriter, r *http.Request)
 // HandleGitHubTest POST /api/backup/github/test
 func (h *Handler) HandleGitHubTest(w http.ResponseWriter, r *http.Request) {
 	var in GitHubConfig
-	_ = decode(w, r, &in)
+	if err := decodeOptional(w, r, &in); err != nil {
+		writeErr(w, errors.New("请求参数格式错误"))
+		return
+	}
 	cfg, err := h.Service.MergeTempGitHubConfig(r.Context(), in)
 	if err != nil {
 		writeErr(w, err)
@@ -133,7 +154,10 @@ func (h *Handler) HandleGitHubTest(w http.ResponseWriter, r *http.Request) {
 // HandleFTPTest POST /api/backup/ftp/test
 func (h *Handler) HandleFTPTest(w http.ResponseWriter, r *http.Request) {
 	var in FTPConfig
-	_ = decode(w, r, &in)
+	if err := decodeOptional(w, r, &in); err != nil {
+		writeErr(w, errors.New("请求参数格式错误"))
+		return
+	}
 	cfg, err := h.Service.MergeTempFTPConfig(r.Context(), in)
 	if err != nil {
 		writeErr(w, err)
@@ -213,7 +237,10 @@ func (h *Handler) HandleRunBackup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Modules []string `json:"modules"`
 	}
-	_ = decode(w, r, &req)
+	if err := decodeOptional(w, r, &req); err != nil {
+		writeErr(w, errors.New("请求参数格式错误"))
+		return
+	}
 	actor, ip := h.id(r)
 	task, err := h.Service.StartBackup(r.Context(), "manual", req.Modules, actor, ip)
 	if err != nil {

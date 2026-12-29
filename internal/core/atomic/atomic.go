@@ -5,7 +5,24 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 )
+
+var (
+	pathLockMapMu sync.Mutex
+	pathLocks     = map[string]*sync.Mutex{}
+)
+
+func lockForPath(cleanPath string) *sync.Mutex {
+	pathLockMapMu.Lock()
+	defer pathLockMapMu.Unlock()
+	m, ok := pathLocks[cleanPath]
+	if !ok {
+		m = &sync.Mutex{}
+		pathLocks[cleanPath] = m
+	}
+	return m
+}
 
 // WriteOptions 描述一次“临时写入 -> 校验 -> 原子替换 -> 重载 -> 失败回滚”事务。
 type WriteOptions struct {
@@ -24,6 +41,10 @@ func AtomicWriteAndReload(opts WriteOptions) error {
 		return fmt.Errorf("目标文件路径不能为空")
 	}
 	target := filepath.Clean(opts.Path)
+	mu := lockForPath(target)
+	mu.Lock()
+	defer mu.Unlock()
+
 	dir := filepath.Dir(target)
 	base := filepath.Base(target)
 
@@ -36,13 +57,16 @@ func AtomicWriteAndReload(opts WriteOptions) error {
 		perm = 0o644
 	}
 
-	// 若原文件存在，先在同一目录创建受限权限备份文件（避免大文件撑爆 1C1G 内存）。
+	// 若原文件存在，先在同一目录创建受限权限备份文件（使用 Lstat 拒绝符号链接覆盖）。
 	var (
 		existed    bool
 		backupPath string
 		backupPerm os.FileMode
 	)
-	if info, err := os.Stat(target); err == nil {
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("目标路径 %s 是符号链接，拒绝覆写", target)
+		}
 		if info.IsDir() {
 			return fmt.Errorf("目标路径 %s 是目录，拒绝覆盖", target)
 		}

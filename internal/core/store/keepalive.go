@@ -22,7 +22,7 @@ type KeepaliveTaskRecord struct {
 	DwellMaxSec       int               `json:"dwell_max_sec"` // 登录后随机停留最大秒数（60..600）
 	WindowStart       string            `json:"window_start"`  // HH:MM
 	WindowEnd         string            `json:"window_end"`    // HH:MM
-	Credentials       map[string]string `json:"credentials"`
+	Credentials       map[string]string `json:"-"`
 	StepsOverrideJSON string            `json:"steps_override_json"`
 	CheckURLOverride  string            `json:"check_url_override"`
 	LastRunAt         string            `json:"last_run_at"`
@@ -73,7 +73,7 @@ func (s *Store) ListKeepaliveTasks(ctx context.Context) ([]KeepaliveTaskRecord, 
 
 	out := make([]KeepaliveTaskRecord, 0)
 	for rows.Next() {
-		rec, err := scanKeepaliveTask(rows)
+		rec, err := scanKeepaliveTask(rows, s)
 		if err != nil {
 			return nil, err
 		}
@@ -93,7 +93,7 @@ func (s *Store) GetKeepaliveTask(ctx context.Context, id string) (KeepaliveTaskR
 		FROM keepalive_tasks
 		WHERE id = ?
 	`, strings.TrimSpace(id))
-	rec, err := scanKeepaliveTask(row)
+	rec, err := scanKeepaliveTask(row, s)
 	if errors.Is(err, sql.ErrNoRows) {
 		return KeepaliveTaskRecord{}, ErrNotFound
 	}
@@ -118,6 +118,10 @@ func (s *Store) UpsertKeepaliveTask(ctx context.Context, rec KeepaliveTaskRecord
 		return err
 	}
 	credJSON, err := json.Marshal(rec.Credentials)
+	if err != nil {
+		return err
+	}
+	sealedCred, err := s.EncryptSecret(string(credJSON))
 	if err != nil {
 		return err
 	}
@@ -176,7 +180,7 @@ func (s *Store) UpsertKeepaliveTask(ctx context.Context, rec KeepaliveTaskRecord
 	`,
 		rec.ID, rec.Name, rec.TemplateID, enInt, rec.ScheduleMode, string(daysJSON),
 		rec.IntervalDays, rec.DayOfMonth, rec.DwellMinSec, rec.DwellMaxSec,
-		rec.WindowStart, rec.WindowEnd, string(credJSON), rec.StepsOverrideJSON,
+		rec.WindowStart, rec.WindowEnd, sealedCred, rec.StepsOverrideJSON,
 		rec.CheckURLOverride, rec.LastRunAt, rec.LastStatus, rec.LastMessage,
 		reusedInt, rec.NextRunAt, rec.DeferCount, rec.CreatedAt, rec.UpdatedAt,
 	)
@@ -308,7 +312,7 @@ type keepaliveRowScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanKeepaliveTask(row keepaliveRowScanner) (KeepaliveTaskRecord, error) {
+func scanKeepaliveTask(row keepaliveRowScanner, s *Store) (KeepaliveTaskRecord, error) {
 	var rec KeepaliveTaskRecord
 	var enInt, reusedInt int
 	var daysJSON, credJSON string
@@ -347,7 +351,15 @@ func scanKeepaliveTask(row keepaliveRowScanner) (KeepaliveTaskRecord, error) {
 		rec.ScheduleDays = []int{}
 	}
 	if strings.TrimSpace(credJSON) != "" {
-		_ = json.Unmarshal([]byte(credJSON), &rec.Credentials)
+		plainCred := credJSON
+		if s != nil {
+			var derr error
+			plainCred, derr = s.DecryptSecret(credJSON)
+			if derr != nil {
+				return KeepaliveTaskRecord{}, derr
+			}
+		}
+		_ = json.Unmarshal([]byte(plainCred), &rec.Credentials)
 	}
 	if rec.Credentials == nil {
 		rec.Credentials = map[string]string{}

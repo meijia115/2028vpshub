@@ -60,7 +60,9 @@ func (s *Store) ListDNSCredentials(ctx context.Context) ([]DNSCredential, error)
 			return nil, err
 		}
 		c.Secrets = map[string]string{}
-		_ = json.Unmarshal([]byte(secRaw), &c.Secrets)
+		if plainSec, uerr := s.DecryptSecret(secRaw); uerr == nil {
+			_ = json.Unmarshal([]byte(plainSec), &c.Secrets)
+		}
 		out = append(out, c)
 	}
 	if err := rows.Err(); err != nil {
@@ -87,7 +89,11 @@ func (s *Store) GetDNSCredential(ctx context.Context, id int64) (DNSCredential, 
 		return DNSCredential{}, err
 	}
 	c.Secrets = map[string]string{}
-	_ = json.Unmarshal([]byte(secRaw), &c.Secrets)
+	if plainSec, uerr := s.DecryptSecret(secRaw); uerr == nil {
+		_ = json.Unmarshal([]byte(plainSec), &c.Secrets)
+	} else {
+		return DNSCredential{}, uerr
+	}
 	return c, nil
 }
 
@@ -106,13 +112,21 @@ func (s *Store) GetDNSCredentialByRoot(ctx context.Context, rootDomain string) (
 		return DNSCredential{}, err
 	}
 	c.Secrets = map[string]string{}
-	_ = json.Unmarshal([]byte(secRaw), &c.Secrets)
+	if plainSec, uerr := s.DecryptSecret(secRaw); uerr == nil {
+		_ = json.Unmarshal([]byte(plainSec), &c.Secrets)
+	} else {
+		return DNSCredential{}, uerr
+	}
 	return c, nil
 }
 
 // UpsertDNSCredential 新增或更新某个根域名的 DNS API 凭证。
 func (s *Store) UpsertDNSCredential(ctx context.Context, c DNSCredential) (DNSCredential, error) {
 	secBytes, err := json.Marshal(c.Secrets)
+	if err != nil {
+		return DNSCredential{}, err
+	}
+	sealedSec, err := s.EncryptSecret(string(secBytes))
 	if err != nil {
 		return DNSCredential{}, err
 	}
@@ -126,7 +140,7 @@ func (s *Store) UpsertDNSCredential(ctx context.Context, c DNSCredential) (DNSCr
 			label = excluded.label,
 			secrets_json = excluded.secrets_json,
 			updated_at = excluded.updated_at
-	`, root, c.Provider, c.Label, string(secBytes), now, now)
+	`, root, c.Provider, c.Label, sealedSec, now, now)
 	if err != nil {
 		return DNSCredential{}, err
 	}

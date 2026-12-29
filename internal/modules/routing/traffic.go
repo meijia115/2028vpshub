@@ -33,6 +33,8 @@ const (
 	ActionBlockOutbound = "block_outbound"
 	ActionShutdown      = "shutdown"
 
+	SettingKeyTrafficGuardUntil = "routing_traffic_guard_until"
+
 	bytesPerGiB = 1024.0 * 1024.0 * 1024.0
 )
 
@@ -128,6 +130,7 @@ type TrafficHistoryItem struct {
 // TrafficGuard 管理模块 6.2 月度出站流量统计、重启防丢计数、告警去重与独立 nftables 阻断表。
 type TrafficGuard struct {
 	mu               sync.Mutex
+	sampleMu         sync.Mutex
 	Store            *store.Store
 	Audit            *audit.Logger
 	ProcNetDevPath   string
@@ -359,6 +362,24 @@ func (g *TrafficGuard) setGuardActive(ctx context.Context, active bool) {
 		val = "true"
 	}
 	_ = g.Store.SetSetting(ctx, SettingKeyTrafficGuardOn, val)
+	if !active {
+		_ = g.Store.SetSetting(ctx, SettingKeyTrafficGuardUntil, "")
+	}
+}
+
+func (g *TrafficGuard) isGuardPastCycleEnd(ctx context.Context, now time.Time) bool {
+	if g.Store == nil {
+		return true
+	}
+	raw, ok, err := g.Store.GetSetting(ctx, SettingKeyTrafficGuardUntil)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return true
+	}
+	until, perr := time.Parse(time.RFC3339, strings.TrimSpace(raw))
+	if perr != nil {
+		return true
+	}
+	return !now.Before(until)
 }
 
 // RenderTrafficGuardNFT 生成独立幂等原子表 table inet vpshub_traffic_guard：
@@ -399,13 +420,54 @@ func RenderTrafficGuardNFT(pp firewall.ProtectedPorts) string {
 	return b.String()
 }
 
+type pendingTrafficAlert struct {
+	subject string
+	body    string
+}
+
+type samplePrep struct {
+	cfg           TrafficConfig
+	now           time.Time
+	iface         string
+	cycleKey      string
+	end           time.Time
+	cycle         store.TrafficCycle
+	alerted       []int
+	pct           float64
+	limitBytes    uint64
+	alerts        []pendingTrafficAlert
+	hit100        bool
+	hit100Subject string
+	hit100Body    string
+}
+
 // SampleOnce 读取一次 /proc/net/dev 出站计数，执行重启归零补偿、跨周期自动清零解封、阈值告警去重与 100% 保护动作。
+// 注意：SMTP 发送告警邮件在释放 g.mu 后执行，避免网络超时阻塞状态读取与手动解封操作。
 func (g *TrafficGuard) SampleOnce(ctx context.Context) (TrafficSnapshot, error) {
+	g.sampleMu.Lock()
+	defer g.sampleMu.Unlock()
+
+	prep, earlySnap, done, err := g.prepareSampleLocked(ctx)
+	if err != nil || done {
+		return earlySnap, err
+	}
+
+	for _, al := range prep.alerts {
+		g.sendAlert(ctx, al.subject, al.body)
+	}
+	if prep.hit100 {
+		g.sendAlert(ctx, prep.hit100Subject, prep.hit100Body)
+	}
+
+	return g.finalizeSampleLocked(ctx, prep)
+}
+
+func (g *TrafficGuard) prepareSampleLocked(ctx context.Context) (samplePrep, TrafficSnapshot, bool, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	if g.Store == nil {
-		return TrafficSnapshot{}, errors.New("TrafficGuard 缺少 Store")
+		return samplePrep{}, TrafficSnapshot{}, true, errors.New("TrafficGuard 缺少 Store")
 	}
 
 	now := g.now()
@@ -417,30 +479,34 @@ func (g *TrafficGuard) SampleOnce(ctx context.Context) (TrafficSnapshot, error) 
 		iface = g.DetectDefaultInterface(ctx)
 	}
 	if iface == "" {
-		return g.snapshotLocked(ctx, cfg, now, "")
+		snap, err := g.snapshotLocked(ctx, cfg, now, "")
+		return samplePrep{}, snap, true, err
 	}
 
 	rawNet, err := os.ReadFile(g.procNetDevPath())
 	if err != nil {
-		return TrafficSnapshot{}, fmt.Errorf("读取 %s 失败：%w", g.procNetDevPath(), err)
+		return samplePrep{}, TrafficSnapshot{}, true, fmt.Errorf("读取 %s 失败：%w", g.procNetDevPath(), err)
 	}
 	currentTX, found := ParseInterfaceTXBytes(string(rawNet), iface)
 	if !found {
-		return TrafficSnapshot{}, fmt.Errorf("在 %s 中未找到网卡 %q 的流量计数", g.procNetDevPath(), iface)
+		return samplePrep{}, TrafficSnapshot{}, true, fmt.Errorf("在 %s 中未找到网卡 %q 的流量计数", g.procNetDevPath(), iface)
 	}
 
 	cycle, err := g.Store.GetTrafficCycle(ctx, cycleKey)
 	isNewCycle := errors.Is(err, store.ErrNotFound)
 	if err != nil && !isNewCycle {
-		return TrafficSnapshot{}, err
+		return samplePrep{}, TrafficSnapshot{}, true, err
 	}
 
 	if isNewCycle {
-		// 进入新计费周期：自动清零并解除上周期触发的阻断保护。
-		if g.isGuardActive(ctx) {
-			_ = g.removeGuardNFTLocked(ctx)
-			g.setGuardActive(ctx, false)
-			g.audit(ctx, "system", "", "traffic_auto_release", fmt.Sprintf("已进入新计费周期 %s，自动清零并解除限流保护", cycleKey))
+		// 仅在自然到达上周期结束时间（或未记录到期时间）时才自动解封，防止修改重置日绕过阻断保护。
+		if g.isGuardActive(ctx) && g.isGuardPastCycleEnd(ctx, now) {
+			if rerr := g.removeGuardNFTLocked(ctx); rerr == nil {
+				g.setGuardActive(ctx, false)
+				g.audit(ctx, "system", "", "traffic_auto_release", fmt.Sprintf("已进入新计费周期 %s，自动清零并解除限流保护", cycleKey))
+			} else {
+				g.audit(ctx, "system", "", "traffic_auto_release_failed", "新计费周期自动清理限流规则失败："+rerr.Error())
+			}
 		}
 		cycle = store.TrafficCycle{
 			CycleKey:           cycleKey,
@@ -481,6 +547,17 @@ func (g *TrafficGuard) SampleOnce(ctx context.Context) (TrafficSnapshot, error) 
 		pct = float64(cycle.AccumulatedTXBytes) * 100.0 / float64(limitBytes)
 	}
 
+	prep := samplePrep{
+		cfg:        cfg,
+		now:        now,
+		iface:      iface,
+		cycleKey:   cycleKey,
+		end:        end,
+		cycle:      cycle,
+		pct:        pct,
+		limitBytes: limitBytes,
+	}
+
 	// 检查分级预警线（如 80%、90%），同周期每个阈值仅触发一次。
 	for _, th := range cfg.WarningThresholds {
 		if pct >= float64(th) && !alertedSet[th] {
@@ -493,43 +570,60 @@ func (g *TrafficGuard) SampleOnce(ctx context.Context) (TrafficSnapshot, error) 
 				"计费周期：%s（下次重置：%s）\n监测网卡：%s\n当前已用：%.2f GiB（%.1f%%）\n月度上限：%.2f GiB\n触发阈值：%d%%\n达到 100%% 预设动作：%s\n\n请合理安排大流量任务或前往面板「分流与防超额」查看。",
 				cycleKey, end.Format("2006-01-02"), iface,
 				float64(cycle.AccumulatedTXBytes)/bytesPerGiB, pct, cfg.LimitGiB, th, actionLabelCN(cfg.OverLimitAction))
-			g.sendAlert(ctx, subj, body)
+			prep.alerts = append(prep.alerts, pendingTrafficAlert{subject: subj, body: body})
 		}
 	}
 
-	// 检查 100% 硬阈值：先发邮件告警，再执行保护动作，确保通知尽量送达。
 	if pct >= 100.0 && !alertedSet[100] {
 		alerted = append(alerted, 100)
 		alertedSet[100] = true
 		sort.Ints(alerted)
-
-		subj := fmt.Sprintf("[VPS Hub 紧急告警] 月流量已超限 100%%（%.2f / %.2f GiB），将执行：%s",
+		prep.hit100 = true
+		prep.hit100Subject = fmt.Sprintf("[VPS Hub 紧急告警] 月流量已超限 100%%（%.2f / %.2f GiB），将执行：%s",
 			float64(cycle.AccumulatedTXBytes)/bytesPerGiB, cfg.LimitGiB, actionLabelCN(cfg.OverLimitAction))
-		body := fmt.Sprintf(
-			"计费周期：%s（下次重置：%s）\n监测网卡：%s\n当前已用：%.2f GiB（%.1f%%）\n月度上限：%.2f GiB\n已触发动作：%s\n\n如选择「自动阻断」，SSH 与面板直连端口已强制放行，可随时登录面板手动解除限流保护。",
+		prep.hit100Body = fmt.Sprintf(
+			"计费周期：%s（下次重置：%s）\n监测网卡：%s\n当前已用：%.2f GiB（%.1f%%）\n月度上限：%.2f GiB\n已触发动作：%s\n\n如选择「自动阻断」，SSH 与面板直连端口已强制放行，注意启用后依赖本机外网解析/反代的域名服务也将被阻断，可通过 SSH 或服务器 IP 直连端口解除。",
 			cycleKey, end.Format("2006-01-02"), iface,
 			float64(cycle.AccumulatedTXBytes)/bytesPerGiB, pct, cfg.LimitGiB, actionLabelCN(cfg.OverLimitAction))
-		g.sendAlert(ctx, subj, body)
+	}
 
-		cycle.GuardTriggered = true
+	prep.alerted = alerted
+	return prep, TrafficSnapshot{}, false, nil
+}
+
+func (g *TrafficGuard) finalizeSampleLocked(ctx context.Context, prep samplePrep) (TrafficSnapshot, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	cycle := prep.cycle
+	cfg := prep.cfg
+	alerted := prep.alerted
+
+	if prep.hit100 {
 		cycle.GuardAction = cfg.OverLimitAction
 		switch cfg.OverLimitAction {
 		case ActionBlockOutbound:
 			if aerr := g.applyGuardNFTLocked(ctx); aerr != nil {
 				g.audit(ctx, "system", "", "traffic_block_failed", "自动阻断出站规则应用失败："+aerr.Error())
 			} else {
+				cycle.GuardTriggered = true
 				g.setGuardActive(ctx, true)
+				if g.Store != nil {
+					_ = g.Store.SetSetting(ctx, SettingKeyTrafficGuardUntil, prep.end.UTC().Format(time.RFC3339))
+				}
 				g.audit(ctx, "system", "", "traffic_blocked", "月流量达到 100%，已启用独立 nftables 表 inet vpshub_traffic_guard 阻断非 SSH/面板出站")
 			}
 		case ActionShutdown:
+			cycle.GuardTriggered = true
 			g.audit(ctx, "system", "", "traffic_shutdown", "月流量达到 100%，正在执行自动关机（systemctl poweroff）")
 			cycle.AlertedThresholds = encodeIntSlice(alerted)
 			_ = g.Store.UpsertTrafficCycle(ctx, cycle)
 			cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			_, _ = g.run()(cctx, "systemctl", "poweroff")
-			return g.snapshotLocked(ctx, cfg, now, iface)
+			return g.snapshotLocked(ctx, cfg, prep.now, prep.iface)
 		default:
+			cycle.GuardTriggered = true
 			g.audit(ctx, "system", "", "traffic_limit_alert", "月流量达到 100%，仅发送邮件告警（未启用阻断/关机）")
 		}
 	}
@@ -538,7 +632,7 @@ func (g *TrafficGuard) SampleOnce(ctx context.Context) (TrafficSnapshot, error) 
 	if err := g.Store.UpsertTrafficCycle(ctx, cycle); err != nil {
 		return TrafficSnapshot{}, err
 	}
-	return g.snapshotLocked(ctx, cfg, now, iface)
+	return g.snapshotLocked(ctx, cfg, prep.now, prep.iface)
 }
 
 // ReleaseGuard 手动解除防超额限流保护（清理独立 nftables 表与 include）。
@@ -601,14 +695,25 @@ func (g *TrafficGuard) applyGuardNFTLocked(ctx context.Context) error {
 
 func (g *TrafficGuard) removeGuardNFTLocked(ctx context.Context) error {
 	nftPath := g.guardNFTPath()
-	_ = g.setNFTInclude(nftPath, false)
+	incErr := g.setNFTInclude(nftPath, false)
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	_, _ = g.run()(cctx, "nft", "delete", "table", "inet", "vpshub_traffic_guard")
-	if err := os.Remove(nftPath); err != nil && !os.IsNotExist(err) {
-		return err
+	out, nftErr := g.run()(cctx, "nft", "delete", "table", "inet", "vpshub_traffic_guard")
+	if nftErr != nil {
+		low := strings.ToLower(string(out) + " " + nftErr.Error())
+		if strings.Contains(low, "no such file") || strings.Contains(low, "does not exist") {
+			nftErr = nil
+		} else {
+			nftErr = fmt.Errorf("卸载 nftables 阻断表失败：%w（%s）", nftErr, strings.TrimSpace(string(out)))
+		}
 	}
-	return nil
+	if rmErr := os.Remove(nftPath); rmErr != nil && !os.IsNotExist(rmErr) {
+		return rmErr
+	}
+	if nftErr != nil {
+		return nftErr
+	}
+	return incErr
 }
 
 func (g *TrafficGuard) setNFTInclude(nftPath string, add bool) error {
@@ -621,10 +726,11 @@ func (g *TrafficGuard) setNFTInclude(nftPath string, add bool) error {
 			if !add {
 				return nil
 			}
-			if err := os.MkdirAll(filepath.Dir(confPath), 0o755); err != nil {
-				return err
-			}
-			return os.WriteFile(confPath, []byte("#!/usr/sbin/nft -f\n"+includeLine+"\n"), 0o644)
+			return atomic.AtomicWriteAndReload(atomic.WriteOptions{
+				Path:    confPath,
+				Content: []byte("#!/usr/sbin/nft -f\n" + includeLine + "\n"),
+				Perm:    0o644,
+			})
 		}
 		return err
 	}
@@ -652,7 +758,11 @@ func (g *TrafficGuard) setNFTInclude(nftPath string, add bool) error {
 	if next == string(raw) {
 		return nil
 	}
-	return os.WriteFile(confPath, []byte(next), 0o644)
+	return atomic.AtomicWriteAndReload(atomic.WriteOptions{
+		Path:    confPath,
+		Content: []byte(next),
+		Perm:    0o644,
+	})
 }
 
 // Snapshot 返回前端所需的月流量保护快照。

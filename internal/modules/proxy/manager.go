@@ -411,8 +411,11 @@ func (m *Manager) Snapshot(ctx context.Context) (XraySnapshot, error) {
 	}, nil
 }
 
-// SaveSimple 保存小白一键强抗审查模式配置。
+// SaveSimple 保存基础一键强抗审查模式配置。
 func (m *Manager) SaveSimple(ctx context.Context, req SimpleSaveRequest) (SaveResult, error) {
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
+
 	candidates, blocked, err := m.ListSelfStealCandidates(ctx)
 	if err != nil {
 		return SaveResult{}, err
@@ -900,11 +903,12 @@ func (m *Manager) applyConfig(ctx context.Context, cfgBytes []byte, meta MetaSta
 		return SaveResult{}, err
 	}
 
+	prevMeta := m.loadMeta(ctx)
 	m.saveMeta(ctx, meta)
 	m.audit(ctx, actor, clientIP, action, detail+"（已通过校验并计划 1.5s 后平滑重启）")
 
 	delay := m.reloadDelay()
-	m.scheduleDelayedRestart(targetPath, existed, backupPath, perm, actor, clientIP, delay)
+	m.scheduleDelayedRestart(targetPath, existed, backupPath, perm, prevMeta, actor, clientIP, delay)
 
 	snap, err := m.Snapshot(ctx)
 	if err != nil {
@@ -917,7 +921,7 @@ func (m *Manager) applyConfig(ctx context.Context, cfgBytes []byte, meta MetaSta
 	}, nil
 }
 
-func (m *Manager) scheduleDelayedRestart(targetPath string, existed bool, backupPath string, perm os.FileMode, actor, clientIP string, delay time.Duration) {
+func (m *Manager) scheduleDelayedRestart(targetPath string, existed bool, backupPath string, perm os.FileMode, prevMeta MetaState, actor, clientIP string, delay time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -925,7 +929,7 @@ func (m *Manager) scheduleDelayedRestart(targetPath string, existed bool, backup
 		if m.reloadTimer.Stop() {
 			m.reloadWG.Done()
 		}
-		// 连续快速保存时保留最早那份“尚未重启验证过”的备份，清理中间备份
+		// 连续快速保存时保留最早那份“尚未重启验证过”的备份与元数据，清理中间备份
 		if backupPath != "" && m.pendingBackup != "" {
 			_ = os.Remove(backupPath)
 		}
@@ -933,11 +937,17 @@ func (m *Manager) scheduleDelayedRestart(targetPath string, existed bool, backup
 		m.pendingBackup = backupPath
 		m.pendingExisted = existed
 		m.pendingPerm = perm
+		m.pendingMeta = prevMeta
+		m.hasPendingMeta = true
 	}
 	if m.pendingBackup == "" && backupPath != "" {
 		m.pendingBackup = backupPath
 		m.pendingExisted = existed
 		m.pendingPerm = perm
+		if !m.hasPendingMeta {
+			m.pendingMeta = prevMeta
+			m.hasPendingMeta = true
+		}
 	}
 
 	m.reloadGen++
@@ -954,6 +964,9 @@ func (m *Manager) scheduleDelayedRestart(targetPath string, existed bool, backup
 }
 
 func (m *Manager) runScheduledRestart(gen uint64, targetPath, actor, clientIP string) {
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
+
 	m.mu.Lock()
 	if gen != m.reloadGen {
 		m.mu.Unlock()
@@ -962,15 +975,26 @@ func (m *Manager) runScheduledRestart(gen uint64, targetPath, actor, clientIP st
 	backupPath := m.pendingBackup
 	existed := m.pendingExisted
 	perm := m.pendingPerm
+	prevMeta := m.pendingMeta
+	hasPrevMeta := m.hasPendingMeta
 	m.pendingBackup = ""
+	m.hasPendingMeta = false
 	m.reloadTimer = nil
 	m.reloadPending = false
 	m.mu.Unlock()
 
+	defer func() {
+		if backupPath != "" {
+			_ = os.Remove(backupPath)
+		}
+	}()
+
 	restartFn := m.RestartFn
 	if restartFn == nil {
 		restartFn = func() error {
-			cmd := exec.Command("systemctl", "restart", "xray")
+			cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(cctx, "systemctl", "restart", "xray")
 			var buf bytes.Buffer
 			cmd.Stdout = &buf
 			cmd.Stderr = &buf
@@ -983,6 +1007,9 @@ func (m *Manager) runScheduledRestart(gen uint64, targetPath, actor, clientIP st
 
 	if err := restartFn(); err != nil {
 		rbErr := restoreBackupFile(targetPath, existed, backupPath, perm)
+		if rbErr == nil && hasPrevMeta {
+			m.saveMeta(context.Background(), prevMeta)
+		}
 		var retryErr error
 		if rbErr == nil && existed {
 			retryErr = restartFn()

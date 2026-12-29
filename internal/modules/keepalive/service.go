@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -181,10 +182,14 @@ type Service struct {
 	queuedSet   map[string]bool
 	wakeCh      chan struct{}
 	stopCh      chan struct{}
+	stopCtx     context.Context
+	stopCancel  context.CancelFunc
 	stopOnce    sync.Once
 	wg          sync.WaitGroup
 	started     bool
 }
+
+var extraFieldKeyRe = regexp.MustCompile(`^[a-zA-Z0-9_]{1,48}$`)
 
 type queuedJob struct {
 	taskID      string
@@ -199,6 +204,7 @@ func NewService(st *store.Store, aud *audit.Logger, lock *heavylock.Manager) *Se
 	if lock == nil {
 		lock = heavylock.New()
 	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	return &Service{
 		Store:             st,
 		Audit:             aud,
@@ -210,6 +216,8 @@ func NewService(st *store.Store, aud *audit.Logger, lock *heavylock.Manager) *Se
 		queuedSet:         make(map[string]bool),
 		wakeCh:            make(chan struct{}, 1),
 		stopCh:            make(chan struct{}),
+		stopCtx:           stopCtx,
+		stopCancel:        stopCancel,
 	}
 }
 
@@ -290,12 +298,22 @@ func (s *Service) Start() {
 	go s.loop()
 }
 
-// Stop 优雅停止调度器并等待当前任务结束。
+// Stop 优雅停止调度器，取消正在执行的保活任务并等待其安全退出。
 func (s *Service) Stop() {
 	s.stopOnce.Do(func() {
+		if s.stopCancel != nil {
+			s.stopCancel()
+		}
 		close(s.stopCh)
 	})
 	s.wg.Wait()
+}
+
+func (s *Service) baseRunContext() context.Context {
+	if s.stopCtx != nil {
+		return s.stopCtx
+	}
+	return context.Background()
 }
 
 func (s *Service) signalWake() {
@@ -321,7 +339,7 @@ func (s *Service) loop() {
 			if !ok {
 				break
 			}
-			s.runJob(context.Background(), job)
+			s.runJob(s.baseRunContext(), job)
 			select {
 			case <-s.stopCh:
 				return
@@ -675,6 +693,7 @@ func (s *Service) UpdateTask(ctx context.Context, id string, req SaveTaskRequest
 	}
 	if rec.Enabled {
 		if !existing.Enabled || existing.NextRunAt == "" || existing.ScheduleMode != rec.ScheduleMode ||
+			!equalIntSlices(existing.ScheduleDays, rec.ScheduleDays) ||
 			existing.IntervalDays != rec.IntervalDays || existing.DayOfMonth != rec.DayOfMonth ||
 			existing.WindowStart != rec.WindowStart || existing.WindowEnd != rec.WindowEnd {
 			rec.NextRunAt = ComputeNextRunEx(s.now(), rec.ScheduleMode, rec.ScheduleDays, rec.IntervalDays, rec.DayOfMonth, rec.WindowStart, rec.WindowEnd, s.RandIntFn).Format(time.RFC3339)
@@ -800,19 +819,39 @@ func (s *Service) buildTaskRecord(id string, existing store.KeepaliveTaskRecord,
 		creds[k] = v
 	}
 	creds["username"] = strings.TrimSpace(req.Username)
-	if req.SiteURL != "" || existing.Credentials["site_url"] != "" {
-		creds["site_url"] = strings.TrimSpace(req.SiteURL)
+	if siteURL := strings.TrimSpace(req.SiteURL); siteURL != "" {
+		if err := ValidateConcreteHTTPURL(siteURL); err != nil {
+			return store.KeepaliveTaskRecord{}, fmt.Errorf("目标站点 URL 无效：%w", err)
+		}
+		creds["site_url"] = siteURL
+	} else if existing.Credentials["site_url"] != "" {
+		creds["site_url"] = ""
 	}
 	if req.ClearPassword {
 		delete(creds, "password")
 	} else if req.Password != "" {
 		creds["password"] = req.Password
 	}
+	if len(req.ExtraFields) > 16 {
+		return store.KeepaliveTaskRecord{}, errors.New("扩展字段数量不能超过 16 项")
+	}
 	for k, v := range req.ExtraFields {
 		key := strings.TrimSpace(k)
-		if key != "" && key != "password" {
-			creds[key] = strings.TrimSpace(v)
+		if key == "" {
+			continue
 		}
+		if !extraFieldKeyRe.MatchString(key) {
+			return store.KeepaliveTaskRecord{}, fmt.Errorf("扩展字段键名 %q 不合法（仅允许字母、数字、下划线，长度 1–48）", k)
+		}
+		lowKey := strings.ToLower(key)
+		if lowKey == "username" || lowKey == "password" || lowKey == "site_url" || lowKey == "email" {
+			continue
+		}
+		val := strings.TrimSpace(v)
+		if len(val) > 512 || strings.ContainsAny(val, "\r\n\x00") {
+			return store.KeepaliveTaskRecord{}, fmt.Errorf("扩展字段 %q 的值包含非法字符或超过 512 字节", key)
+		}
+		creds[key] = val
 	}
 
 	stepsJSON := ""
@@ -966,6 +1005,20 @@ func (s *Service) runJob(parentCtx context.Context, job queuedJob) {
 		return
 	}
 
+	startedAt := s.now().UTC()
+	defer func() {
+		if rec := recover(); rec != nil {
+			pCtx, pCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer pCancel()
+			s.recordRunResult(pCtx, task, job.triggerMode, startedAt, RunOutcome{
+				OK:      false,
+				Summary: fmt.Sprintf("保活执行发生异常中断：%v", rec),
+				Logs:    []string{fmt.Sprintf("PANIC recovered: %v", rec)},
+				Err:     fmt.Errorf("panic: %v", rec),
+			}, 0, Settings{})
+		}
+	}()
+
 	runTimeout := time.Duration(defaultRunTimeoutSec) * time.Second
 	if task.DwellMaxSec > 0 {
 		need := time.Duration(task.DwellMaxSec+defaultRunTimeoutSec) * time.Second
@@ -976,7 +1029,6 @@ func (s *Service) runJob(parentCtx context.Context, job queuedJob) {
 	ctx, cancel := context.WithTimeout(parentCtx, runTimeout)
 	defer cancel()
 	cfg, _ := s.LoadSettings(ctx)
-	startedAt := s.now().UTC()
 
 	// 1. 运行前资源与 Chromium 强自检
 	env := s.CheckEnv()
@@ -1059,21 +1111,23 @@ func (s *Service) runJob(parentCtx context.Context, job queuedJob) {
 		_ = json.Unmarshal([]byte(task.StepsOverrideJSON), &stepsOverride)
 	}
 
-	outcome := ExecuteKeepaliveRun(ctx, RunInput{
-		TaskName:       task.Name,
-		Template:       tpl,
-		Credentials:    task.Credentials,
-		CheckURL:       task.CheckURLOverride,
-		StepsOverride:  stepsOverride,
-		DefaultTimeout: time.Duration(cfg.CaptchaTimeoutSec) * time.Second,
-		DwellMinSec:    task.DwellMinSec,
-		DwellMaxSec:    task.DwellMaxSec,
-		RandIntFn:      s.RandIntFn,
-		SleepFn:        s.DwellSleepFn,
-		Solver:         solver,
-		Driver:         drv,
-	})
-	drv.Close()
+	outcome := func() RunOutcome {
+		defer drv.Close()
+		return ExecuteKeepaliveRun(ctx, RunInput{
+			TaskName:       task.Name,
+			Template:       tpl,
+			Credentials:    task.Credentials,
+			CheckURL:       task.CheckURLOverride,
+			StepsOverride:  stepsOverride,
+			DefaultTimeout: time.Duration(cfg.CaptchaTimeoutSec) * time.Second,
+			DwellMinSec:    task.DwellMinSec,
+			DwellMaxSec:    task.DwellMaxSec,
+			RandIntFn:      s.RandIntFn,
+			SleepFn:        s.DwellSleepFn,
+			Solver:         solver,
+			Driver:         drv,
+		})
+	}()
 
 	// 6. 每次运行结束强制清理大体积静态缓存（保留 Cookie 与固定设备身份）
 	freedBytes, _ := CleanProfileCache(profileDir)
@@ -1085,7 +1139,26 @@ func (s *Service) runJob(parentCtx context.Context, job queuedJob) {
 	s.recordRunResult(ctx, task, job.triggerMode, startedAt, outcome, freedBytes, cfg)
 }
 
-func (s *Service) deferOrSkipBusy(ctx context.Context, task store.KeepaliveTaskRecord, triggerMode string, startedAt time.Time, deferMinutes int, reason string) {
+func (s *Service) deferOrSkipBusy(_ context.Context, task store.KeepaliveTaskRecord, triggerMode string, startedAt time.Time, deferMinutes int, reason string) {
+	pCtx, pCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer pCancel()
+
+	if triggerMode == "manual" {
+		summary := fmt.Sprintf("%s，手动运行已跳过，原定时计划未受影响", reason)
+		_, _ = s.Store.AppendKeepaliveRun(pCtx, store.KeepaliveRunRecord{
+			TaskID:      task.ID,
+			TriggerMode: triggerMode,
+			Status:      "skipped",
+			StartedAt:   startedAt.Format(time.RFC3339),
+			FinishedAt:  s.now().UTC().Format(time.RFC3339),
+			DeferCount:  task.DeferCount,
+			Summary:     summary,
+			LogsText:    summary,
+		}, keepRunsPerTask)
+		_ = s.Store.UpdateKeepaliveTaskRuntime(pCtx, task.ID, startedAt.Format(time.RFC3339), "skipped", summary, task.LastReusedSession, task.NextRunAt, task.DeferCount)
+		return
+	}
+
 	newDefer := task.DeferCount + 1
 	var nextTime time.Time
 	summary := ""
@@ -1102,7 +1175,7 @@ func (s *Service) deferOrSkipBusy(ctx context.Context, task store.KeepaliveTaskR
 	if task.Enabled {
 		nextStr = nextTime.Format(time.RFC3339)
 	}
-	_, _ = s.Store.AppendKeepaliveRun(ctx, store.KeepaliveRunRecord{
+	_, _ = s.Store.AppendKeepaliveRun(pCtx, store.KeepaliveRunRecord{
 		TaskID:      task.ID,
 		TriggerMode: triggerMode,
 		Status:      "skipped",
@@ -1112,10 +1185,13 @@ func (s *Service) deferOrSkipBusy(ctx context.Context, task store.KeepaliveTaskR
 		Summary:     summary,
 		LogsText:    summary,
 	}, keepRunsPerTask)
-	_ = s.Store.UpdateKeepaliveTaskRuntime(ctx, task.ID, startedAt.Format(time.RFC3339), "skipped", summary, task.LastReusedSession, nextStr, newDefer)
+	_ = s.Store.UpdateKeepaliveTaskRuntime(pCtx, task.ID, startedAt.Format(time.RFC3339), "skipped", summary, task.LastReusedSession, nextStr, newDefer)
 }
 
-func (s *Service) recordRunResult(ctx context.Context, task store.KeepaliveTaskRecord, triggerMode string, startedAt time.Time, out RunOutcome, freedBytes int64, _ Settings) {
+func (s *Service) recordRunResult(_ context.Context, task store.KeepaliveTaskRecord, triggerMode string, startedAt time.Time, out RunOutcome, freedBytes int64, _ Settings) {
+	pCtx, pCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer pCancel()
+
 	finishedAt := s.now().UTC()
 	durMs := finishedAt.Sub(startedAt).Milliseconds()
 	if durMs < 0 {
@@ -1139,7 +1215,7 @@ func (s *Service) recordRunResult(ctx context.Context, task store.KeepaliveTaskR
 					Data:        out.ScreenshotPNG,
 				})
 			}
-			if aerr := s.AlertFn(ctx, notify.EventKeepaliveFailed, subj, body, atts...); aerr == nil {
+			if aerr := s.AlertFn(pCtx, notify.EventKeepaliveFailed, subj, body, atts...); aerr == nil {
 				alertSent = true
 			} else {
 				out.Logs = append(out.Logs, fmt.Sprintf("[%s] 失败告警邮件发送失败：%v", s.now().Format("15:04:05"), aerr))
@@ -1158,9 +1234,16 @@ func (s *Service) recordRunResult(ctx context.Context, task store.KeepaliveTaskR
 
 	nextStr := ""
 	if task.Enabled {
-		nextStr = ComputeNextRunEx(finishedAt, task.ScheduleMode, task.ScheduleDays, task.IntervalDays, task.DayOfMonth, task.WindowStart, task.WindowEnd, s.RandIntFn).Format(time.RFC3339)
+		if triggerMode == "manual" && strings.TrimSpace(task.NextRunAt) != "" {
+			if prevNext, perr := time.Parse(time.RFC3339, task.NextRunAt); perr == nil && prevNext.After(finishedAt) {
+				nextStr = task.NextRunAt
+			}
+		}
+		if nextStr == "" {
+			nextStr = ComputeNextRunEx(finishedAt, task.ScheduleMode, task.ScheduleDays, task.IntervalDays, task.DayOfMonth, task.WindowStart, task.WindowEnd, s.RandIntFn).Format(time.RFC3339)
+		}
 	}
-	_, _ = s.Store.AppendKeepaliveRun(ctx, store.KeepaliveRunRecord{
+	_, _ = s.Store.AppendKeepaliveRun(pCtx, store.KeepaliveRunRecord{
 		TaskID:          task.ID,
 		TriggerMode:     triggerMode,
 		Status:          status,
@@ -1177,8 +1260,8 @@ func (s *Service) recordRunResult(ctx context.Context, task store.KeepaliveTaskR
 		PageTitle:       out.PageTitle,
 		HasScreenshot:   hasScreenshot,
 	}, keepRunsPerTask)
-	_ = s.Store.UpdateKeepaliveTaskRuntime(ctx, task.ID, finishedAt.Format(time.RFC3339), status, out.Summary, out.ReusedSession, nextStr, 0)
-	s.audit(ctx, "system", "", "run_"+status, fmt.Sprintf("任务=%s 复用登录态=%v 释放缓存=%dB 告警=%v 落地页=%s 摘要=%s",
+	_ = s.Store.UpdateKeepaliveTaskRuntime(pCtx, task.ID, finishedAt.Format(time.RFC3339), status, out.Summary, out.ReusedSession, nextStr, 0)
+	s.audit(pCtx, "system", "", "run_"+status, fmt.Sprintf("任务=%s 复用登录态=%v 释放缓存=%dB 告警=%v 落地页=%s 摘要=%s",
 		task.Name, out.ReusedSession, freedBytes, alertSent, out.FinalURL, out.Summary))
 }
 
@@ -1243,6 +1326,18 @@ func maskSecret(s string) string {
 		return "******"
 	}
 	return t[:3] + "****" + t[len(t)-3:]
+}
+
+func equalIntSlices(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func tailString(s string, max int) string {

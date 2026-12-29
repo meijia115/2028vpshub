@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -371,12 +372,30 @@ type BuildEncryptedBackupArgs struct {
 	Logf         func(format string, args ...any)
 }
 
+func sanitizePGConnEnv(dbURL string) (cleanURL string, extraEnv []string) {
+	u, err := url.Parse(strings.TrimSpace(dbURL))
+	if err != nil {
+		return dbURL, nil
+	}
+	if u.User != nil {
+		if pw, hasPw := u.User.Password(); hasPw {
+			extraEnv = append(extraEnv, "PGPASSWORD="+pw)
+			u.User = url.User(u.User.Username())
+		}
+	}
+	return u.String(), extraEnv
+}
+
 func defaultPGDump(ctx context.Context, dbURL, outPath string) error {
 	pgDumpBin, err := exec.LookPath("pg_dump")
 	if err != nil {
 		return errors.New("未找到 pg_dump 命令，无法为本机 PostgreSQL 创建一致性快照")
 	}
-	cmd := exec.CommandContext(ctx, pgDumpBin, "--format=custom", "--no-owner", "--no-privileges", "--file="+outPath, dbURL)
+	cleanURL, pgEnv := sanitizePGConnEnv(dbURL)
+	cmd := exec.CommandContext(ctx, pgDumpBin, "--format=custom", "--no-owner", "--no-privileges", "--file="+outPath, cleanURL)
+	if len(pgEnv) > 0 {
+		cmd.Env = append(os.Environ(), pgEnv...)
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("pg_dump 失败: %v (%s)", err, strings.TrimSpace(string(out)))
@@ -521,6 +540,12 @@ func BuildEncryptedBackup(ctx context.Context, args BuildEncryptedBackupArgs) (M
 			if want[ModPanel] {
 				if panelHotPath != "" {
 					if err := w.addFile(panelHotPath, "modules/panel/vpshub.db", ModPanel); err != nil {
+						return err
+					}
+				}
+				secretKeyPath := filepath.Join(filepath.Dir(args.Paths.PanelDB), "secret.key")
+				if fileExists(secretKeyPath) {
+					if err := w.addFile(secretKeyPath, "modules/panel/secret.key", ModPanel); err != nil {
 						return err
 					}
 				}
@@ -746,9 +771,17 @@ func DecryptAndExtract(ctx context.Context, encPath, password, extractDir string
 	}
 	defer gz.Close()
 
+	const (
+		maxExtractTotalBytes int64 = 2 * 1024 * 1024 * 1024 // 2 GiB 总解压上限
+		maxExtractSingleByte int64 = 1 * 1024 * 1024 * 1024 // 1 GiB 单文件上限
+		maxExtractEntries          = 50000
+	)
+
 	tr := tar.NewReader(gz)
 	var manifest Manifest
 	foundManifest := false
+	var totalExtracted int64
+	entries := 0
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -764,6 +797,15 @@ func DecryptAndExtract(ctx context.Context, encPath, password, extractDir string
 				return Manifest{}, derr
 			}
 			return Manifest{}, fmt.Errorf("读取备份归档失败: %w", err)
+		}
+		entries++
+		if entries > maxExtractEntries {
+			_ = stopDec()
+			return Manifest{}, fmt.Errorf("备份归档条目数超过安全上限 %d", maxExtractEntries)
+		}
+		if hdr.Size > maxExtractSingleByte {
+			_ = stopDec()
+			return Manifest{}, fmt.Errorf("备份归档单文件 %s 体积超过上限", hdr.Name)
 		}
 		name := filepath.ToSlash(hdr.Name)
 		if strings.HasPrefix(name, "/") || hasDotDotSegment(name) {
@@ -795,11 +837,25 @@ func DecryptAndExtract(ctx context.Context, encPath, password, extractDir string
 		if err != nil {
 			return Manifest{}, err
 		}
-		if _, err := io.Copy(out, tr); err != nil {
-			_ = out.Close()
-			return Manifest{}, err
+		remain := maxExtractTotalBytes - totalExtracted
+		if remain < 0 {
+			remain = 0
 		}
+		limit := maxExtractSingleByte
+		if remain < limit {
+			limit = remain
+		}
+		n, copyErr := io.Copy(out, io.LimitReader(tr, limit+1))
 		_ = out.Close()
+		if copyErr != nil {
+			_ = stopDec()
+			return Manifest{}, copyErr
+		}
+		totalExtracted += n
+		if n > limit || totalExtracted > maxExtractTotalBytes {
+			_ = stopDec()
+			return Manifest{}, errors.New("备份归档解压总大小超过安全上限（2 GiB）")
+		}
 
 		if name == "manifest.json" {
 			if b, err := os.ReadFile(target); err == nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -12,6 +13,8 @@ import (
 	"github.com/meijia115/2028vpshub/internal/core/atomic"
 	"github.com/meijia115/2028vpshub/internal/core/store"
 )
+
+const DefaultNFTMainConfPath = "/etc/nftables.conf"
 
 // Runner 抽象 nft 命令执行器，支持单元测试在无 root / 无 nft 的开发机上完整模拟校验与回滚。
 type Runner func(ctx context.Context, name string, args ...string) ([]byte, error)
@@ -22,12 +25,14 @@ func defaultRunner(ctx context.Context, name string, args ...string) ([]byte, er
 
 // Service 管理基于 nftables 独立表的防火墙规则。
 type Service struct {
-	mu            sync.Mutex
-	Store         *store.Store
-	NFTPath       string
-	SSHDConfig    string
-	SSHDConfigDir string
-	Run           Runner
+	mu                sync.Mutex
+	Store             *store.Store
+	NFTPath           string
+	NFTMainConf       string
+	SSHDConfig        string
+	SSHDConfigDir     string
+	PanelPortOverride int
+	Run               Runner
 }
 
 // NewService 创建默认系统路径的防火墙服务。
@@ -45,7 +50,9 @@ func NewService(st *store.Store) *Service {
 func (s *Service) ProtectedPorts(ctx context.Context) ProtectedPorts {
 	sshPorts := DetectSSHPorts(s.SSHDConfig, s.SSHDConfigDir)
 	panelPort := 0
-	if s.Store != nil {
+	if s.PanelPortOverride > 0 {
+		panelPort = s.PanelPortOverride
+	} else if s.Store != nil {
 		if settings, err := s.Store.LoadSettings(ctx); err == nil {
 			panelPort = settings.Port
 		}
@@ -136,18 +143,32 @@ func (s *Service) AddRule(ctx context.Context, protocol, portSpec, action, comme
 		if blocked, reason := pp.IsProtectedTCP(pr); blocked {
 			return store.FirewallRule{}, errors.New(reason)
 		}
+		if pr.Contains(80) || pr.Contains(443) {
+			return store.FirewallRule{}, errors.New("TCP 80 与 443 为系统核心 Web/证书/代理端口，严禁通过防火墙直接封禁；如需下线站点请在「网站管理」停用")
+		}
+	}
+
+	existing, err := s.Store.ListFirewallRules(ctx)
+	if err != nil {
+		return store.FirewallRule{}, err
+	}
+	candidate := store.FirewallRule{Protocol: proto, PortSpec: normSpec, Action: act, Comment: cleanComment}
+	for _, r := range existing {
+		if r.Protocol == proto && r.PortSpec == normSpec && r.Action == act {
+			return store.FirewallRule{}, fmt.Errorf("规则 %s/%s（%s）已存在，无需重复添加", proto, normSpec, act)
+		}
+	}
+	if err := s.applyContentLocked(ctx, pp, append(append([]store.FirewallRule{}, existing...), candidate)); err != nil {
+		return store.FirewallRule{}, err
 	}
 
 	created, err := s.Store.AddFirewallRule(ctx, proto, normSpec, act, cleanComment)
 	if err != nil {
+		// DB 写入失败则重新应用原有规则以回滚防火墙
+		_ = s.applyContentLocked(ctx, pp, existing)
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return store.FirewallRule{}, fmt.Errorf("规则 %s/%s（%s）已存在，无需重复添加", proto, normSpec, act)
 		}
-		return store.FirewallRule{}, err
-	}
-
-	if err := s.applyLocked(ctx, pp); err != nil {
-		_ = s.Store.DeleteFirewallRule(ctx, created.ID)
 		return store.FirewallRule{}, err
 	}
 	return created, nil
@@ -230,7 +251,7 @@ func (s *Service) applyContentLocked(ctx context.Context, pp ProtectedPorts, rul
 	content := RenderNFTables(pp, rules)
 	run := s.run()
 
-	return atomic.AtomicWriteAndReload(atomic.WriteOptions{
+	if err := atomic.AtomicWriteAndReload(atomic.WriteOptions{
 		Path:    s.NFTPath,
 		Content: []byte(content),
 		Perm:    0o644,
@@ -252,6 +273,47 @@ func (s *Service) applyContentLocked(ctx context.Context, pp ProtectedPorts, rul
 			}
 			return nil
 		},
+	}); err != nil {
+		return err
+	}
+	s.ensureMainConfInclude()
+	return nil
+}
+
+func (s *Service) ensureMainConfInclude() {
+	confPath := strings.TrimSpace(s.NFTMainConf)
+	if confPath == "" {
+		if s.NFTPath != DefaultNFTPath {
+			return
+		}
+		confPath = DefaultNFTMainConfPath
+	}
+	includeLine := fmt.Sprintf(`include "%s"`, s.NFTPath)
+	raw, err := os.ReadFile(confPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			_ = atomic.AtomicWriteAndReload(atomic.WriteOptions{
+				Path:    confPath,
+				Content: []byte("#!/usr/sbin/nft -f\n" + includeLine + "\n"),
+				Perm:    0o644,
+			})
+		}
+		return
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) == includeLine {
+			return
+		}
+	}
+	next := string(raw)
+	if next != "" && !strings.HasSuffix(next, "\n") {
+		next += "\n"
+	}
+	next += includeLine + "\n"
+	_ = atomic.AtomicWriteAndReload(atomic.WriteOptions{
+		Path:    confPath,
+		Content: []byte(next),
+		Perm:    0o644,
 	})
 }
 

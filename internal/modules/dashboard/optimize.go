@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/meijia115/2028vpshub/internal/core/atomic"
@@ -61,12 +63,14 @@ type SwapState struct {
 
 // Optimizer 管理 BBR 与 Swap 配置。
 type Optimizer struct {
+	mu          sync.Mutex
 	BBRConfPath string
 	FstabPath   string
 	Swapfile    string
 	ProcSwaps   string
 	ProcMeminfo string
 	Run         Runner
+	FreeBytesFn func(dir string) (uint64, error)
 }
 
 // NewOptimizer 创建默认路径的系统优化器。
@@ -310,8 +314,11 @@ func UpdateFstabSwapEntry(existing, swapfile string, enable bool) string {
 	return strings.Join(kept, "\n") + "\n"
 }
 
-// ApplySwap 创建/调整或关闭 /swapfile，并原子更新 /etc/fstab。
+// ApplySwap 创建/调整或关闭 /swapfile，含磁盘空间预检、并发互斥、btrfs 降级与失败清理，并原子更新 /etc/fstab。
 func (o *Optimizer) ApplySwap(ctx context.Context, sizeMB int) (SwapState, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
 	if sizeMB != 0 && (sizeMB < minSwapMB || sizeMB > maxSwapMB) {
 		return o.DetectSwap(), fmt.Errorf("Swap 大小必须在 %d MB–%d MB 之间", minSwapMB, maxSwapMB)
 	}
@@ -349,6 +356,21 @@ func (o *Optimizer) ApplySwap(ctx context.Context, sizeMB int) (SwapState, error
 		return o.DetectSwap(), nil
 	}
 
+	// 磁盘空间预检（考虑旧 swapfile 释放后的可用空间，至少保留 128 MiB 安全余量）
+	var oldSwapSize uint64
+	if info, serr := os.Stat(o.Swapfile); serr == nil && !info.IsDir() {
+		oldSwapSize = uint64(info.Size())
+	}
+	targetNeed := uint64(sizeMB) * 1024 * 1024
+	if freeBytes, ferr := o.availBytes(filepath.Dir(o.Swapfile)); ferr == nil {
+		availAfterFree := freeBytes + oldSwapSize
+		const safetyMargin = 128 * 1024 * 1024
+		if availAfterFree < targetNeed+safetyMargin {
+			return o.DetectSwap(), fmt.Errorf("磁盘剩余空间不足（当前可用约 %d MiB，至少需 %d MiB 含 128 MiB 安全余量）",
+				availAfterFree/(1024*1024), (targetNeed+safetyMargin)/(1024*1024))
+		}
+	}
+
 	// 开启或调整 /swapfile
 	st := o.DetectSwap()
 	if st.HasSwapfile {
@@ -358,37 +380,71 @@ func (o *Optimizer) ApplySwap(ctx context.Context, sizeMB int) (SwapState, error
 		if err != nil {
 			return st, fmt.Errorf("调整前关闭旧 Swap 失败: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
+		_ = os.Remove(o.Swapfile)
 	}
 
-	// 优先 fallocate，不支持时回退 dd
-	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	sizeArg := fmt.Sprintf("%dM", sizeMB)
-	if _, err := run(cctx, "fallocate", "-l", sizeArg, o.Swapfile); err != nil {
+	createWithDD := func() error {
+		cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
 		countArg := fmt.Sprintf("count=%d", sizeMB)
 		if out, ddErr := run(cctx, "dd", "if=/dev/zero", "of="+o.Swapfile, "bs=1M", countArg, "status=none"); ddErr != nil {
-			cancel()
-			return o.DetectSwap(), fmt.Errorf("创建 Swap 文件失败: %w (%s)", ddErr, strings.TrimSpace(string(out)))
+			return fmt.Errorf("dd 创建 Swap 文件失败: %w (%s)", ddErr, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+
+	usedFallocate := false
+	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	sizeArg := fmt.Sprintf("%dM", sizeMB)
+	if _, err := run(cctx, "fallocate", "-l", sizeArg, o.Swapfile); err == nil {
+		usedFallocate = true
+	} else {
+		cancel()
+		if ddErr := createWithDD(); ddErr != nil {
+			_ = os.Remove(o.Swapfile)
+			return o.DetectSwap(), ddErr
 		}
 	}
 	cancel()
 
-	if err := os.Chmod(o.Swapfile, 0o600); err != nil {
-		return o.DetectSwap(), fmt.Errorf("设置 Swap 文件权限 0600 失败: %w", err)
-	}
-
-	mkCtx, mkCancel := context.WithTimeout(ctx, 30*time.Second)
-	if out, err := run(mkCtx, "mkswap", o.Swapfile); err != nil {
+	setupAndEnable := func() error {
+		if err := os.Chmod(o.Swapfile, 0o600); err != nil {
+			return fmt.Errorf("设置 Swap 文件权限 0600 失败: %w", err)
+		}
+		mkCtx, mkCancel := context.WithTimeout(ctx, 30*time.Second)
+		out, err := run(mkCtx, "mkswap", o.Swapfile)
 		mkCancel()
-		return o.DetectSwap(), fmt.Errorf("初始化 Swap 失败: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	mkCancel()
-
-	onCtx, onCancel := context.WithTimeout(ctx, 30*time.Second)
-	if out, err := run(onCtx, "swapon", o.Swapfile); err != nil {
+		if err != nil {
+			return fmt.Errorf("初始化 Swap 失败: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		onCtx, onCancel := context.WithTimeout(ctx, 30*time.Second)
+		out, err = run(onCtx, "swapon", o.Swapfile)
 		onCancel()
-		return o.DetectSwap(), fmt.Errorf("挂载启用 Swap 失败: %w (%s)", err, strings.TrimSpace(string(out)))
+		if err != nil {
+			return fmt.Errorf("挂载启用 Swap 失败: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
 	}
-	onCancel()
+
+	if err := setupAndEnable(); err != nil {
+		// btrfs 等文件系统不支持 fallocate 稀疏空洞 Swap，自动移除后用 dd 连续填充重试一次
+		if usedFallocate {
+			_ = os.Remove(o.Swapfile)
+			if ddErr := createWithDD(); ddErr == nil {
+				err = setupAndEnable()
+			}
+		}
+		if err != nil {
+			_ = os.Remove(o.Swapfile)
+			nextFstab := UpdateFstabSwapEntry(curFstab, o.Swapfile, false)
+			_ = atomic.AtomicWriteAndReload(atomic.WriteOptions{
+				Path:    o.FstabPath,
+				Content: []byte(nextFstab),
+				Perm:    0o644,
+			})
+			return o.DetectSwap(), err
+		}
+	}
 
 	nextFstab := UpdateFstabSwapEntry(curFstab, o.Swapfile, true)
 	if err := atomic.AtomicWriteAndReload(atomic.WriteOptions{
@@ -399,6 +455,13 @@ func (o *Optimizer) ApplySwap(ctx context.Context, sizeMB int) (SwapState, error
 		return o.DetectSwap(), fmt.Errorf("写入 %s 失败: %w", o.FstabPath, err)
 	}
 	return o.DetectSwap(), nil
+}
+
+func (o *Optimizer) availBytes(dir string) (uint64, error) {
+	if o.FreeBytesFn != nil {
+		return o.FreeBytesFn(dir)
+	}
+	return statfsAvailBytes(dir)
 }
 
 func (o *Optimizer) run() Runner {
