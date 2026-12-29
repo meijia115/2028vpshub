@@ -74,7 +74,7 @@ func BuildChromiumArgsWithOptions(profileDir string, id DeviceIdentity, noSandbo
 		"--user-data-dir=" + profileDir,
 		"--lang=" + lang,
 		fmt.Sprintf("--window-size=%d,%d", w, h),
-	}
+	)
 	if strings.TrimSpace(id.UserAgent) != "" {
 		args = append(args, "--user-agent="+strings.TrimSpace(id.UserAgent))
 	}
