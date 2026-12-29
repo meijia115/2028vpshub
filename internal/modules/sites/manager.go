@@ -607,12 +607,14 @@ func (m *Manager) isXraySelfStealDomain(domain string) bool {
 func verifyAdaptedCaddyJSON(raw []byte) error {
 	var parsed struct {
 		Apps struct {
-			TLS  json.RawMessage `json:"tls"`
+			TLS struct {
+				Automation json.RawMessage `json:"automation"`
+			} `json:"tls"`
 			HTTP struct {
 				Servers map[string]struct {
-					AutoHTTPS *struct {
-						Disabled bool `json:"disabled"`
-					} `json:"auto_https"`
+					AutomaticHTTPS *struct {
+						Disable bool `json:"disable"`
+					} `json:"automatic_https"`
 				} `json:"servers"`
 			} `json:"http"`
 		} `json:"apps"`
@@ -621,11 +623,12 @@ func verifyAdaptedCaddyJSON(raw []byte) error {
 		return fmt.Errorf("解析 Caddy JSON AST 失败: %w", err)
 	}
 	for name, srv := range parsed.Apps.HTTP.Servers {
-		if srv.AutoHTTPS == nil || !srv.AutoHTTPS.Disabled {
+		if srv.AutomaticHTTPS == nil || !srv.AutomaticHTTPS.Disable {
 			return fmt.Errorf("安全红线拦截：server %s 未禁用 auto_https", name)
 		}
 	}
-	if strings.Contains(string(parsed.Apps.TLS), `"automation"`) {
+	autoTrim := strings.TrimSpace(string(parsed.Apps.TLS.Automation))
+	if autoTrim != "" && autoTrim != "null" {
 		return errors.New("安全红线拦截：禁止 Caddy 配置自动证书申请策略")
 	}
 	return nil
