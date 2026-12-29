@@ -146,6 +146,7 @@ type Manager struct {
 	ServiceActiveFn func() (bool, string)
 	VersionFn       func() string
 
+	cfgMu           sync.Mutex
 	mu              sync.Mutex
 	reloadTimer     *time.Timer
 	reloadGen       uint64
@@ -153,6 +154,8 @@ type Manager struct {
 	pendingBackup   string
 	pendingExisted  bool
 	pendingPerm     os.FileMode
+	pendingMeta     MetaState
+	hasPendingMeta  bool
 	lastReloadError string
 	reloadWG        sync.WaitGroup
 }

@@ -1322,7 +1322,7 @@ func (s *Service) deployAcme(ctx context.Context, spec AppSpec, archivePath, tmp
 		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		if out, caErr := s.runCmdWithEnv(cctx, []string{"HOME=/root"}, destBin, "--home", destRoot, "--set-default-ca", "--server", "letsencrypt"); caErr != nil {
-			return fmt.Errorf("初始化 acme.sh 默认 CA 失败: %v（%s）", caErr, strings.TrimSpace(out))
+			return fmt.Errorf("初始化 acme.sh 默认 CA 失败: %v（%s）", caErr, strings.TrimSpace(string(out)))
 		}
 		cronCtx, cronCancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cronCancel()
